@@ -72,6 +72,16 @@ local isMM2 = placeId == 142823291 or game.GameId == 66654135
 if isMM2 then
     Tabs.MM2 = Window:AddTab('MM2')
 end
+-- Ragdoll Football: PlaceId 81469298413354, GameId 10766921988 (dump manifest).
+local isRagdoll = placeId == 81469298413354 or game.GameId == 10766921988
+if isRagdoll then
+    Tabs.Ragdoll = Window:AddTab('Ragdoll')
+end
+-- Ultimate Football: PlaceIds 4940687511 (dump) and 2338325648 (user), GameId 184199275.
+local isUltimate = placeId == 4940687511 or placeId == 2338325648 or game.GameId == 184199275
+if isUltimate then
+    Tabs.UltimateFootball = Window:AddTab('Football')
+end
 -- UI Settings must always be last
 Tabs['UI Settings'] = Window:AddTab('UI Settings')
 
@@ -122,6 +132,14 @@ end
 
 if isMM2 then
     safeLoad('features/mm2.lua')
+end
+
+if isRagdoll then
+    safeLoad('features/ragdoll_football.lua')
+end
+
+if isUltimate then
+    safeLoad('features/ultimate_football.lua')
 end
 
 -- ── 6. UI Settings tab ────────────────────────────────────────
