@@ -345,6 +345,118 @@ function Pure.velStep(vx, vz, ox, oz, nx, nz, dt, tau, maxSpeed)
     return vx + (rx - vx) * a, vz + (rz - vz) * a
 end
 
+-- ---------------- shot timing (contest at release) ----------------
+-- Running average of how long one shot animation takes from the start of
+-- the shot to the server marking it released (ReleasedShot). Samples
+-- outside 0.1 .. 2 s are glitches and ignored. Early samples count more,
+-- later ones settle at a 25% blend.
+function Pure.learnDuration(old, n, sample)
+    n = n or 0
+    if type(sample) ~= 'number' or sample ~= sample or sample < 0.1 or sample > 2 then return old, n end
+    if not old then return sample, 1 end
+    local a = math.max(0.25, 1 / (n + 1))
+    return old + (sample - old) * a, n + 1
+end
+
+-- Seconds from now until your release lands.
+--   expected : learned (or default) seconds from shot start to release
+--   elapsed  : seconds since this shot started (nil before a shot)
+--   u, rateU : meter now and its speed, in "tops" (nil if unknown)
+--   aim      : release aim in tops (same units as u)
+--   lead     : one-way ping; added before a shot (your press still has to
+--              reach the server), already inside the meter during one.
+function Pure.timeToRelease(expected, elapsed, u, rateU, aim, lead)
+    lead = math.max(lead or 0, 0)
+    if elapsed == nil then return math.max(expected, 0) + lead end
+    if u and rateU and rateU > 0 and aim then
+        return math.max((aim - u) / rateU, 0)
+    end
+    return math.max(expected - elapsed, 0)
+end
+
+-- Defender distance that counts at release. Both keep their velocity for t
+-- seconds. A defender closing in stops at their closest point (they guard
+-- you, they do not run through you); one moving away is measured at t.
+-- rx, rz = defender - shooter; vx, vz = defender velocity - shooter velocity.
+function Pure.releaseDist(rx, rz, vx, vz, t)
+    local v2 = vx * vx + vz * vz
+    local tc = v2 > 1e-9 and -(rx * vx + rz * vz) / v2 or 0
+    local tt
+    if tc <= 0 then tt = t else tt = math.min(tc, t) end
+    local px, pz = rx + vx * tt, rz + vz * tt
+    return math.sqrt(px * px + pz * pz), tt
+end
+
+-- ---------------- shot zones (floor ESP) ----------------
+-- Zone for a flat distance to your hoop. threeR is the three-point line
+-- (Config.Game.Basketball ThreePointShot.BaseMagnitude = 33.5).
+function Pure.zoneFor(dist, closeR, threeR, deepR)
+    if dist <= closeR then return 'close' end
+    if dist < threeR then return 'mid' end
+    if dist <= deepR then return 'three' end
+    return 'deep'
+end
+
+-- 1 = green, 2 = yellow, 3 = red. Thresholds are user settings: the game
+-- does not send its make formula to the client.
+function Pure.ratingTier(rating, greenAt, yellowAt)
+    if type(rating) ~= 'number' then return 3 end
+    if rating >= greenAt then return 1 end
+    if rating >= yellowAt then return 2 end
+    return 3
+end
+
+-- Your build's ratings from Controllers.Player SlotData.Attributes
+-- ({ Shooting = { MidRangeShot = 80, ... }, Finishing = {...}, ... }).
+function Pure.flattenAttributes(attrs)
+    local out = {}
+    if type(attrs) ~= 'table' then return out end
+    for _, cat in pairs(attrs) do
+        if type(cat) == 'table' then
+            for k, v in pairs(cat) do
+                if type(k) == 'string' and type(v) == 'number' and v == v then out[k] = v end
+            end
+        end
+    end
+    return out
+end
+
+-- How to tile a ring r0..r1 with flat strips: each strip at most maxW
+-- studs thick, enough segments that no chord (taken at the strip's outer
+-- edge) is longer than maxChord. Returns { {r=mid, w=thickness, n=count, chord=} }.
+function Pure.ringStrips(r0, r1, maxW, maxChord)
+    local out = {}
+    if r1 <= r0 then return out end
+    local k = math.max(1, math.ceil((r1 - r0) / maxW))
+    local w = (r1 - r0) / k
+    for i = 1, k do
+        local outer = r0 + w * i
+        local n = math.max(12, math.ceil(2 * math.pi * outer / maxChord))
+        out[#out + 1] = { r = outer - w / 2, w = w, n = n, chord = 2 * outer * math.sin(math.pi / n) + 0.05 }
+    end
+    return out
+end
+
+-- ---------------- servers ----------------
+-- Non-full servers other than yours with at most maxPlayers players,
+-- emptiest first (lower ping breaks ties), at most `limit`.
+function Pure.smallServers(list, currentJobId, maxPlayers, limit)
+    local ok = {}
+    for _, s in ipairs(list or {}) do
+        if type(s) == 'table' and s.id ~= currentJobId and type(s.playing) == 'number'
+            and type(s.maxPlayers) == 'number' and s.playing < s.maxPlayers
+            and (maxPlayers == nil or s.playing <= maxPlayers) then
+            ok[#ok + 1] = s
+        end
+    end
+    table.sort(ok, function(a, b)
+        if a.playing ~= b.playing then return a.playing < b.playing end
+        return (tonumber(a.ping) or 9999) < (tonumber(b.ping) or 9999)
+    end)
+    while limit and #ok > limit do table.remove(ok) end
+    return ok
+end
+
 -- <<< PURE
 
 return function(State, Tabs, Services, Library)
@@ -404,6 +516,14 @@ local GAME = {
     -- Animations.Types.Guard reacts to a shooter within 12 studs; used only as
     -- the default contest range of the estimate.
     GuardReactRange = 12,
+    -- Seconds from pressing shoot to the server marking the release, before
+    -- any of your own shots are measured: user shot traces (PlaceVersion 484,
+    -- Jumpshot1) released at ~0.36-0.42 s after the client saw the shot start.
+    DefaultShotTime = 0.40,
+    -- Three-point distance from the hoop (Config.Game.Basketball
+    -- ThreePointShot.BaseMagnitude; CornerMagnitude 34.1 and WingMagnitude
+    -- 35.8 are in the same table, what the server uses them for is UNCONFIRMED).
+    ThreeRadius = 33.5,
     -- Movement.ApplyGuardAssist constants (the game's mobile assist).
     AssistDistance = 3.25,
     AssistStrength = 0.425,
@@ -555,6 +675,8 @@ local shot = {
 local learn = {}        -- [jumpshot animation] = { target, hist = last 15 graded {x, g}, perfects } (server-progress units)
 local peaks = {}        -- [meter type] = meterOffset magnitude at the top of the meter
 local lastFeedback = nil
+local shotTimes = {}     -- [BaseAnimation] = { t = seconds shot start -> server release, n = shots }
+local lastShotKey = nil  -- your last jumper (not a layup): the shot the contest preview assumes
 local contestScale = 1   -- learned: real contest / estimate at release
 local meterInfo = { meterType = nil, green = nil }
 local diag = { fired = 0, lastFire = 'none', lastError = nil, shots = 0, dt = 1 / 60 }
@@ -611,6 +733,7 @@ local function saveTargets()
         end
         writefile(TARGETS_FILE, HttpService:JSONEncode({
             version = 3, placeVersion = game.PlaceVersion, contestScale = contestScale, learn = learn, peaks = peaks,
+            shotTimes = shotTimes, lastShotKey = lastShotKey,
         }))
     end)
 end
@@ -647,8 +770,26 @@ local function loadTargets()
         end
     end
     if finiteNum(data.contestScale, 0.1, 10) then contestScale = data.contestScale end
+    if type(data.shotTimes) == 'table' then
+        for k, st in pairs(data.shotTimes) do
+            if type(k) == 'string' and type(st) == 'table' and finiteNum(st.t, 0.1, 2) and finiteNum(st.n, 1, 1e6) then
+                shotTimes[k] = { t = st.t, n = math.floor(st.n) }
+            end
+        end
+    end
+    if type(data.lastShotKey) == 'string' and shotTimes[data.lastShotKey] then lastShotKey = data.lastShotKey end
 end
 loadTargets()
+
+-- Expected seconds from shot start to the server release for `key`
+-- (nil = the shot you have not started yet: your last jumper).
+local function expectedShotTime(key)
+    local st = key and shotTimes[key]
+    if st then return st.t, key end
+    st = lastShotKey and shotTimes[lastShotKey]
+    if st then return st.t, lastShotKey end
+    return GAME.DefaultShotTime, 'default'
+end
 
 -- ---------------- shot trace (what the game did, frame by frame) --
 local function traceEvent(kind, fields)
@@ -709,7 +850,7 @@ local function resetShot()
     shot.active, shot.released, shot.key = false, false, nil
     shot.progress, shot.prevProgress, shot.prevAt, shot.rate = 0, nil, nil, nil
     shot.releasedAt, shot.autoFired, shot.estAtRelease, shot.firedAt, shot.fireMode = nil, false, nil, nil, nil
-    shot.manualAt, shot.jelly = nil, nil
+    shot.manualAt, shot.jelly, shot.startAt = nil, nil, nil
     shot.maxProgress, shot.peaked = 0, false
     shot.pts, shot.t0, shot.fitA, shot.fitB = {}, nil, nil, nil
 end
@@ -879,6 +1020,7 @@ local function stepShot(myModel)
         resetShot()
         shot.active = true
         shot.action = action
+        shot.startAt = os.clock()
         diag.shots = diag.shots + 1
         shot.key = shotKey(myModel)
         trace.current = {
@@ -942,6 +1084,18 @@ local function stepShot(myModel)
     if attr(myModel, 'ReleasedShot') == true and not shot.released then
         shot.released = true
         shot.releasedAt = Pure.effectiveProgress(shot.progress, shot.maxProgress, shot.peaked)
+        -- Shot time: the start and the release both reach you one ping
+        -- late, so their gap is the server's own time for this shot.
+        if shot.startAt and shot.key and shot.key ~= '?' then
+            local st = shotTimes[shot.key] or {}
+            local dur, n = Pure.learnDuration(st.t, st.n, os.clock() - shot.startAt)
+            if dur then
+                shotTimes[shot.key] = { t = dur, n = n }
+                if not isLayupShot(shot.action, shot.key) then lastShotKey = shot.key end
+                diag.lastShotTime = string.format('%s %.2fs', shot.key, os.clock() - shot.startAt)
+                task.defer(saveTargets)
+            end
+        end
         local okC, est = pcall(function() return (readContest(myModel)) end)
         shot.estAtRelease = okC and est or nil
         traceEvent('serverReleased', { progress = shot.progress, effective = shot.releasedAt, peaked = shot.peaked,
@@ -1132,37 +1286,72 @@ onCleanup(destroyMeter)
 
 local GREEN, YELLOW, RED = Color3.fromRGB(80, 220, 120), Color3.fromRGB(240, 200, 70), Color3.fromRGB(240, 80, 80)
 
+-- How far ahead to predict defenders: the time until your release lands.
+-- Before a shot: your last jumper's measured time (plus ping, your press
+-- still has to reach the server). During a shot: what is left on the meter
+-- until the release aim. Returns seconds and where the number came from.
+local function contestLookahead()
+    local extra = opt('BB_ContestExtraMs', 0) / 1000
+    if not on('BB_ContestTiming') then return math.max(opt('BB_ContestLookMs', 350) / 1000, 0), 'fixed' end
+    if shot.active and shot.released then return 0, 'released' end
+    local lead = oneWayPing()
+    if shot.active and shot.startAt then
+        local expected, src = expectedShotTime(shot.key)
+        local peak = peakFor(meterInfo.meterType)
+        local su, rateU
+        if peak and peak > 0 and shot.rate then
+            local okS, a, _, c = pcall(serverProgressNow, peak)
+            if okS then su, rateU = a, c end
+        end
+        local t = Pure.timeToRelease(expected, os.clock() - shot.startAt, su, rateU, su and aimFor(shot.key) or nil, lead)
+        return math.max(t + extra, 0), su and 'meter' or src
+    end
+    local expected, src = expectedShotTime(nil)
+    return math.max(Pure.timeToRelease(expected, nil, nil, nil, nil, lead) + extra, 0), src
+end
+
 readContest = function(myModel)
     local myRoot = rootOfModel(myModel)
     if not myRoot then return 0, nil, nil end
     local range = opt('BB_ContestRange', GAME.GuardReactRange)
     local my = myRoot.Position
     local hoop = goalPos(myModel)
+    local look, lookSrc = 0, 'off'
+    if on('BB_ContestPredict') then look, lookSrc = contestLookahead() end
+    diag.contestLook, diag.contestSrc = look, lookSrc
+    -- Your own movement only counts once the shot is up (moving shots and
+    -- fades carry you); before it, you plant to shoot unless told otherwise.
+    local mvx, mvz = 0, 0
+    if shot.active or not on('BB_ContestIStop') then
+        local mv = myRoot.AssemblyLinearVelocity
+        if typeof(mv) == 'Vector3' and finiteVec(mv) then mvx, mvz = mv.X, mv.Z end
+    end
     local best, bestPlayer, bestDist = 0, nil, nil
+    local scan = range + 30 * look -- a sprinting defender covers ground before the release
     for _, p in ipairs(Players:GetPlayers()) do
         local opp, model = isOpponent(p, myModel)
         local root = opp and rootOfModel(model)
         if root then
             local d = root.Position
             local dist = Pure.flatDist(my.X, my.Z, d.X, d.Z)
-            if dist < range then
-                local ux, uz = Pure.unit(my.X - d.X, my.Z - d.Z)
-                local look = root.CFrame.LookVector
-                local lx, lz = Pure.unit(look.X, look.Z)
-                local between = hoop and Pure.betweenFactor(my.X, my.Z, hoop.X, hoop.Z, d.X, d.Z, 4) or nil
-                -- Where they will be by the time the shot goes up, from both
-                -- players' current velocities (a defender sprinting at you
-                -- contests from farther away; fading away adds space).
-                local useDist = dist
-                if on('BB_ContestPredict') then
-                    local mv, dv = myRoot.AssemblyLinearVelocity, velOf(root)
-                    local t = opt('BB_ContestLookMs', 350) / 1000
-                    if typeof(mv) == 'Vector3' and typeof(dv) == 'Vector3' then
-                        useDist = math.min(dist, Pure.predictDist(my.X, my.Z, mv.X, mv.Z, d.X, d.Z, dv.X, dv.Z, t))
-                    end
+            if dist < scan then
+                local useDist, tt = dist, 0
+                if look > 0 then
+                    local dv = velOf(root)
+                    useDist, tt = Pure.releaseDist(d.X - my.X, d.Z - my.Z, dv.X - mvx, dv.Z - mvz, look)
                 end
-                local s = Pure.contestScore(useDist, range, lx * ux + lz * uz, between)
-                if s > best then best, bestPlayer, bestDist = s, p, useDist end
+                if useDist < range then
+                    -- facing and "between" are judged where they will be
+                    local dv = look > 0 and velOf(root) or Vector3.zero
+                    local fx, fz = d.X + dv.X * tt, d.Z + dv.Z * tt
+                    local sx, sz = my.X + mvx * tt, my.Z + mvz * tt
+                    local ux, uz = Pure.unit(sx - fx, sz - fz)
+                    local lookV = root.CFrame.LookVector
+                    local lx, lz = Pure.unit(lookV.X, lookV.Z)
+                    local between = hoop and Pure.betweenFactor(sx, sz, hoop.X, hoop.Z, fx, fz, 4) or nil
+                    local s = Pure.contestScore(useDist, range, lx * ux + lz * uz, between)
+                    if s > best then best, bestPlayer, bestDist = s, p, useDist end
+                end
             end
         end
     end
@@ -1183,10 +1372,11 @@ local function drawMeter(myModel)
     local score = math.clamp(rawScore * contestScale, 0, 1)
     meter.fill.Size = UDim2.fromScale(score, 1)
     meter.fill.BackgroundColor3 = score < 0.34 and GREEN or (score < 0.67 and YELLOW or RED)
+    local rel = (diag.contestLook and on('BB_ContestPredict')) and string.format(' @%.2fs', diag.contestLook) or ''
     if who then
-        meter.live.Text = string.format('%d%% %s', math.floor(score * 100 + 0.5), who.DisplayName)
+        meter.live.Text = string.format('%d%% %s%s', math.floor(score * 100 + 0.5), who.DisplayName, rel)
     else
-        meter.live.Text = 'OPEN'
+        meter.live.Text = 'OPEN' .. rel
     end
     if on('BB_AutoRelease') and peakFor(meterInfo.meterType) == nil and meterInfo.meterType ~= nil then
         meter.last.Text = 'new meter: top release'
@@ -1700,6 +1890,302 @@ connect(RunService.RenderStepped, function()
 end)
 
 -- ================================================================
+--  SHOT ZONES  (floor ESP around the hoop you attack, colored by your build)
+--  Ratings: PlayerService.GetProfileData -> SlotData.Attributes, the same
+--  table the View Build menu reads (Modules.UI.TabMenu.ViewBuild.Attributes
+--  GetOriginal L439-L466); kept fresh by PlayerService.SlotUpdated.
+--  Three-point radius: Config.Game.Basketball ThreePointShot.BaseMagnitude.
+--  The close-shot radius and the deep limit are NOT in the client: they are
+--  sliders. Colors are your rating against your own thresholds; the server's
+--  make formula is not sent to the client.
+-- ================================================================
+
+local build = { ratings = {}, source = 'not loaded', at = -100 }
+local function setSlot(slot)
+    if type(slot) ~= 'table' then return end
+    local r = Pure.flattenAttributes(slot.Attributes)
+    if next(r) then
+        build.ratings = r
+        build.source = 'your build' .. (slot.Info and slot.Info.BuildName and slot.Info.BuildName ~= '' and (' "' .. tostring(slot.Info.BuildName) .. '"') or '')
+    end
+end
+local function loadBuild()
+    if os.clock() - build.at < 10 then return end
+    build.at = os.clock()
+    task.spawn(function()
+        local fn = resolve({ 'ReplicatedStorage', 'Aero', 'AeroRemoteServices', 'PlayerService', 'GetProfileData' })
+        if not fn or not fn:IsA('RemoteFunction') then build.source = 'GetProfileData not found'; return end
+        local ok, _, slot = pcall(function() return fn:InvokeServer() end)
+        if ok then setSlot(slot) else build.source = 'GetProfileData failed' end
+    end)
+end
+do
+    local su = resolve({ 'ReplicatedStorage', 'Aero', 'AeroRemoteServices', 'PlayerService', 'SlotUpdated' })
+    if su and su:IsA('RemoteEvent') then connect(su.OnClientEvent, setSlot) end
+end
+
+local function zoneRating(zone)
+    local r = build.ratings
+    if on('BB_ZoneManual') or not next(r) then
+        if zone == 'close' then return opt('BB_ZoneCloseR', 70) end
+        if zone == 'mid' then return opt('BB_ZoneMidR', 70) end
+        if zone == 'three' then return opt('BB_ZoneThreeR', 70) end
+        return nil
+    end
+    if zone == 'close' then return r.CloseShot end
+    if zone == 'mid' then return r.MidRangeShot end
+    if zone == 'three' then return r.ThreePointShot end
+    return nil
+end
+
+local TIER_COLORS = { Color3.fromRGB(70, 220, 110), Color3.fromRGB(240, 200, 60), Color3.fromRGB(235, 70, 70) }
+local zones = { folder = nil, parts = {}, labels = {}, key = nil, hud = nil }
+
+local function clearZones()
+    if zones.folder then pcall(function() zones.folder:Destroy() end) end
+    if zones.hud then pcall(function() zones.hud:Destroy() end) end
+    zones.folder, zones.parts, zones.labels, zones.key, zones.hud = nil, {}, {}, nil, nil
+end
+onCleanup(clearZones)
+
+-- Floor height under the hoop (raycast down, ignoring characters).
+local function floorY(hoop, myRoot)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local ex = { workspace.CurrentCamera }
+    local cf = charactersFolder()
+    if cf then ex[#ex + 1] = cf end
+    local balls = workspace:FindFirstChild('Basketballs')
+    if balls then ex[#ex + 1] = balls end
+    params.FilterDescendantsInstances = ex
+    local hit = workspace:Raycast(hoop + Vector3.new(0, -1.5, 0), Vector3.new(0, -40, 0), params)
+    if hit then return hit.Position.Y end
+    return myRoot.Position.Y - 3
+end
+
+local function newPart(parent)
+    local p = Instance.new('Part')
+    p.Anchored, p.CanCollide, p.CanQuery, p.CanTouch, p.CastShadow = true, false, false, false, false
+    p.Material = Enum.Material.SmoothPlastic
+    p.TopSurface, p.BottomSurface = Enum.SurfaceType.Smooth, Enum.SurfaceType.Smooth
+    p.Parent = parent
+    return p
+end
+
+local function floorLabel(parent, pos, text)
+    local a = newPart(parent)
+    a.Transparency, a.Size, a.Position = 1, Vector3.new(0.2, 0.2, 0.2), pos
+    local g = Instance.new('BillboardGui')
+    g.Size, g.AlwaysOnTop, g.LightInfluence, g.MaxDistance = UDim2.fromOffset(110, 26), true, 0, 160
+    g.Adornee, g.Parent = a, a
+    local t = Instance.new('TextLabel')
+    t.Size, t.BackgroundTransparency, t.Font, t.TextSize = UDim2.fromScale(1, 1), 1, Enum.Font.GothamBold, 14
+    t.TextStrokeTransparency, t.TextColor3, t.Text, t.Parent = 0.3, Color3.new(1, 1, 1), text, g
+    return t
+end
+
+-- Builds the strips once per hoop / radius setting; colors update every refresh.
+local function buildZones(hoop, y, closeR, threeR, deepR)
+    clearZones()
+    local folder = Instance.new('Folder')
+    folder.Name = 'YazuShotZones'
+    folder.Parent = workspace.CurrentCamera
+    zones.folder = folder
+    local boxes = courtBoxes()
+    local hoops = workspace:FindFirstChild('Hoops')
+    -- Only this half: skip strips nearer another hoop's goal than this one.
+    local others = {}
+    if hoops then
+        for _, h in ipairs(hoops:GetChildren()) do
+            local g = h:FindFirstChild('Goal')
+            if g and g:IsA('BasePart') and Pure.flatDist(g.Position.X, g.Position.Z, hoop.X, hoop.Z) > 5 then
+                others[#others + 1] = g.Position
+            end
+        end
+    end
+    local function keep(x, z)
+        if not Pure.insideBoxes(x, z, boxes) then return false end
+        local mine = Pure.flatDist(x, z, hoop.X, hoop.Z)
+        for _, o in ipairs(others) do
+            if Pure.flatDist(x, z, o.X, o.Z) < mine then return false end
+        end
+        return true
+    end
+    local bands = { { 'close', 0.6, closeR }, { 'mid', closeR, threeR }, { 'three', threeR, deepR } }
+    local thick = 0.06
+    for _, b in ipairs(bands) do
+        zones.parts[b[1]] = {}
+        for _, strip in ipairs(Pure.ringStrips(b[2], b[3], 3, 3)) do
+            for i = 0, strip.n - 1 do
+                local a = (i + 0.5) / strip.n * 2 * math.pi
+                local x, z = hoop.X + math.cos(a) * strip.r, hoop.Z + math.sin(a) * strip.r
+                if keep(x, z) then
+                    local p = newPart(folder)
+                    p.Size = Vector3.new(strip.w, thick, strip.chord)
+                    p.CFrame = CFrame.new(x, y + 0.04, z) * CFrame.Angles(0, -a, 0)
+                    table.insert(zones.parts[b[1]], p)
+                end
+            end
+        end
+    end
+    -- line on the three-point radius and the deep limit
+    for _, r in ipairs({ threeR, deepR }) do
+        local n = math.ceil(2 * math.pi * r / 1.5)
+        for i = 0, n - 1 do
+            local a = (i + 0.5) / n * 2 * math.pi
+            local x, z = hoop.X + math.cos(a) * r, hoop.Z + math.sin(a) * r
+            if keep(x, z) then
+                local p = newPart(folder)
+                p.Material = Enum.Material.Neon
+                p.Color, p.Transparency = Color3.new(1, 1, 1), 0.35
+                p.Size = Vector3.new(0.25, thick + 0.02, 2 * r * math.sin(math.pi / n) + 0.05)
+                p.CFrame = CFrame.new(x, y + 0.05, z) * CFrame.Angles(0, -a, 0)
+            end
+        end
+    end
+    -- labels toward the court center (the side away from the baseline)
+    local cx, cz = 0, 0
+    if #boxes > 0 then
+        for _, bx in ipairs(boxes) do cx, cz = cx + bx.cx, cz + bx.cz end
+        cx, cz = cx / #boxes, cz / #boxes
+    else
+        cx, cz = hoop.X + 1, hoop.Z
+    end
+    local ux, uz = Pure.unit(cx - hoop.X, cz - hoop.Z)
+    if ux == 0 and uz == 0 then ux = 1 end
+    for name, r in pairs({ close = closeR * 0.6, mid = (closeR + threeR) / 2, three = (threeR + deepR) / 2 }) do
+        zones.labels[name] = floorLabel(folder, Vector3.new(hoop.X + ux * r, y + 1, hoop.Z + uz * r), name)
+    end
+end
+
+local function zoneHud()
+    if zones.hud then return zones.hud end
+    local parent
+    if type(gethui) == 'function' then
+        local ok, h = pcall(gethui)
+        if ok then parent = h end
+    end
+    parent = parent or LocalPlayer:FindFirstChildOfClass('PlayerGui')
+    if not parent then return nil end
+    local gui = Instance.new('ScreenGui')
+    gui.Name, gui.ResetOnSpawn, gui.DisplayOrder = 'YazuZoneHud', false, 1000
+    local t = Instance.new('TextLabel')
+    t.AnchorPoint, t.Position, t.Size = Vector2.new(0.5, 0), UDim2.new(0.5, 0, 0, 8), UDim2.fromOffset(300, 24)
+    t.BackgroundColor3, t.BackgroundTransparency, t.BorderSizePixel = Color3.fromRGB(16, 16, 22), 0.25, 0
+    t.Font, t.TextSize, t.TextColor3 = Enum.Font.GothamBold, 14, Color3.new(1, 1, 1)
+    local c = Instance.new('UICorner'); c.CornerRadius = UDim.new(0, 6); c.Parent = t
+    t.Parent = gui
+    gui.Parent = parent
+    zones.hud = gui
+    return gui
+end
+
+local LABEL = { close = 'CLOSE', mid = 'MID', three = '3PT', deep = 'DEEP' }
+local function stepZones(myModel)
+    if not on('BB_ShotZones') then
+        if zones.folder or zones.hud then clearZones() end
+        return
+    end
+    loadBuild()
+    local myRoot = rootOfModel(myModel)
+    local hoop = goalPos(myModel)
+    if not myRoot or not hoop then
+        if zones.folder then pcall(function() zones.folder:Destroy() end) zones.folder, zones.key = nil, nil end
+        return
+    end
+    local closeR, threeR = opt('BB_ZoneClose', 10), opt('BB_ZoneThree', GAME.ThreeRadius)
+    local deepR = math.max(opt('BB_ZoneDeep', 40), threeR + 1)
+    local key = string.format('%.1f|%.1f|%.1f|%.1f|%.1f|%.1f', hoop.X, hoop.Z, closeR, threeR, deepR, #courtBoxes())
+    if zones.key ~= key or not zones.folder then
+        buildZones(hoop, floorY(hoop, myRoot), closeR, threeR, deepR)
+        zones.key = key
+    end
+    local gA, yA, tr = opt('BB_ZoneGreen', 80), opt('BB_ZoneYellow', 65), opt('BB_ZoneAlpha', 0.78)
+    for name, list in pairs(zones.parts) do
+        local rating = zoneRating(name)
+        local col = TIER_COLORS[Pure.ratingTier(rating, gA, yA)]
+        for _, p in ipairs(list) do
+            if p.Color ~= col then p.Color = col end
+            if p.Transparency ~= tr then p.Transparency = tr end
+        end
+        local lbl = zones.labels[name]
+        if lbl then lbl.Text = string.format('%s %s', LABEL[name], rating and tostring(math.floor(rating + 0.5)) or '?') end
+    end
+    local hud = zoneHud()
+    if hud then
+        local d = Pure.flatDist(myRoot.Position.X, myRoot.Position.Z, hoop.X, hoop.Z)
+        local z = Pure.zoneFor(d, closeR, threeR, deepR)
+        local rating = zoneRating(z)
+        local t = hud:FindFirstChildOfClass('TextLabel')
+        t.Text = string.format('%s  %s  %.1f studs', LABEL[z], rating and ('rating ' .. math.floor(rating + 0.5)) or 'out of range', d)
+        t.TextColor3 = z == 'deep' and TIER_COLORS[3] or TIER_COLORS[Pure.ratingTier(rating, gA, yA)]
+        hud.Enabled = on('BB_ZoneHud')
+    end
+end
+
+local lastZone = 0
+connect(RunService.Heartbeat, function()
+    local now = os.clock()
+    if now - lastZone < 0.2 then return end
+    lastZone = now
+    local m = modelOf(LocalPlayer)
+    local ok, err = pcall(stepZones, m)
+    if not ok then diag.lastError = 'zones: ' .. tostring(err) end
+end)
+
+-- ================================================================
+--  SERVERS  (games.roblox.com public server list, emptiest first)
+-- ================================================================
+
+local TeleportService = game:GetService('TeleportService')
+local serverList = {}
+local function fetchServers(maxPages)
+    local list, cursor = {}, nil
+    for _ = 1, maxPages or 3 do
+        local url = string.format('https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100%s',
+            game.PlaceId, cursor and ('&cursor=' .. cursor) or '')
+        local ok, raw = pcall(function() return game:HttpGet(url) end)
+        if not ok then return list, 'could not reach the server list' end
+        local ok2, data = pcall(HttpService.JSONDecode, HttpService, raw)
+        if not ok2 or type(data) ~= 'table' then return list, 'bad server list reply' end
+        for _, sv in ipairs(data.data or {}) do list[#list + 1] = sv end
+        cursor = data.nextPageCursor
+        if not cursor then break end
+    end
+    return list
+end
+local function serverText(sv, i)
+    return string.format('%d) %d/%d players%s', i, sv.playing, sv.maxPlayers,
+        tonumber(sv.ping) and string.format(', %dms', math.floor(sv.ping)) or '')
+end
+local function joinServer(sv)
+    if not sv then return end
+    Library:Notify(string.format('Joining server with %d/%d players', sv.playing, sv.maxPlayers), 4)
+    pcall(function() TeleportService:TeleportToPlaceInstance(game.PlaceId, sv.id, LocalPlayer) end)
+end
+local function refreshServers(thenJoin)
+    task.spawn(function()
+        Library:Notify('Looking for small servers...', 3)
+        local list, err = fetchServers(opt('BB_ServerPages', 3))
+        local maxP = opt('BB_ServerMax', 4)
+        serverList = Pure.smallServers(list, game.JobId, maxP, 20)
+        local names = {}
+        for i, sv in ipairs(serverList) do names[i] = serverText(sv, i) end
+        if Options and Options.BB_ServerPick then
+            Options.BB_ServerPick:SetValues(#names > 0 and names or { '(none found)' })
+            Options.BB_ServerPick:SetValue(names[1] or '(none found)')
+        end
+        if #serverList == 0 then
+            Library:Notify(string.format('No server with %d or fewer players found%s', maxP, err and (' (' .. err .. ')') or ''), 5)
+        elseif thenJoin then
+            joinServer(serverList[1])
+        else
+            Library:Notify(string.format('%d small servers found, smallest has %d players', #serverList, serverList[1].playing), 5)
+        end
+    end)
+end
+
+-- ================================================================
 --  DEBUG PANEL
 -- ================================================================
 
@@ -1768,6 +2254,7 @@ local function drawDebug()
     add('extra release   : %s', dupe.hooked and (os.clock() < dupe.untilT and 'dropping (shot in progress)' or 'ready') or 'hook unavailable')
     if lastFeedback then add('last grade      : %s, %s%% contested', tostring(lastFeedback.grade), tostring(lastFeedback.contest)) end
     add('contest scale   : x%.2f', contestScale)
+    add('contest look    : %.2fs (%s)   last shot time: %s', diag.contestLook or 0, tostring(diag.contestSrc or '-'), tostring(diag.lastShotTime or '-'))
     add('last error      : %s', tostring(diag.lastError or 'none'))
     dbg.text.Text = table.concat(lines, '\n')
 end
@@ -1843,9 +2330,68 @@ Defense:AddSlider('BB_AssistRange', { Text = 'Target Range (studs)', Default = 2
 local Info = Tab:AddRightGroupbox('Contest')
 Info:AddToggle('BB_ContestMeter', { Text = 'Contest Meter', Default = false })
 Info:AddToggle('BB_ContestPredict', { Text = 'Predict Defender Closeout (speed)', Default = true })
-Info:AddSlider('BB_ContestLookMs', { Text = 'Closeout Lookahead (ms)', Default = 350, Min = 0, Max = 800, Rounding = 0 })
+Info:AddToggle('BB_ContestTiming', { Text = 'Use My Shot Time (measured)', Default = true })
+Info:AddToggle('BB_ContestIStop', { Text = 'Assume I Stop To Shoot', Default = true })
+Info:AddSlider('BB_ContestExtraMs', { Text = 'Extra Lookahead (ms)', Default = 0, Min = -200, Max = 300, Rounding = 0 })
+Info:AddSlider('BB_ContestLookMs', { Text = 'Fixed Lookahead (ms, if shot time off)', Default = 350, Min = 0, Max = 800, Rounding = 0 })
+Info:AddButton({ Text = 'Show My Shot Times', Func = function()
+    local parts = {}
+    for k, st in pairs(shotTimes) do parts[#parts + 1] = string.format('%s %.2fs (%d)', k, st.t, st.n) end
+    table.sort(parts)
+    Library:Notify(#parts > 0 and ('Start -> release: ' .. table.concat(parts, '  ')) or
+        string.format('No shots measured yet: using %.2fs until you take one', GAME.DefaultShotTime), 8)
+end })
+Info:AddButton({ Text = 'Reset Shot Times', Func = function()
+    shotTimes, lastShotKey = {}, nil
+    saveTargets()
+    Library:Notify('Shot times cleared; they re-measure on your next shots')
+end })
 Info:AddSlider('BB_ContestRange', { Text = 'Estimate Range (studs)', Default = GAME.GuardReactRange, Min = 4, Max = 30, Rounding = 0 })
-Info:AddLabel('Top line is an estimate; "last shot" is the game\'s real contest % and grade.', true)
+Info:AddLabel('Top line is an estimate of the contest when your release lands (@ = seconds until then). Shot times are measured per animation from your own shots. "last" is the game\'s real contest % and grade.', true)
+
+local Zones = Tab:AddLeftGroupbox('Shot Zones (floor)')
+Zones:AddToggle('BB_ShotZones', { Text = 'Show Shot Zones', Default = false })
+Zones:AddToggle('BB_ZoneHud', { Text = 'Current Zone Banner', Default = true })
+Zones:AddSlider('BB_ZoneGreen', { Text = 'Green at rating', Default = 80, Min = 25, Max = 99, Rounding = 0 })
+Zones:AddSlider('BB_ZoneYellow', { Text = 'Yellow at rating', Default = 65, Min = 25, Max = 99, Rounding = 0 })
+Zones:AddSlider('BB_ZoneClose', { Text = 'Close Range (studs, guess)', Default = 10, Min = 4, Max = 20, Rounding = 1 })
+Zones:AddSlider('BB_ZoneThree', { Text = 'Three Line (studs)', Default = GAME.ThreeRadius, Min = 25, Max = 40, Rounding = 1 })
+Zones:AddSlider('BB_ZoneDeep', { Text = 'Deep Limit (studs, your pick)', Default = 40, Min = 34, Max = 60, Rounding = 1 })
+Zones:AddSlider('BB_ZoneAlpha', { Text = 'Floor Transparency', Default = 0.78, Min = 0.3, Max = 0.95, Rounding = 2 })
+Zones:AddDivider()
+Zones:AddToggle('BB_ZoneManual', { Text = 'Use Manual Ratings', Default = false })
+Zones:AddSlider('BB_ZoneCloseR', { Text = 'Manual Close Shot', Default = 70, Min = 25, Max = 99, Rounding = 0 })
+Zones:AddSlider('BB_ZoneMidR', { Text = 'Manual Mid Range', Default = 70, Min = 25, Max = 99, Rounding = 0 })
+Zones:AddSlider('BB_ZoneThreeR', { Text = 'Manual Three Point', Default = 70, Min = 25, Max = 99, Rounding = 0 })
+Zones:AddButton({ Text = 'Show My Shooting Ratings', Func = function()
+    build.at = -100
+    loadBuild()
+    task.delay(1.5, function()
+        local r = build.ratings
+        if not next(r) then Library:Notify('Ratings not loaded (' .. build.source .. '); use manual ratings', 6) return end
+        Library:Notify(string.format('%s: Close %s  Mid %s  3PT %s  Moving %s  FT %s', build.source,
+            tostring(r.CloseShot or '?'), tostring(r.MidRangeShot or '?'), tostring(r.ThreePointShot or '?'),
+            tostring(r.MovingShot or '?'), tostring(r.FreeThrow or '?')), 8)
+    end)
+end })
+Zones:AddLabel('Paints the half you attack: close / mid / three, colored by your build\'s rating for each (green/yellow/red at your thresholds). The three line is the game\'s 33.5 studs; close range and deep limit are guesses you can set.', true)
+
+local Servers = Tab:AddRightGroupbox('Servers')
+Servers:AddSlider('BB_ServerMax', { Text = 'Max Players', Default = 4, Min = 0, Max = 20, Rounding = 0 })
+Servers:AddSlider('BB_ServerPages', { Text = 'Pages To Scan (100 each)', Default = 3, Min = 1, Max = 10, Rounding = 0 })
+Servers:AddButton({ Text = 'Join Smallest Server', Func = function() refreshServers(true) end })
+Servers:AddButton({ Text = 'Find Small Servers', Func = function() refreshServers(false) end })
+Servers:AddDropdown('BB_ServerPick', { Text = 'Small Servers', Values = { '(press Find)' }, Default = 1 })
+Servers:AddButton({ Text = 'Join Selected', Func = function()
+    local v = Options and Options.BB_ServerPick and Options.BB_ServerPick.Value
+    local i = tonumber(tostring(v or ''):match('^(%d+)%)'))
+    if not i or not serverList[i] then Library:Notify('Press Find Small Servers first', 4) return end
+    joinServer(serverList[i])
+end })
+Servers:AddButton({ Text = 'Rejoin This Server', Func = function()
+    pcall(function() TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, LocalPlayer) end)
+end })
+Servers:AddLabel('Roblox does not say how old a server is. Emptiest first is the closest thing: new servers start near 0 players.', true)
 
 local Ball = Tab:AddLeftGroupbox('Ball / Defense Automation')
 Ball:AddLabel('Server decides steals, blocks and rebounds; these only time the button press.', true)
