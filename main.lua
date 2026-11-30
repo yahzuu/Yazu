@@ -87,6 +87,11 @@ local isHalfPunch = placeId == 73547227876007 or game.GameId == 10773149360
 if isHalfPunch then
     Tabs.HalfPunch = Window:AddTab('Half Punch')
 end
+-- Grand Piece Online: PlaceId 7465136166, GameId 648454481 (dump manifest, placeVersion 1662).
+local isGPO = placeId == 7465136166 or game.GameId == 648454481
+if isGPO then
+    Tabs.GPO = Window:AddTab('GPO')
+end
 -- UI Settings must always be last
 Tabs['UI Settings'] = Window:AddTab('UI Settings')
 
@@ -149,6 +154,10 @@ end
 
 if isHalfPunch then
     safeLoad('features/half_punch.lua')
+end
+
+if isGPO then
+    safeLoad('features/gpo.lua')
 end
 
 -- ── 6. UI Settings tab ────────────────────────────────────────
