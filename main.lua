@@ -9,20 +9,11 @@ local function load(path)
     return loadstring(game:HttpGet(repo .. path))()
 end
 
--- ── 1. UI Library (Obsidian: Linoria-style API, maintained) ──────
--- The old Linoria setup is kept in main_linoria_backup.lua.
-local libRepo      = 'https://raw.githubusercontent.com/deividcomsono/Obsidian/main/'
+-- ── 1. UI Library ─────────────────────────────────────────────
+local libRepo      = 'https://raw.githubusercontent.com/violin-suzutsuki/LinoriaLib/main/'
 local Library      = loadstring(game:HttpGet(libRepo .. 'Library.lua'))()
 local ThemeManager = loadstring(game:HttpGet(libRepo .. 'addons/ThemeManager.lua'))()
 local SaveManager  = loadstring(game:HttpGet(libRepo .. 'addons/SaveManager.lua'))()
-
--- Linoria put Toggles / Options in the global table and every feature file reads
--- them from there; Obsidian keeps them on the Library, so share them the same way.
-local genv = (type(getgenv) == 'function' and getgenv()) or _G
-genv.Toggles = Library.Toggles
-genv.Options = Library.Options
-Toggles, Options = Library.Toggles, Library.Options
-Library.ForceCheckbox = false
 
 -- ── 2. Services & shared state ────────────────────────────────
 local Services = load('core/services.lua')
@@ -32,14 +23,7 @@ local State    = load('core/state.lua')
 local RunService       = Services.RunService
 local UserInputService = Services.UserInputService
 
-local Window = Library:CreateWindow({
-    Title = 'Yazu',
-    Footer = 'version 0.0127',
-    Center = true,
-    AutoShow = true,
-    Resizable = true,
-    NotifySide = 'Right',
-})
+local Window = Library:CreateWindow({ Title = 'Yazu 0.0126 ', Center = true, AutoShow = true })
 
 UserInputService.MouseIcon = ''
 RunService.RenderStepped:Connect(function()
@@ -50,28 +34,28 @@ end)
 local placeId = game.PlaceId
 
 local Tabs = {
-    Aimbot = Window:AddTab('Aimbot', 'crosshair'),
-    ESP    = Window:AddTab('ESP', 'eye'),
-    Misc   = Window:AddTab('Misc', 'wrench'),
-    Dumper = Window:AddTab('Dumper', 'database'),
-
+    Aimbot = Window:AddTab('Aimbot'),
+    ESP    = Window:AddTab('ESP'),
+    Misc   = Window:AddTab('Misc'),
+    Dumper = Window:AddTab('Dumper'),
+    
 }
 
 -- Place-specific tabs added BEFORE UI Settings
 if placeId == 185655149 then
-    Tabs.BXBRG = Window:AddTab('BXBRG', 'house')
+    Tabs.BXBRG = Window:AddTab('BXBRG')
 end
 
 if placeId == 6137321701 then
-    Tabs.blair = Window:AddTab('blair', 'ghost')
+    Tabs.blair = Window:AddTab('blair')
 end
 
 if placeId == 6348640020 then
-    Tabs.blair = Window:AddTab('blair', 'ghost')
+    Tabs.blair = Window:AddTab('blair')
 end
 
 if placeId == 10266164381 then
-    Tabs.bloodlines = Window:AddTab('bloodlines', 'swords')
+    Tabs.bloodlines = Window:AddTab('bloodlines')
 end
 
 -- Basketball: two place ids from the user; GameId 7529591378 is the universe of
@@ -80,31 +64,31 @@ local BASKETBALL_PLACES = { [80681221431821] = true, [119587547774646] = true }
 local BASKETBALL_GAME_ID = 7529591378
 local isBasketball = BASKETBALL_PLACES[placeId] == true or game.GameId == BASKETBALL_GAME_ID
 if isBasketball then
-    Tabs.Basketball = Window:AddTab('Basketball', 'circle-dot')
+    Tabs.Basketball = Window:AddTab('Basketball')
 end
 
 -- Murder mystery: PlaceId 142823291, GameId 66654135 (dump manifest).
 local isMM2 = placeId == 142823291 or game.GameId == 66654135
 if isMM2 then
-    Tabs.MM2 = Window:AddTab('MM2', 'knife')
+    Tabs.MM2 = Window:AddTab('MM2')
 end
 -- Ragdoll Football: PlaceId 81469298413354, GameId 10766921988 (dump manifest).
 local isRagdoll = placeId == 81469298413354 or game.GameId == 10766921988
 if isRagdoll then
-    Tabs.Ragdoll = Window:AddTab('Ragdoll', 'trophy')
+    Tabs.Ragdoll = Window:AddTab('Ragdoll')
 end
 -- Ultimate Football: PlaceIds 4940687511 (dump) and 2338325648 (user), GameId 184199275.
 local isUltimate = placeId == 4940687511 or placeId == 2338325648 or game.GameId == 184199275
 if isUltimate then
-    Tabs.UltimateFootball = Window:AddTab('Football', 'trophy')
+    Tabs.UltimateFootball = Window:AddTab('Football')
 end
 -- Half Punch: PlaceId 73547227876007, GameId 10773149360 (dump manifest).
 local isHalfPunch = placeId == 73547227876007 or game.GameId == 10773149360
 if isHalfPunch then
-    Tabs.HalfPunch = Window:AddTab('Half Punch', 'hand-fist')
+    Tabs.HalfPunch = Window:AddTab('Half Punch')
 end
 -- UI Settings must always be last
-Tabs['UI Settings'] = Window:AddTab('UI Settings', 'settings')
+Tabs['UI Settings'] = Window:AddTab('UI Settings')
 
 -- ── 5. Features ───────────────────────────────────────────────
 -- Each feature is wrapped in pcall so one failing cannot block the others
@@ -167,26 +151,6 @@ if isHalfPunch then
     safeLoad('features/half_punch.lua')
 end
 
--- ── Scrollbars ────────────────────────────────────────────────
--- Obsidian (like Linoria) scrolls each tab column with the wheel but hides the
--- bar (ScrollBarThickness 0). Show a thin bar in the theme's accent color.
-local function showScrollbars()
-    for _, tab in pairs(Tabs) do
-        for _, side in pairs(type(tab) == 'table' and tab.Sides or {}) do
-            if typeof(side) == 'Instance' and side:IsA('ScrollingFrame') then
-                side.ScrollBarThickness = 4
-                side.ScrollBarImageTransparency = 0.15
-                side.VerticalScrollBarInset = Enum.ScrollBarInset.ScrollBar
-                side.ScrollBarImageColor3 = Library.Scheme and Library.Scheme.AccentColor or Color3.fromRGB(125, 85, 255)
-                if type(Library.AddToRegistry) == 'function' then
-                    Library:AddToRegistry(side, { ScrollBarImageColor3 = 'AccentColor' })
-                end
-            end
-        end
-    end
-end
-pcall(showScrollbars)
-
 -- ── 6. UI Settings tab ────────────────────────────────────────
 local UIGrp = Tabs['UI Settings']:AddRightGroupbox('Menu')
 UIGrp:AddButton({ Text = 'Unload', Func = function() Library:Unload() end })
@@ -228,4 +192,4 @@ task.delay(1.5, function()
 end)
 -- <<< autoload gate
 
-print("version0.0127")
+print("version0.0126")
