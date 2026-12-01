@@ -23,6 +23,9 @@
 --    animations.json  Animation assets and currently playing tracks
 --    env.json         shapes of the game's _G and shared
 --
+--  remote_spy.json  (new) arguments the game itself sends through FireServer / InvokeServer
+--                   while the spy is running: Start spy, play, Stop spy, then dump.
+--
 --  Reads only what the client can see. Contains no game-specific
 --  values. Every executor function is optional: a missing one marks
 --  its section "skipped" in manifest.json with the reason.
@@ -251,6 +254,74 @@ function Pure.eta(elapsed, progress)
     return elapsed * (1 - progress) / progress
 end
 
+-- Scripts under these path fragments are visuals/assets and rarely hold game logic;
+-- when the script cap is hit they go last instead of crowding out Modules and handlers.
+local LOW_PRIORITY_FRAGMENTS = { '.Effects.', '.Animations.', '.Assets.', '.Cutscene', '.Particles.', '.Sounds.' }
+function Pure.scriptPriority(path)
+    for _, frag in ipairs(LOW_PRIORITY_FRAGMENTS) do
+        if path:find(frag, 1, true) then return 2 end
+    end
+    return 1
+end
+function Pure.scriptLess(a, b)
+    local pa, pb = Pure.scriptPriority(a), Pure.scriptPriority(b)
+    if pa ~= pb then return pa < pb end
+    return a < b
+end
+
+-- JSON-safe description of one remote argument. scalarFn converts non-table values
+-- (Roblox types, Instances). Tables are expanded to maxDepth with at most maxKeys entries.
+function Pure.describeArg(v, scalarFn, maxDepth, maxKeys, depth, seen)
+    if type(v) ~= 'table' then return scalarFn(v) end
+    depth, seen = depth or 0, seen or {}
+    if seen[v] then return { t = 'table', cycle = true } end
+    if depth >= maxDepth then return { t = 'table', cut = true } end
+    seen[v] = true
+    local items, n, shown = {}, 0, 0
+    local keys = {}
+    for k in pairs(v) do keys[#keys + 1] = k n = n + 1 end
+    table.sort(keys, function(x, y) return tostring(x) < tostring(y) end)
+    for _, k in ipairs(keys) do
+        if shown >= maxKeys then break end
+        shown = shown + 1
+        local name = (type(k) == 'string' or type(k) == 'number') and tostring(k) or ('<' .. type(k) .. '>')
+        items[name] = Pure.describeArg(v[k], scalarFn, maxDepth, maxKeys, depth + 1, seen)
+    end
+    seen[v] = nil
+    return { t = 'table', n = n, items = items, more = n > shown and (n - shown) or nil }
+end
+
+-- Dedupe key for one call: short strings are kept literally (they are usually action names),
+-- everything else is reduced to its type.
+function Pure.callSignature(args, n, typeofFn, maxLiteral)
+    local parts = {}
+    for i = 1, n do
+        local a = args[i]
+        if type(a) == 'string' and #a <= maxLiteral then parts[i] = '"' .. a .. '"'
+        else parts[i] = typeofFn(a) end
+    end
+    return table.concat(parts, ',')
+end
+
+-- Adds one call to store[key] = { calls, signatures = { [sig] = { count, example } }, sigCount }.
+-- Returns false when a cap stopped it from being recorded.
+function Pure.spyAdd(store, remoteCount, key, sig, example, caps)
+    local e = store[key]
+    if not e then
+        if remoteCount >= caps.remotes then return false, remoteCount end
+        e = { calls = 0, signatures = {}, sigCount = 0 }
+        store[key] = e
+        remoteCount = remoteCount + 1
+    end
+    e.calls = e.calls + 1
+    local s = e.signatures[sig]
+    if s then s.count = s.count + 1 return true, remoteCount end
+    if e.sigCount >= caps.signatures then return false, remoteCount end
+    e.signatures[sig] = { count = 1, example = example }
+    e.sigCount = e.sigCount + 1
+    return true, remoteCount
+end
+
 -- <<< PURE
 
 return function(State, Tabs, Services, Library)
@@ -270,14 +341,20 @@ local LIMITS = {
     YieldEvery          = 250,
     MaxString           = 400,
     TreeMaxGroups       = 120,
-    TreeMaxNodes        = 60000,
+    TreeMaxNodes        = 60000,   -- per root service, so one big root cannot starve the others
+    TreeMaxTotal        = 220000,  -- across all roots
     TreeAttrs           = 24,
     TreeDepth = {
         Workspace = 5, ReplicatedStorage = 9, ReplicatedFirst = 6,
         StarterPlayer = 6, StarterGui = 6, StarterPack = 4,
         Lighting = 2, Teams = 2, SoundService = 2, Players = 6,
     },
-    MaxScripts          = 3000,
+    MaxScripts          = 4500,
+    SpyMaxRemotes       = 400,
+    SpyMaxSignatures    = 300,
+    SpyArgDepth         = 3,
+    SpyArgKeys          = 14,
+    SpyString           = 80,
     DecompileTimeout    = 12,
     MaxCallSitesPerScript = 200,
     MaxCallSiteText     = 240,
@@ -760,16 +837,20 @@ end
 
 local function sectionTree(ctx)
     local budget = { n = 0 }
-    local roots = {}
+    local roots, total, truncatedRoots = {}, 0, {}
     for ti, name in ipairs(ROOT_NAMES) do
         ctx.progress(ti - 1, #ROOT_NAMES, name)
-        local svc = not ctx.cancelled() and getService(name)
+        local svc = not ctx.cancelled() and total < LIMITS.TreeMaxTotal and getService(name)
         if svc then
+            budget = { n = 0 }                      -- each root gets its own node budget
             local depth = LIMITS.TreeDepth[name] or 3
             local ok, node = pcall(treeNode, svc, 0, depth, budget)
             roots[#roots + 1] = ok and node or { n = name, error = tostring(node) }
+            total = total + budget.n
+            if budget.n >= LIMITS.TreeMaxNodes then truncatedRoots[#truncatedRoots + 1] = name end
         end
     end
+    budget = { n = total }
     local nils = {}
     for _, inst in ipairs(nilInstances()) do
         local ok, node = pcall(treeNode, inst, 0, 2, budget)
@@ -777,8 +858,9 @@ local function sectionTree(ctx)
         pace()
     end
     ctx.count = budget.n
-    ctx.truncated = budget.n >= LIMITS.TreeMaxNodes
+    ctx.truncated = (#truncatedRoots > 0 or total >= LIMITS.TreeMaxTotal) or nil
     return 'tree.json', {
+        truncatedRoots = array(truncatedRoots),
         schema = 'n=name c=class v=value a=attributes tags k=children x=identical-sibling-count (first expanded) unexpanded=child count not walked',
         depthByRoot = LIMITS.TreeDepth,
         roots = array(roots),
@@ -835,7 +917,7 @@ local function collectScripts()
         e.path = pathOf(e.inst)
         if includeCore or not Pure.isCorePath(e.path) then kept[#kept + 1] = e end
     end
-    table.sort(kept, function(a, b) return a.path < b.path end)
+    table.sort(kept, function(a, b) return Pure.scriptLess(a.path, b.path) end)
     return kept, #list - #kept
 end
 
@@ -968,34 +1050,43 @@ local function sectionRemotes(ctx, shared)
     end
 
     local mentions = shared.mentions or {}
-    local out = {}
+    local out, inaccessible = {}, {}
     for ri, inst in ipairs(found) do
         if ctx.cancelled() then break end
-        ctx.progress(ri - 1, #found, inst.Name)
-        local rec = {
-            path = pathOf(inst), class = inst.ClassName, name = inst.Name,
-            attributes = attributesOf(inst, 32),
-        }
-        local cls = inst.ClassName
-        if cls == 'RemoteEvent' or cls == 'UnreliableRemoteEvent' then
-            rec.onClientEvent = handlersOf(inst.OnClientEvent)
-        elseif cls == 'BindableEvent' then
-            rec.event = handlersOf(inst.Event)
-        end
-        if (cls == 'RemoteFunction' or cls == 'BindableFunction') and type(X.getcallbackvalue) == 'function' then
-            local member = cls == 'RemoteFunction' and 'OnClientInvoke' or 'OnInvoke'
-            local ok, cb = pcall(X.getcallbackvalue, inst, member)
-            if ok and type(cb) == 'function' then
-                rec[member] = inspectFunction(cb, true)
-                local s = scriptOfFn(cb)
-                if s then rec[member].script = pathOf(s) end
-            elseif ok then
-                rec[member] = 'not set'
+        local okName, nm = pcall(function() return inst.Name end)
+        ctx.progress(ri - 1, #found, okName and nm or '?')
+        -- One protected instance must not take the whole section down (the old code did).
+        local okRec, rec = pcall(function()
+            local rec = {
+                path = pathOf(inst), class = inst.ClassName, name = inst.Name,
+                attributes = attributesOf(inst, 32),
+            }
+            local cls = inst.ClassName
+            if cls == 'RemoteEvent' or cls == 'UnreliableRemoteEvent' then
+                rec.onClientEvent = handlersOf(inst.OnClientEvent)
+            elseif cls == 'BindableEvent' then
+                rec.event = handlersOf(inst.Event)
             end
+            if (cls == 'RemoteFunction' or cls == 'BindableFunction') and type(X.getcallbackvalue) == 'function' then
+                local member = cls == 'RemoteFunction' and 'OnClientInvoke' or 'OnInvoke'
+                local ok, cb = pcall(X.getcallbackvalue, inst, member)
+                if ok and type(cb) == 'function' then
+                    rec[member] = inspectFunction(cb, true)
+                    local s = scriptOfFn(cb)
+                    if s then rec[member].script = pathOf(s) end
+                elseif ok then
+                    rec[member] = 'not set'
+                end
+            end
+            local mine = mentions[inst.Name]
+            if mine and #mine > 0 then rec.mentions = array(mine) end
+            return rec
+        end)
+        if okRec then
+            out[#out + 1] = rec
+        elseif #inaccessible < 50 then
+            inaccessible[#inaccessible + 1] = { name = okName and nm or '?', error = tostring(rec) }
         end
-        local mine = mentions[inst.Name]
-        if mine and #mine > 0 then rec.mentions = array(mine) end
-        out[#out + 1] = rec
         pace()
     end
     table.sort(out, function(a, b) return a.path < b.path end)
@@ -1005,6 +1096,7 @@ local function sectionRemotes(ctx, shared)
         getconnections = type(X.getconnections) == 'function',
         getcallbackvalue = type(X.getcallbackvalue) == 'function',
         skippedInstances = skipped,
+        inaccessible = array(inaccessible),
         remotes = array(out),
     }
 end
@@ -1436,6 +1528,89 @@ end
 --  SECTION TABLE
 -- ================================================================
 
+-- ================================================================
+--  SECTION: remotespy
+--  Records what the game itself sends. Start, play for a while (do the thing you want
+--  to learn: slash, buy, grab, reload), stop, then dump. Calls made by this executor
+--  (checkcaller) are ignored. The hook stays installed after Stop but does nothing.
+-- ================================================================
+
+local spy = { on = false, hooked = false, store = {}, remotes = 0, started = nil, stopped = nil, dropped = 0 }
+
+local function spyRecord(self, method, n, ...)
+    local args = table.pack(...)
+    local okPath, path = pcall(pathOf, self)
+    if not okPath then return end
+    local key = path .. '|' .. method
+    local sig = Pure.callSignature(args, n, typeof, 32)
+    local e = spy.store[key]
+    if e and e.signatures[sig] then          -- hot path: already seen, only count it
+        e.calls = e.calls + 1
+        e.signatures[sig].count = e.signatures[sig].count + 1
+        return
+    end
+    local example = {}
+    for i = 1, n do
+        example[i] = Pure.describeArg(args[i], function(v)
+            return Pure.tagValue(v, typeof, TYPE_HANDLERS, LIMITS.SpyString)
+        end, LIMITS.SpyArgDepth, LIMITS.SpyArgKeys)
+    end
+    local added, count = Pure.spyAdd(spy.store, spy.remotes, key, sig, example,
+        { remotes = LIMITS.SpyMaxRemotes, signatures = LIMITS.SpyMaxSignatures })
+    spy.remotes = count
+    if not added then spy.dropped = spy.dropped + 1 end
+end
+
+local function installSpy()
+    if spy.hooked then return true end
+    local hook, getm = cap('hookmetamethod'), cap('getnamecallmethod')
+    if type(hook) ~= 'function' or type(getm) ~= 'function' then
+        return false, 'hookmetamethod / getnamecallmethod missing'
+    end
+    local checkc = cap('checkcaller')
+    local wrap = cap('newcclosure') or function(f) return f end
+    local old
+    old = hook(game, '__namecall', wrap(function(self, ...)
+        if spy.on then
+            local method = getm()
+            if (method == 'FireServer' or method == 'InvokeServer') and typeof(self) == 'Instance'
+                and not (type(checkc) == 'function' and checkc()) then
+                pcall(spyRecord, self, method, select('#', ...), ...)
+            end
+        end
+        return old(self, ...)
+    end))
+    spy.hooked = true
+    return true
+end
+
+local function sectionRemoteSpy(ctx)
+    if not spy.started then
+        ctx.status, ctx.reason = 'skipped', 'remote spy was never started (Start spy, play, then dump)'
+        return nil
+    end
+    local list = {}
+    for key, e in pairs(spy.store) do
+        local path, method = key:match('^(.*)|(%w+)$')
+        local sigs = {}
+        for sig, info in pairs(e.signatures) do
+            sigs[#sigs + 1] = { signature = sig, count = info.count, example = info.example }
+        end
+        table.sort(sigs, function(a, b) return a.count > b.count end)
+        list[#list + 1] = { path = path, method = method, calls = e.calls, signatures = array(sigs) }
+    end
+    table.sort(list, function(a, b) return a.calls > b.calls end)
+    ctx.count = #list
+    ctx.truncated = spy.dropped > 0 or nil
+    return 'remote_spy.json', {
+        note = 'Arguments the game itself passed to FireServer / InvokeServer while the spy ran. signature keeps short strings literally (action names) and reduces everything else to its type; example is the first call with that signature. Tables are expanded to a few levels.',
+        running = spy.on,
+        seconds = math.floor(((spy.stopped or os.clock()) - spy.started) * 10) / 10,
+        droppedBecauseOfCaps = spy.dropped,
+        remotes = array(list),
+    }
+end
+
 local SECTIONS = {
     tree       = sectionTree,
     scripts    = sectionScripts,
@@ -1446,9 +1621,10 @@ local SECTIONS = {
     world      = sectionWorld,
     animations = sectionAnimations,
     env        = sectionEnv,
+    remotespy  = sectionRemoteSpy,
 }
 
-local FULL_ORDER = { 'scripts', 'remotes', 'gc', 'modules', 'player', 'world', 'animations', 'env', 'tree' }
+local FULL_ORDER = { 'scripts', 'remotes', 'gc', 'modules', 'player', 'world', 'animations', 'env', 'tree', 'remotespy' }
 
 local function executorInfo()
     local name, ver = 'unknown', ''
@@ -1509,7 +1685,7 @@ local OVERLAY = {
     SubText    = Color3.fromRGB(150, 150, 170),
 }
 
-local SECTION_WEIGHTS = { scripts = 50, gc = 15, modules = 10, tree = 10, remotes = 6, world = 3, player = 2, animations = 2, env = 1 }
+local SECTION_WEIGHTS = { scripts = 50, gc = 15, modules = 10, tree = 10, remotes = 6, world = 3, player = 2, animations = 2, env = 1, remotespy = 1 }
 
 local function overlayParent()
     local gethui = cap('gethui', 'get_hidden_gui')
@@ -1783,6 +1959,17 @@ Grp:AddButton({ Text = 'GC Closures (constants / upvalues)', Func = function() r
 Grp:AddButton({ Text = 'Module Shapes', Func = function() runDump({ 'modules' }) end })
 Grp:AddButton({ Text = 'Player + World + Animations', Func = function() runDump({ 'player', 'world', 'animations' }) end })
 Grp:AddButton({ Text = 'Instance Tree (JSON)', Func = function() runDump({ 'tree' }) end })
+Grp:AddButton({ Text = 'Remote spy: START (then play)', Func = function()
+    local ok, err = installSpy()
+    if not ok then return Library:Notify('Remote spy unavailable: ' .. tostring(err), 6) end
+    spy.on, spy.started, spy.stopped = true, spy.started or os.clock(), nil
+    Library:Notify('Remote spy running. Do the actions you want captured, then press STOP.', 5)
+end })
+Grp:AddButton({ Text = 'Remote spy: STOP', Func = function()
+    spy.on, spy.stopped = false, os.clock()
+    Library:Notify(string.format('Remote spy stopped: %d remotes, %d signatures dropped by caps.', spy.remotes, spy.dropped), 6)
+end })
+Grp:AddButton({ Text = 'Remote spy: dump to file', Func = function() runDump({ 'remotespy' }) end })
 
 Grp:AddToggle('UD_IncludeCore', { Text = 'Include Roblox core scripts', Default = false })
 Grp:AddToggle('UD_RequireAll', { Text = 'Require unloaded modules (runs their code)', Default = false })
