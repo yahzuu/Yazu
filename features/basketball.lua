@@ -457,6 +457,160 @@ function Pure.smallServers(list, currentJobId, maxPlayers, limit)
     return ok
 end
 
+-- ── Move reader (dribble moves seen on any player) ────────────
+-- Players' models carry the server's own move record: LastDribblePackage
+-- ("Crossover 1", "StepBack 1"), LastDribbleDirection, LastDribbleEscape,
+-- LastEscapeTime, Hand, Sprinting, Stamina, InPost, InRetreat. Animation
+-- names are the package plus a side: "Spin 1 L", "Push Cross R".
+
+-- "Spin 1 L" -> "Spin 1", "SnatchBack 2 R" -> "SnatchBack 2", "Sidestep1R" -> "Sidestep1"
+function Pure.stripSide(name)
+    if type(name) ~= 'string' then return nil end
+    local s = name:gsub('%s+$', '')
+    s = s:gsub('(%d)%s*[LR]R?$', '%1'):gsub('%s+[LR]$', '')
+    return s
+end
+
+local NOT_DRIBBLE = { 'Layup', 'Dunk', 'Gather', 'Pass', 'Hook', 'Interception', 'Block', 'Rebound',
+    'Celebrat', 'Jumpshot', 'Floater', 'Shot', 'Hang', 'Emote', 'Idle', 'Fade', 'Catch', 'Landing', 'Push' }
+local DRIBBLE_WORDS = { 'Cross', 'Behind', 'Spin', 'Snatch', 'Step', 'Hesitation', 'Tween', 'Escape',
+    'Jab', 'BTB', 'Between', 'Breakdown', 'Retreat', 'Combo', 'Misdirection', 'Wrap' }
+-- Is an animation name (side already stripped) a dribble move? Needs a number at
+-- the end like the packages do. "Hang Cross" / "Push Cross" are dribbles too.
+function Pure.isDribbleName(n)
+    if type(n) ~= 'string' or not (n:match('%d+$') or n:match('Cross$')) then return false end
+    local dribbleCross = n:match('Hang Cross') or n:match('Push Cross')
+    if not dribbleCross then
+        for _, w in ipairs(NOT_DRIBBLE) do if n:find(w, 1, true) then return false end end
+    end
+    for _, w in ipairs(DRIBBLE_WORDS) do if n:find(w, 1, true) then return true end end
+    return false
+end
+
+-- "Standing SnatchBack 2" -> "Standing SnatchBack"
+function Pure.family(pkg)
+    if type(pkg) ~= 'string' then return nil end
+    return (pkg:gsub('%s*%d+$', ''))
+end
+
+function Pure.newMoveLog()
+    return { moves = {}, combos = {}, dupes = {}, total = 0, chains = {} }
+end
+
+local function bump(t, k, by) if k ~= nil and k ~= '' then t[k] = (t[k] or 0) + (by or 1) end end
+
+local function closeChain(log, who)
+    local c = log.chains[who]
+    if c and #c.list >= 2 then bump(log.combos, table.concat(c.list, ' > ')) end
+    log.chains[who] = nil
+end
+
+-- ev = { who, move, t, dir, escape, sprint, speed, hand, keys, post, retreat }
+-- window = max seconds between two moves to count them as one combo.
+-- Returns the gap since this player's last move (nil if first / too long).
+function Pure.logMove(log, ev, window)
+    window = window or 1.2
+    local m = log.moves[ev.move]
+    if not m then
+        m = { n = 0, gapN = 0, gapSum = 0, sprint = 0, stand = 0, escape = 0, post = 0, retreat = 0,
+            dirs = {}, keys = {}, after = {}, hands = {} }
+        log.moves[ev.move] = m
+    end
+    m.n += 1
+    log.total += 1
+    if ev.sprint then m.sprint += 1 end
+    if (ev.speed or 0) < 2 then m.stand += 1 end
+    if ev.escape then m.escape += 1 end
+    if ev.post then m.post += 1 end
+    if ev.retreat then m.retreat += 1 end
+    bump(m.dirs, ev.dir)
+    bump(m.keys, ev.keys)
+    bump(m.hands, ev.hand)
+
+    local c = log.chains[ev.who]
+    local gap = c and (ev.t - c.lastT) or nil
+    if gap and gap <= window then
+        m.gapN += 1
+        m.gapSum += gap
+        if not m.gapMin or gap < m.gapMin then m.gapMin = gap end
+        bump(m.after, c.list[#c.list])
+        if c.list[#c.list] == ev.move then bump(log.dupes, ev.move) end
+        c.list[#c.list + 1] = ev.move
+        c.lastT = ev.t
+        if #c.list >= 6 then closeChain(log, ev.who) end
+    else
+        if c then closeChain(log, ev.who) end
+        log.chains[ev.who] = { list = { ev.move }, lastT = ev.t }
+        gap = nil
+    end
+    return gap
+end
+
+-- Finish combos whose player stopped moving for longer than `window`.
+function Pure.flushChains(log, now, window)
+    for who, c in pairs(log.chains) do
+        if now - c.lastT > (window or 1.2) then closeChain(log, who) end
+    end
+end
+
+local function topKeys(t, n)
+    local arr = {}
+    for k, v in pairs(t or {}) do arr[#arr + 1] = { k = k, v = v } end
+    table.sort(arr, function(a, b) if a.v ~= b.v then return a.v > b.v end return a.k < b.k end)
+    local out = {}
+    for i = 1, math.min(n, #arr) do out[i] = string.format('%s(%d)', arr[i].k, arr[i].v) end
+    return table.concat(out, ' ')
+end
+Pure.topKeys = topKeys
+
+local function pct(a, n) return n > 0 and math.floor(100 * a / n + 0.5) or 0 end
+
+-- Readable report. Returns a list of lines.
+function Pure.moveReport(log, dribbleDelay)
+    local lines = {}
+    local function add(...) lines[#lines + 1] = string.format(...) end
+    add('DRIBBLE MOVES SEEN: %d', log.total or 0)
+    if dribbleDelay then add('Your keyboard dribble window (game setting): %.3fs. Letters pressed inside it make one combo.', dribbleDelay) end
+    add('')
+    local names = {}
+    for k in pairs(log.moves) do names[#names + 1] = k end
+    table.sort(names, function(a, b)
+        local na, nb = log.moves[a].n, log.moves[b].n
+        if na ~= nb then return na > nb end
+        return a < b
+    end)
+    for _, k in ipairs(names) do
+        local m = log.moves[k]
+        add('%s  x%d', k, m.n)
+        if m.gapN > 0 then
+            add('   after another move: fastest %.2fs, average %.2fs', m.gapMin, m.gapSum / m.gapN)
+        end
+        add('   sprinting %d%%  standing %d%%  escape %d%%  post %d%%  retreat %d%%',
+            pct(m.sprint, m.n), pct(m.stand, m.n), pct(m.escape, m.n), pct(m.post, m.n), pct(m.retreat, m.n))
+        if next(m.dirs) then add('   direction: %s', topKeys(m.dirs, 4)) end
+        if next(m.keys) then add('   your keys: %s', topKeys(m.keys, 4)) end
+        if next(m.after) then add('   comes after: %s', topKeys(m.after, 4)) end
+    end
+    add('')
+    add('COMBOS (2+ moves inside the combo window)')
+    local combos = topKeys(log.combos, 40)
+    if combos == '' then add('   none yet') else
+        local arr = {}
+        for k, v in pairs(log.combos) do arr[#arr + 1] = { k = k, v = v } end
+        table.sort(arr, function(a, b) if a.v ~= b.v then return a.v > b.v end return a.k < b.k end)
+        for i = 1, math.min(40, #arr) do add('   x%d  %s', arr[i].v, arr[i].k) end
+    end
+    add('')
+    add('DUPES (same move twice in a row)')
+    if not next(log.dupes) then add('   none yet') else
+        local arr = {}
+        for k, v in pairs(log.dupes) do arr[#arr + 1] = { k = k, v = v } end
+        table.sort(arr, function(a, b) if a.v ~= b.v then return a.v > b.v end return a.k < b.k end)
+        for _, e in ipairs(arr) do add('   x%d  %s', e.v, e.k) end
+    end
+    return lines
+end
+
 -- <<< PURE
 
 return function(State, Tabs, Services, Library)
@@ -1915,8 +2069,12 @@ local function loadBuild()
     task.spawn(function()
         local fn = resolve({ 'ReplicatedStorage', 'Aero', 'AeroRemoteServices', 'PlayerService', 'GetProfileData' })
         if not fn or not fn:IsA('RemoteFunction') then build.source = 'GetProfileData not found'; return end
-        local ok, _, slot = pcall(function() return fn:InvokeServer() end)
-        if ok then setSlot(slot) else build.source = 'GetProfileData failed' end
+        local ok, prof, slot = pcall(function() return fn:InvokeServer() end)
+        if ok then
+            setSlot(slot)
+            -- Keyboard dribble window (Input.Keyboard AddToCombo L39-L66)
+            pcall(function() build.dribbleDelay = tonumber(prof.SavedSettings.Gameplay.Keyboard.DribbleDelay) end)
+        else build.source = 'GetProfileData failed' end
     end)
 end
 do
@@ -2268,162 +2426,397 @@ connect(RunService.RenderStepped, function()
 end)
 
 -- ================================================================
---  UI
+--  MOVE READER
+--  Reads the move record the server puts on every player's model
+--  (LastDribblePackage + direction/escape/hand) and the dribble
+--  animations each model plays (catches the same move twice in a
+--  row). Logs every move, the gap between moves, the conditions, the
+--  combos and dupes. Saved to YazuDumper/ so it adds up across games.
+-- ================================================================
+local MOVES_FILE = 'YazuDumper/basketball_moves.json'
+local REPORT_FILE = 'YazuDumper/basketball_moves.txt'
+local moveLog = Pure.newMoveLog()
+local reader = { seen = {}, anims = {}, tags = {}, keys = {}, dirty = false, lastSave = os.clock() }
+
+do -- load what earlier games recorded
+    if type(readfile) == 'function' and type(isfile) == 'function' then
+        local ok, data = pcall(function()
+            if not isfile(MOVES_FILE) then return nil end
+            return HttpService:JSONDecode(readfile(MOVES_FILE))
+        end)
+        if ok and type(data) == 'table' and type(data.moves) == 'table' then
+            moveLog.moves, moveLog.combos, moveLog.dupes = data.moves, data.combos or {}, data.dupes or {}
+            moveLog.total = tonumber(data.total) or 0
+        end
+    end
+end
+
+local function saveMoves()
+    if type(writefile) ~= 'function' then return false end
+    local ok = pcall(function()
+        if type(isfolder) == 'function' and type(makefolder) == 'function' and not isfolder('YazuDumper') then
+            makefolder('YazuDumper')
+        end
+        writefile(MOVES_FILE, HttpService:JSONEncode({ moves = moveLog.moves, combos = moveLog.combos,
+            dupes = moveLog.dupes, total = moveLog.total }))
+        writefile(REPORT_FILE, table.concat(Pure.moveReport(moveLog, build.dribbleDelay), '\n'))
+    end)
+    reader.dirty = false
+    reader.lastSave = os.clock()
+    return ok
+end
+onCleanup(function() if reader.dirty then saveMoves() end end)
+
+-- Your own key presses, so the log can say which letters made which move.
+-- Plain Z X C V H only: custom binds are UNCONFIRMED.
+local DRIB_KEYS = { [Enum.KeyCode.Z] = 'Z', [Enum.KeyCode.X] = 'X', [Enum.KeyCode.C] = 'C', [Enum.KeyCode.V] = 'V', [Enum.KeyCode.H] = 'H' }
+connect(UserInputService.InputBegan, function(input, processed)
+    if processed then return end
+    local k = DRIB_KEYS[input.KeyCode]
+    if k then reader.keys[#reader.keys + 1] = { k = k, t = os.clock() } end
+    while #reader.keys > 12 do table.remove(reader.keys, 1) end
+end)
+local function myRecentKeys(now)
+    local win = (build.dribbleDelay or 0.15) + 0.45
+    local s = ''
+    for _, e in ipairs(reader.keys) do if now - e.t <= win then s = s .. e.k end end
+    reader.keys = {}
+    return s ~= '' and s or nil
+end
+
+local function moveTag(model)
+    local t = reader.tags[model]
+    if t and t.gui.Parent then return t end
+    local gui = Instance.new('BillboardGui')
+    gui.Name, gui.AlwaysOnTop, gui.Size, gui.StudsOffset = 'YazuMove', true, UDim2.fromOffset(200, 34), Vector3.new(0, 4.2, 0)
+    local lbl = Instance.new('TextLabel')
+    lbl.BackgroundTransparency, lbl.Size = 1, UDim2.fromScale(1, 1)
+    lbl.Font, lbl.TextSize, lbl.TextColor3, lbl.TextStrokeTransparency = Enum.Font.GothamBold, 14, Color3.fromRGB(255, 220, 90), 0.3
+    lbl.TextWrapped = true
+    lbl.Parent = gui
+    local parent
+    if type(gethui) == 'function' then local ok, h = pcall(gethui); if ok then parent = h end end
+    gui.Parent = parent or game:GetService('CoreGui')
+    t = { gui = gui, lbl = lbl, untilT = 0 }
+    reader.tags[model] = t
+    return t
+end
+onCleanup(function() for _, t in pairs(reader.tags) do pcall(function() t.gui:Destroy() end) end end)
+
+local function recordMove(player, model, move, now)
+    local me = player == LocalPlayer
+    if me and not on('BB_MoveMe') then return end
+    local last = reader.seen[model]
+    if last and last.move == move and now - last.t < 0.2 then return end -- same event from attribute + animation
+    reader.seen[model] = { move = move, t = now }
+    local root = rootOfModel(model)
+    local sv = attr(model, 'ServerVelocity')
+    local vel = typeof(sv) == 'Vector3' and sv or (root and root.AssemblyLinearVelocity) or Vector3.zero
+    local ev = {
+        who = player.Name, move = move, t = now,
+        dir = attr(model, 'LastDribbleDirection'),
+        escape = attr(model, 'LastDribbleEscape') == true,
+        sprint = attr(model, 'Sprinting') == true,
+        speed = Vector3.new(vel.X, 0, vel.Z).Magnitude,
+        hand = attr(model, 'Hand'),
+        post = attr(model, 'InPost') == true,
+        retreat = attr(model, 'InRetreat') == true or attr(model, 'Retreating') == true,
+        keys = me and myRecentKeys(now) or nil,
+    }
+    local gap = Pure.logMove(moveLog, ev, opt('BB_ComboWindow', 1.2))
+    reader.dirty = true
+    if on('BB_MoveTags') then
+        local t = moveTag(model)
+        t.gui.Adornee = model:FindFirstChild('Head') or root
+        t.lbl.Text = move .. (gap and string.format('  +%.2fs', gap) or '') .. (ev.keys and ('  [' .. ev.keys .. ']') or '')
+        t.gui.Enabled = true
+        t.untilT = now + 1.6
+    end
+end
+
+local function hookAnimator(player, model)
+    if reader.anims[model] then return end
+    local animator = model:FindFirstChildWhichIsA('Animator', true)
+    if not animator then return end
+    reader.anims[model] = true
+    local c = animator.AnimationPlayed:Connect(function(track)
+        if not on('BB_MoveReader') then return end
+        local a = track and track.Animation
+        local name = Pure.stripSide(a and a.Name or track.Name)
+        -- Only repeats come from here: a new move also changes LastDribblePackage
+        -- (recorded in the loop), the same move twice in a row does not.
+        local pkg = attr(model, 'LastDribblePackage')
+        if Pure.isDribbleName(name) and type(pkg) == 'string' and Pure.stripSide(pkg) == name then
+            recordMove(player, model, pkg, os.clock())
+        end
+    end)
+    onCleanup(function() c:Disconnect() end)
+    model.AncestryChanged:Connect(function(_, parent)
+        if parent == nil then c:Disconnect(); reader.anims[model] = nil; reader.seen[model] = nil end
+    end)
+end
+
+local readerAcc = 0
+connect(RunService.Heartbeat, function(dt)
+    if not on('BB_MoveReader') then return end
+    local now = os.clock()
+    for _, p in ipairs(Players:GetPlayers()) do
+        local model = modelOf(p)
+        if model then
+            hookAnimator(p, model)
+            local pkg = attr(model, 'LastDribblePackage')
+            local esc = attr(model, 'LastEscapeTime')
+            local st = reader.seen['attr:' .. p.Name]
+            if not st then
+                reader.seen['attr:' .. p.Name] = { pkg = pkg, esc = esc } -- what was there before we looked
+            elseif type(pkg) == 'string' and pkg ~= '' and (pkg ~= st.pkg or esc ~= st.esc) then
+                st.pkg, st.esc = pkg, esc
+                recordMove(p, model, pkg, now)
+            end
+        end
+    end
+    readerAcc = readerAcc + dt
+    if readerAcc >= 0.5 then
+        readerAcc = 0
+        Pure.flushChains(moveLog, now, opt('BB_ComboWindow', 1.2))
+        for model, t in pairs(reader.tags) do
+            if now > t.untilT or not model.Parent then t.gui.Enabled = false end
+        end
+        if reader.dirty and now - reader.lastSave > 60 then saveMoves() end
+    end
+end)
+
+-- ================================================================
+--  UI  (short labels; details live in hover tooltips, and each
+--  feature's settings only show while that feature is on)
 -- ================================================================
 
-local Shoot = Tab:AddLeftGroupbox('Shooting')
-Shoot:AddToggle('BB_AutoRelease', { Text = 'Auto Release', Default = true })
-Shoot:AddToggle('BB_SpaceSkip', { Text = 'Let Me Space Make (no auto release after Space)', Default = false })
-Shoot:AddToggle('BB_AutoTiming', { Text = 'Per-Animation Learning (optional)', Default = false })
-Shoot:AddToggle('BB_PerfectOnly', { Text = 'Train On Perfects Only', Default = true })
-Shoot:AddToggle('BB_LearnManual', { Text = 'Learn From My Releases', Default = false })
-Shoot:AddToggle('BB_AutoLayup', { Text = 'Auto Release Layups', Default = true })
-Shoot:AddToggle('BB_DropDupe', { Text = 'Drop My Extra Release (stops auto-layup jellies)', Default = true })
-Shoot:AddToggle('BB_AutoJelly', { Text = 'Auto Release Jellies (double-tap shoot)', Default = false })
-Shoot:AddToggle('BB_AnyMeter', { Text = 'Track Unknown Meter Actions', Default = false })
-Shoot:AddToggle('BB_AutoMoving', { Text = 'Auto-Adjust Fade/Moving Shots', Default = true })
-Shoot:AddToggle('BB_PingComp', { Text = 'Prefire for Ping', Default = true })
-Shoot:AddToggle('BB_Smooth', { Text = 'Between-Frame Timing', Default = true })
-Shoot:AddToggle('BB_FpsUnlock', { Text = 'Unlock FPS (240) for timing', Default = true })
+-- Settings box that only shows while toggle `id` is on. Falls back to the
+-- plain box on a UI library without dependency boxes.
+local function dep(box, id, build)
+    local ok, d = pcall(function() return box:AddDependencyBox() end)
+    if not ok or type(d) ~= 'table' then build(box) return end
+    build(d)
+    pcall(function() d:SetupDependencies({ { Toggles[id], true } }) end)
+end
+
+-- ── Shooting ──────────────────────────────────────────────────
+local ShootBox = Tab:AddLeftTabbox('Shooting')
+local Shoot = ShootBox:AddTab('Shoot')
+local Learn = ShootBox:AddTab('Learn')
+local Debug = ShootBox:AddTab('Debug')
+
+Shoot:AddToggle('BB_AutoRelease', { Text = 'Auto Release', Default = true,
+    Tooltip = 'Releases on time for your ping on every meter type. No training needed.' })
+dep(Shoot, 'BB_AutoRelease', function(b)
+    b:AddToggle('BB_AutoLayup', { Text = 'Layups Too', Default = true })
+    b:AddToggle('BB_AutoMoving', { Text = 'Adjust Moving Shots', Default = true, Tooltip = 'Fades and moving shots.' })
+    b:AddToggle('BB_SpaceSkip', { Text = 'Skip Space Shots', Default = false, Tooltip = 'No auto release after Space, so you can time those yourself.' })
+    b:AddToggle('BB_DropDupe', { Text = 'Ignore My Extra Release', Default = true, Tooltip = 'Stops accidental jellies on auto layups.' })
+    b:AddToggle('BB_AutoJelly', { Text = 'Jelly Layups', Default = false, Tooltip = 'Double-taps shoot on layups.' })
+    b:AddSlider('BB_ExtraLeadMs', { Text = 'Nudge (ms)', Default = 0, Min = -100, Max = 150, Rounding = 0,
+        Tooltip = '+ releases earlier, - later.' })
+end)
+Shoot:AddToggle('BB_FpsUnlock', { Text = 'Unlock FPS (240)', Default = true })
 if Toggles.BB_FpsUnlock and Toggles.BB_FpsUnlock.OnChanged then Toggles.BB_FpsUnlock:OnChanged(applyFps) end
 applyFps()
-Shoot:AddSlider('BB_ExtraLeadMs', { Text = 'Extra Lead (ms)', Default = 0, Min = -100, Max = 150, Rounding = 0 })
-Shoot:AddButton({ Text = 'Show Learned Targets', Func = function()
+if not ShootRemote then Shoot:AddLabel('!! Shoot remote missing: Auto Release off', true) end
+
+Learn:AddToggle('BB_AutoTiming', { Text = 'Learn Per Animation', Default = false, Tooltip = 'Optional. Tunes each jumpshot from your results.' })
+Learn:AddToggle('BB_PerfectOnly', { Text = 'Perfects Only', Default = true })
+Learn:AddToggle('BB_LearnManual', { Text = 'Learn My Releases', Default = false })
+Learn:AddToggle('BB_PingComp', { Text = 'Ping Prefire', Default = true })
+Learn:AddToggle('BB_Smooth', { Text = 'Sub-Frame Timing', Default = true })
+Learn:AddToggle('BB_AnyMeter', { Text = 'Unknown Meters', Default = false })
+Learn:AddButton({ Text = 'Learned Targets', Func = function()
     local parts = {}
     for k, st in pairs(learn) do
-        parts[#parts + 1] = string.format('%s=%.3f (%d perfect)', k, aimFor(k), st.perfects or 0)
+        parts[#parts + 1] = string.format('%s=%.3f (%d)', k, aimFor(k), st.perfects or 0)
     end
     table.sort(parts)
-    Library:Notify(#parts > 0 and table.concat(parts, '  ') or 'No targets yet: take a few shots with Auto Timing on', 8)
+    Library:Notify(#parts > 0 and table.concat(parts, '  ') or 'Nothing learned yet', 8)
 end })
-Shoot:AddButton({ Text = 'Recalibrate (current animation)', Func = function()
+Learn:AddButton({ Text = 'Reset This Animation', Func = function()
     recalibrate(false)
-    Library:Notify('Recalibrating this jumpshot animation: back to the default prefire, then it re-learns', 6)
+    Library:Notify('This jumpshot reset', 4)
 end })
-Shoot:AddButton({ Text = 'Recalibrate All', Func = function()
+Learn:AddButton({ Text = 'Reset All', Func = function()
     recalibrate(true)
-    Library:Notify('All learned release points cleared')
+    Library:Notify('All learning cleared', 4)
 end })
-Shoot:AddDivider()
-Shoot:AddToggle('BB_Debug', { Text = 'Debug Panel', Default = false })
-Shoot:AddToggle('BB_AutoSaveTrace', { Text = 'Auto-save shot traces', Default = false })
-Shoot:AddButton({ Text = 'Save Last Shot Trace', Func = function()
+if not FeedbackRemote then Learn:AddLabel('!! Feedback remote missing: learning off', true) end
+
+Debug:AddToggle('BB_Debug', { Text = 'Debug Panel', Default = false })
+Debug:AddToggle('BB_AutoSaveTrace', { Text = 'Auto-Save Traces', Default = false })
+Debug:AddButton({ Text = 'Save Last Trace', Func = function()
     local path, err = saveTrace(trace.last or trace.current)
     Library:Notify(path and ('Saved workspace/' .. path) or ('Trace: ' .. tostring(err)), 6)
 end })
-Shoot:AddLabel('Prefires by your ping like a manual player, on every meter type, with one aim measured from your Perfects. No training needed. Use Extra Lead (ms) to nudge: + releases earlier, - later.', true)
-if not ShootRemote then Shoot:AddLabel('!! InputService.Shoot remote not found; Auto Release is off', true) end
-if not FeedbackRemote then Shoot:AddLabel('!! InterfaceService.ShowFeedback not found; Auto Timing cannot learn', true) end
 
-local Defense = Tab:AddRightGroupbox('Defense')
-Defense:AddToggle('BB_GuardAssist', { Text = 'Guard Assist', Default = false })
-Defense:AddLabel('Assist Key'):AddKeyPicker('BB_GuardKey', { Default = 'None', Text = 'Guard Assist Key', Mode = 'Hold' })
-Defense:AddToggle('BB_AssistOnGameGuard', { Text = 'Also while holding game guard (G)', Default = true })
-Defense:AddSlider('BB_AssistStrength', { Text = 'Assist Strength', Default = 0.32, Min = 0.05, Max = 1, Rounding = 3 })
-Defense:AddSlider('BB_AssistReactionMs', { Text = 'Reaction Delay (ms)', Default = 130, Min = 0, Max = 500, Rounding = 0 })
-Defense:AddSlider('BB_AssistSmooth', { Text = 'Turn Smoothing (s)', Default = 0.1, Min = 0, Max = 0.5, Rounding = 2 })
-Defense:AddSlider('BB_AssistDeadzone', { Text = 'Loose Zone (studs)', Default = 1.0, Min = 0, Max = 4, Rounding = 1 })
-Defense:AddSlider('BB_AssistIdle', { Text = 'Pull While Standing Still', Default = 0.6, Min = 0, Max = 1, Rounding = 2 })
-Defense:AddSlider('BB_GuardDistance', { Text = 'Guard Distance (studs)', Default = GAME.AssistDistance, Min = 1.5, Max = 8, Rounding = 2 })
-Defense:AddSlider('BB_AssistRange', { Text = 'Target Range (studs)', Default = 25, Min = 5, Max = 80, Rounding = 0 })
-
-local Info = Tab:AddRightGroupbox('Contest')
-Info:AddToggle('BB_ContestMeter', { Text = 'Contest Meter', Default = false })
-Info:AddToggle('BB_ContestPredict', { Text = 'Predict Defender Closeout (speed)', Default = true })
-Info:AddToggle('BB_ContestTiming', { Text = 'Use My Shot Time (measured)', Default = true })
-Info:AddToggle('BB_ContestIStop', { Text = 'Assume I Stop To Shoot', Default = true })
-Info:AddSlider('BB_ContestExtraMs', { Text = 'Extra Lookahead (ms)', Default = 0, Min = -200, Max = 300, Rounding = 0 })
-Info:AddSlider('BB_ContestLookMs', { Text = 'Fixed Lookahead (ms, if shot time off)', Default = 350, Min = 0, Max = 800, Rounding = 0 })
-Info:AddButton({ Text = 'Show My Shot Times', Func = function()
-    local parts = {}
-    for k, st in pairs(shotTimes) do parts[#parts + 1] = string.format('%s %.2fs (%d)', k, st.t, st.n) end
-    table.sort(parts)
-    Library:Notify(#parts > 0 and ('Start -> release: ' .. table.concat(parts, '  ')) or
-        string.format('No shots measured yet: using %.2fs until you take one', GAME.DefaultShotTime), 8)
-end })
-Info:AddButton({ Text = 'Reset Shot Times', Func = function()
-    shotTimes, lastShotKey = {}, nil
-    saveTargets()
-    Library:Notify('Shot times cleared; they re-measure on your next shots')
-end })
-Info:AddSlider('BB_ContestRange', { Text = 'Estimate Range (studs)', Default = GAME.GuardReactRange, Min = 4, Max = 30, Rounding = 0 })
-Info:AddLabel('Top line is an estimate of the contest when your release lands (@ = seconds until then). Shot times are measured per animation from your own shots. "last" is the game\'s real contest % and grade.', true)
-
-local Zones = Tab:AddLeftGroupbox('Shot Zones (floor)')
-Zones:AddToggle('BB_ShotZones', { Text = 'Show Shot Zones', Default = false })
-Zones:AddToggle('BB_ZoneHud', { Text = 'Current Zone Banner', Default = true })
-Zones:AddSlider('BB_ZoneGreen', { Text = 'Green at rating', Default = 80, Min = 25, Max = 99, Rounding = 0 })
-Zones:AddSlider('BB_ZoneYellow', { Text = 'Yellow at rating', Default = 65, Min = 25, Max = 99, Rounding = 0 })
-Zones:AddSlider('BB_ZoneClose', { Text = 'Close Range (studs, guess)', Default = 10, Min = 4, Max = 20, Rounding = 1 })
-Zones:AddSlider('BB_ZoneThree', { Text = 'Three Line (studs)', Default = GAME.ThreeRadius, Min = 25, Max = 40, Rounding = 1 })
-Zones:AddSlider('BB_ZoneDeep', { Text = 'Deep Limit (studs, your pick)', Default = 40, Min = 34, Max = 60, Rounding = 1 })
-Zones:AddSlider('BB_ZoneAlpha', { Text = 'Floor Transparency', Default = 0.78, Min = 0.3, Max = 0.95, Rounding = 2 })
-Zones:AddDivider()
-Zones:AddToggle('BB_ZoneManual', { Text = 'Use Manual Ratings', Default = false })
-Zones:AddSlider('BB_ZoneCloseR', { Text = 'Manual Close Shot', Default = 70, Min = 25, Max = 99, Rounding = 0 })
-Zones:AddSlider('BB_ZoneMidR', { Text = 'Manual Mid Range', Default = 70, Min = 25, Max = 99, Rounding = 0 })
-Zones:AddSlider('BB_ZoneThreeR', { Text = 'Manual Three Point', Default = 70, Min = 25, Max = 99, Rounding = 0 })
-Zones:AddButton({ Text = 'Show My Shooting Ratings', Func = function()
-    build.at = -100
-    loadBuild()
-    task.delay(1.5, function()
-        local r = build.ratings
-        if not next(r) then Library:Notify('Ratings not loaded (' .. build.source .. '); use manual ratings', 6) return end
-        Library:Notify(string.format('%s: Close %s  Mid %s  3PT %s  Moving %s  FT %s', build.source,
-            tostring(r.CloseShot or '?'), tostring(r.MidRangeShot or '?'), tostring(r.ThreePointShot or '?'),
-            tostring(r.MovingShot or '?'), tostring(r.FreeThrow or '?')), 8)
+-- ── Shot zones ────────────────────────────────────────────────
+local Zones = Tab:AddLeftGroupbox('Shot Zones')
+Zones:AddToggle('BB_ShotZones', { Text = 'Floor Zones', Default = false,
+    Tooltip = 'Paints close / mid / three on the floor, colored by your ratings.' })
+dep(Zones, 'BB_ShotZones', function(b)
+    b:AddToggle('BB_ZoneHud', { Text = 'Zone Banner', Default = true })
+    b:AddSlider('BB_ZoneGreen', { Text = 'Green At', Default = 80, Min = 25, Max = 99, Rounding = 0 })
+    b:AddSlider('BB_ZoneYellow', { Text = 'Yellow At', Default = 65, Min = 25, Max = 99, Rounding = 0 })
+    b:AddSlider('BB_ZoneClose', { Text = 'Close Range', Default = 10, Min = 4, Max = 20, Rounding = 1, Tooltip = 'Studs. A guess, set it to taste.' })
+    b:AddSlider('BB_ZoneThree', { Text = 'Three Line', Default = GAME.ThreeRadius, Min = 25, Max = 40, Rounding = 1, Tooltip = 'Game value is 33.5 studs.' })
+    b:AddSlider('BB_ZoneDeep', { Text = 'Deep Limit', Default = 40, Min = 34, Max = 60, Rounding = 1 })
+    b:AddSlider('BB_ZoneAlpha', { Text = 'Transparency', Default = 0.78, Min = 0.3, Max = 0.95, Rounding = 2 })
+    b:AddToggle('BB_ZoneManual', { Text = 'Manual Ratings', Default = false })
+    dep(b, 'BB_ZoneManual', function(m)
+        m:AddSlider('BB_ZoneCloseR', { Text = 'Close', Default = 70, Min = 25, Max = 99, Rounding = 0 })
+        m:AddSlider('BB_ZoneMidR', { Text = 'Mid', Default = 70, Min = 25, Max = 99, Rounding = 0 })
+        m:AddSlider('BB_ZoneThreeR', { Text = 'Three', Default = 70, Min = 25, Max = 99, Rounding = 0 })
     end)
-end })
-Zones:AddLabel('Paints the half you attack: close / mid / three, colored by your build\'s rating for each (green/yellow/red at your thresholds). The three line is the game\'s 33.5 studs; close range and deep limit are guesses you can set.', true)
+    b:AddButton({ Text = 'My Ratings', Func = function()
+        build.at = -100
+        loadBuild()
+        task.delay(1.5, function()
+            local r = build.ratings
+            if not next(r) then Library:Notify('Ratings not loaded, use Manual Ratings', 6) return end
+            Library:Notify(string.format('Close %s  Mid %s  3PT %s  Moving %s  FT %s',
+                tostring(r.CloseShot or '?'), tostring(r.MidRangeShot or '?'), tostring(r.ThreePointShot or '?'),
+                tostring(r.MovingShot or '?'), tostring(r.FreeThrow or '?')), 8)
+        end)
+    end })
+end)
 
+-- ── Ball ──────────────────────────────────────────────────────
+local BallBox = Tab:AddLeftTabbox('Ball')
+local Ball = BallBox:AddTab('Steal / Block')
+local Drib = BallBox:AddTab('Dribble')
+local Moves = BallBox:AddTab('Moves')
+
+Ball:AddToggle('BB_AutoSteal', { Text = 'Auto Steal', Default = false })
+dep(Ball, 'BB_AutoSteal', function(b)
+    b:AddToggle('BB_StealOnlyDribble', { Text = 'Only On Their Moves', Default = false })
+    b:AddSlider('BB_StealRange', { Text = 'Range', Default = 5, Min = 2, Max = 12, Rounding = 1 })
+    b:AddSlider('BB_StealCooldown', { Text = 'Cooldown (s)', Default = 0.8, Min = 0.2, Max = 3, Rounding = 2 })
+end)
+Ball:AddToggle('BB_AutoBlock', { Text = 'Auto Block', Default = false })
+dep(Ball, 'BB_AutoBlock', function(b)
+    b:AddSlider('BB_BlockRange', { Text = 'Range', Default = 7, Min = 2, Max = 15, Rounding = 1 })
+    b:AddSlider('BB_BlockDelayMs', { Text = 'Delay (ms)', Default = 0, Min = 0, Max = 500, Rounding = 0 })
+end)
+Ball:AddToggle('BB_AutoRebound', { Text = 'Auto Rebound', Default = false })
+dep(Ball, 'BB_AutoRebound', function(b)
+    b:AddSlider('BB_ReboundRange', { Text = 'Range', Default = 8, Min = 2, Max = 20, Rounding = 1 })
+    b:AddSlider('BB_ReboundHeight', { Text = 'Max Height', Default = 10, Min = 3, Max = 25, Rounding = 1 })
+end)
+
+Drib:AddLabel('Macro'):AddKeyPicker('BB_DribbleKey', { Default = 'None', Text = 'Dribble Macro', Mode = 'Hold' })
+Drib:AddInput('BB_DribbleCombo', { Default = 'Z,X', Text = 'Combos', Placeholder = 'Z,ZX,C', Finished = true,
+    Tooltip = 'Comma separated, same letters as your keyboard.' })
+Drib:AddSlider('BB_DribbleDelay', { Text = 'Gap (s)', Default = 0.35, Min = 0.05, Max = 1.5, Rounding = 2 })
+Drib:AddToggle('BB_DribbleSprint', { Text = 'As Sprinting', Default = false })
+Drib:AddDivider()
+Drib:AddToggle('BB_AutoDribble', { Text = 'Auto Dribble', Default = false, Tooltip = 'Crosses when the defender bites.' })
+dep(Drib, 'BB_AutoDribble', function(b)
+    b:AddLabel('Hold Key'):AddKeyPicker('BB_AutoDribbleKey', { Default = 'None', Text = 'Auto Dribble (hold)', Mode = 'Hold' })
+    b:AddSlider('BB_BiteSpeed', { Text = 'Bite Speed', Default = 6, Min = 2, Max = 16, Rounding = 1 })
+    b:AddSlider('BB_AutoDribbleRange', { Text = 'Range', Default = 9, Min = 3, Max = 20, Rounding = 1 })
+    b:AddSlider('BB_AutoDribbleGap', { Text = 'Gap (s)', Default = 0.7, Min = 0.2, Max = 2, Rounding = 2 })
+    b:AddToggle('BB_AutoDribbleSnatch', { Text = 'Snatchback On Closeouts', Default = false })
+    b:AddToggle('BB_SwapCross', { Text = 'Swap Cross Sides', Default = false })
+end)
+
+for _, mv in ipairs(MOVES) do
+    Moves:AddLabel(mv.name):AddKeyPicker(mv.key, { Default = 'None', Text = mv.name, Mode = 'Hold' })
+end
+
+-- ── Defense ───────────────────────────────────────────────────
+local DefBox = Tab:AddRightTabbox('Defense')
+local Defense = DefBox:AddTab('Guard')
+local Info = DefBox:AddTab('Contest')
+
+Defense:AddToggle('BB_GuardAssist', { Text = 'Guard Assist', Default = false })
+dep(Defense, 'BB_GuardAssist', function(b)
+    b:AddLabel('Key'):AddKeyPicker('BB_GuardKey', { Default = 'None', Text = 'Guard Assist Key', Mode = 'Hold' })
+    b:AddToggle('BB_AssistOnGameGuard', { Text = 'Also On G', Default = true })
+    b:AddSlider('BB_AssistStrength', { Text = 'Strength', Default = 0.32, Min = 0.05, Max = 1, Rounding = 3 })
+    b:AddSlider('BB_AssistReactionMs', { Text = 'Reaction (ms)', Default = 130, Min = 0, Max = 500, Rounding = 0 })
+    b:AddSlider('BB_AssistSmooth', { Text = 'Smoothing', Default = 0.1, Min = 0, Max = 0.5, Rounding = 2 })
+    b:AddSlider('BB_AssistDeadzone', { Text = 'Loose Zone', Default = 1.0, Min = 0, Max = 4, Rounding = 1 })
+    b:AddSlider('BB_AssistIdle', { Text = 'Pull When Still', Default = 0.6, Min = 0, Max = 1, Rounding = 2 })
+    b:AddSlider('BB_GuardDistance', { Text = 'Distance', Default = GAME.AssistDistance, Min = 1.5, Max = 8, Rounding = 2 })
+    b:AddSlider('BB_AssistRange', { Text = 'Range', Default = 25, Min = 5, Max = 80, Rounding = 0 })
+end)
+
+Info:AddToggle('BB_ContestMeter', { Text = 'Contest Meter', Default = false,
+    Tooltip = 'Estimated contest when your shot releases. "last" is the game\'s real grade.' })
+dep(Info, 'BB_ContestMeter', function(b)
+    b:AddToggle('BB_ContestPredict', { Text = 'Predict Closeouts', Default = true })
+    b:AddToggle('BB_ContestTiming', { Text = 'Use My Shot Time', Default = true })
+    b:AddToggle('BB_ContestIStop', { Text = 'I Stop To Shoot', Default = true })
+    b:AddSlider('BB_ContestExtraMs', { Text = 'Extra (ms)', Default = 0, Min = -200, Max = 300, Rounding = 0 })
+    b:AddSlider('BB_ContestLookMs', { Text = 'Fixed (ms)', Default = 350, Min = 0, Max = 800, Rounding = 0,
+        Tooltip = 'Used when Use My Shot Time is off.' })
+    b:AddSlider('BB_ContestRange', { Text = 'Range', Default = GAME.GuardReactRange, Min = 4, Max = 30, Rounding = 0 })
+    b:AddButton({ Text = 'My Shot Times', Func = function()
+        local parts = {}
+        for k, st in pairs(shotTimes) do parts[#parts + 1] = string.format('%s %.2fs', k, st.t) end
+        table.sort(parts)
+        Library:Notify(#parts > 0 and table.concat(parts, '  ') or
+            string.format('None yet, using %.2fs', GAME.DefaultShotTime), 8)
+    end })
+    b:AddButton({ Text = 'Reset Shot Times', Func = function()
+        shotTimes, lastShotKey = {}, nil
+        saveTargets()
+        Library:Notify('Shot times cleared', 4)
+    end })
+end)
+
+-- ── Move reader ───────────────────────────────────────────────
+local Reader = Tab:AddRightGroupbox('Move Reader')
+Reader:AddToggle('BB_MoveReader', { Text = 'Read Moves', Default = false,
+    Tooltip = 'Logs every dribble move players do, the gap between moves, combos and dupes. Saves to YazuDumper/basketball_moves.txt.',
+    Callback = function(v) if v then loadBuild() end end })
+dep(Reader, 'BB_MoveReader', function(b)
+    b:AddToggle('BB_MoveTags', { Text = 'Show Move Names', Default = true })
+    b:AddToggle('BB_MoveMe', { Text = 'Include Me + My Keys', Default = true })
+    b:AddSlider('BB_ComboWindow', { Text = 'Combo Window (s)', Default = 1.2, Min = 0.4, Max = 3, Rounding = 1,
+        Tooltip = 'Moves closer together than this count as one combo.' })
+    b:AddButton({ Text = 'Top Combos', Func = function()
+        Pure.flushChains(moveLog, os.clock(), opt('BB_ComboWindow', 1.2))
+        local top = Pure.topKeys(moveLog.combos, 5)
+        Library:Notify(top ~= '' and top or string.format('No combos yet (%d moves seen)', moveLog.total), 8)
+    end })
+    b:AddButton({ Text = 'Save Report', Func = function()
+        Pure.flushChains(moveLog, math.huge, 0)
+        Library:Notify(saveMoves() and 'Saved workspace/' .. REPORT_FILE or 'writefile missing', 6)
+    end })
+    b:AddButton({ Text = 'Copy Report', Func = function()
+        if type(setclipboard) ~= 'function' then Library:Notify('setclipboard missing', 4) return end
+        setclipboard(table.concat(Pure.moveReport(moveLog, build.dribbleDelay), '\n'))
+        Library:Notify('Report copied', 4)
+    end })
+    b:AddButton({ Text = 'Clear Log', DoubleClick = true, Tooltip = 'Double click.', Func = function()
+        moveLog = Pure.newMoveLog()
+        reader.seen = {}
+        saveMoves()
+        Library:Notify('Move log cleared', 4)
+    end })
+end)
+
+-- ── Servers ───────────────────────────────────────────────────
 local Servers = Tab:AddRightGroupbox('Servers')
-Servers:AddSlider('BB_ServerMax', { Text = 'Max Players', Default = 4, Min = 0, Max = 20, Rounding = 0 })
-Servers:AddSlider('BB_ServerPages', { Text = 'Pages To Scan (100 each)', Default = 3, Min = 1, Max = 10, Rounding = 0 })
-Servers:AddButton({ Text = 'Join Smallest Server', Func = function() refreshServers(true) end })
-Servers:AddButton({ Text = 'Find Small Servers', Func = function() refreshServers(false) end })
-Servers:AddDropdown('BB_ServerPick', { Text = 'Small Servers', Values = { '(press Find)' }, Default = 1 })
+Servers:AddButton({ Text = 'Join Smallest', Func = function() refreshServers(true) end,
+    Tooltip = 'New servers start near 0 players, so emptiest first.' })
+Servers:AddButton({ Text = 'Find Small', Func = function() refreshServers(false) end })
+Servers:AddDropdown('BB_ServerPick', { Text = 'Servers', Values = { '(press Find)' }, Default = 1 })
 Servers:AddButton({ Text = 'Join Selected', Func = function()
     local v = Options and Options.BB_ServerPick and Options.BB_ServerPick.Value
     local i = tonumber(tostring(v or ''):match('^(%d+)%)'))
-    if not i or not serverList[i] then Library:Notify('Press Find Small Servers first', 4) return end
+    if not i or not serverList[i] then Library:Notify('Press Find Small first', 4) return end
     joinServer(serverList[i])
 end })
-Servers:AddButton({ Text = 'Rejoin This Server', Func = function()
+Servers:AddButton({ Text = 'Rejoin', Func = function()
     pcall(function() TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, LocalPlayer) end)
 end })
-Servers:AddLabel('Roblox does not say how old a server is. Emptiest first is the closest thing: new servers start near 0 players.', true)
-
-local Ball = Tab:AddLeftGroupbox('Ball / Defense Automation')
-Ball:AddLabel('Server decides steals, blocks and rebounds; these only time the button press.', true)
-Ball:AddToggle('BB_AutoSteal', { Text = 'Auto Steal', Default = false })
-Ball:AddToggle('BB_StealOnlyDribble', { Text = 'Only during their dribble moves', Default = false })
-Ball:AddSlider('BB_StealRange', { Text = 'Steal Range (studs, uncalibrated)', Default = 5, Min = 2, Max = 12, Rounding = 1 })
-Ball:AddSlider('BB_StealCooldown', { Text = 'Steal Cooldown (s)', Default = 0.8, Min = 0.2, Max = 3, Rounding = 2 })
-Ball:AddDivider()
-Ball:AddToggle('BB_AutoBlock', { Text = 'Auto Block (jump on nearby shot)', Default = false })
-Ball:AddSlider('BB_BlockRange', { Text = 'Block Range (studs)', Default = 7, Min = 2, Max = 15, Rounding = 1 })
-Ball:AddSlider('BB_BlockDelayMs', { Text = 'Block Delay (ms)', Default = 0, Min = 0, Max = 500, Rounding = 0 })
-Ball:AddDivider()
-Ball:AddToggle('BB_AutoRebound', { Text = 'Auto Rebound (jump at falling ball)', Default = false })
-Ball:AddSlider('BB_ReboundRange', { Text = 'Rebound Range (studs)', Default = 8, Min = 2, Max = 20, Rounding = 1 })
-Ball:AddSlider('BB_ReboundHeight', { Text = 'Max Ball Height Above You', Default = 10, Min = 3, Max = 25, Rounding = 1 })
-Ball:AddDivider()
-Ball:AddInput('BB_DribbleCombo', { Default = 'Z,X', Text = 'Dribble Macro (combos, comma separated)', Placeholder = 'e.g. Z,ZX,C', Finished = true })
-Ball:AddSlider('BB_DribbleDelay', { Text = 'Delay Between Moves (s)', Default = 0.35, Min = 0.05, Max = 1.5, Rounding = 2 })
-Ball:AddToggle('BB_DribbleSprint', { Text = 'Send as Sprinting', Default = false })
-Ball:AddLabel('Dribble Macro Key'):AddKeyPicker('BB_DribbleKey', { Default = 'None', Text = 'Dribble Macro', Mode = 'Hold' })
-Ball:AddDivider()
-Ball:AddToggle('BB_AutoDribble', { Text = 'Auto Dribble (cross when they bite)', Default = false })
-Ball:AddLabel('Auto Dribble Key (optional)'):AddKeyPicker('BB_AutoDribbleKey', { Default = 'None', Text = 'Auto Dribble (hold)', Mode = 'Hold' })
-Ball:AddSlider('BB_BiteSpeed', { Text = 'Bite Speed (studs/s)', Default = 6, Min = 2, Max = 16, Rounding = 1 })
-Ball:AddSlider('BB_AutoDribbleRange', { Text = 'Defender Range (studs)', Default = 9, Min = 3, Max = 20, Rounding = 1 })
-Ball:AddSlider('BB_AutoDribbleGap', { Text = 'Min Time Between Moves (s)', Default = 0.7, Min = 0.2, Max = 2, Rounding = 2 })
-Ball:AddToggle('BB_AutoDribbleSnatch', { Text = 'Use Snatchback (else Stepback) on closeouts', Default = false })
-Ball:AddToggle('BB_SwapCross', { Text = 'Swap Crossover Sides', Default = false })
-Ball:AddDivider()
-Ball:AddLabel('One-key moves (set a key for each):', true)
-for _, mv in ipairs(MOVES) do
-    Ball:AddLabel(mv.name):AddKeyPicker(mv.key, { Default = 'None', Text = mv.name, Mode = 'Hold' })
-end
+Servers:AddSlider('BB_ServerMax', { Text = 'Max Players', Default = 4, Min = 0, Max = 20, Rounding = 0 })
+Servers:AddSlider('BB_ServerPages', { Text = 'Pages', Default = 3, Min = 1, Max = 10, Rounding = 0 })
 
 end -- return function
