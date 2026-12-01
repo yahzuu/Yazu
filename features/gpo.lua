@@ -58,6 +58,14 @@ function SharedPure.waterStand(wave, hrpY, stand)
 end
 -- <<< PURE
 
+-- The game's _G (StamCheck, canuse, getWavePosition, SeaLevel ...) is getrenv()._G. The executor's own _G is a
+-- different table, which is why Jesus Mode could not see getWavePosition.
+local GG = (function()
+    local ok, r = pcall(function() return getrenv()._G end)
+    if ok and type(r) == 'table' then return r end
+    return _G
+end)()
+
 local GPOInput = { cursorWarp = false, lastWarp = 0, focused = true, down = {} }
 do
     local UIS = game:GetService('UserInputService')
@@ -92,7 +100,30 @@ function GPOInput.key(name, hold)
     GPOInput.down[code] = nil
     return true
 end
+local function backpackModule(name)
+    local bp = game:GetService('Players').LocalPlayer:FindFirstChildOfClass('Backpack')
+    local m = bp and bp:FindFirstChild(name)
+    if m and m:IsA('ModuleScript') then
+        local ok, mod = pcall(require, m)
+        if ok and type(mod) == 'table' then return mod end
+    end
+    return nil
+end
+GPOInput.backpackModule = backpackModule
+-- M1 without any input: Backpack.MeleeScript calls InputCallbacks.Callbacks.Attack:PC_Activate() on a mouse press
+-- while InputCallbacks.Utils.canAutoM1() is true. Calling the same two things works with the window tabbed out.
+-- Returns true when handled that way; false means "module not found" and the caller may fall back to a click.
+function GPOInput.m1Direct()
+    local IC = backpackModule('InputCallbacks')
+    local attack = IC and IC.Callbacks and IC.Callbacks.Attack
+    if not attack or type(attack.PC_Activate) ~= 'function' then return false end
+    local ok, can = true, true
+    if IC.Utils and type(IC.Utils.canAutoM1) == 'function' then ok, can = pcall(IC.Utils.canAutoM1) end
+    if ok and can == true then pcall(function() attack:PC_Activate() end) end
+    return true
+end
 function GPOInput.click()
+    if GPOInput.m1Direct() then return end
     if not GPOInput.active() then return end
     local cam = workspace.CurrentCamera
     if not cam then return end
@@ -128,17 +159,21 @@ function GPOSafe.maxVy()
     local O = getgenv().Options
     return O and O.GAMaxVy and O.GAMaxVy.Value or 14
 end
+function GPOSafe.maxSpeed()
+    local O = getgenv().Options
+    return O and O.GAMaxSpeed and O.GAMaxSpeed.Value or 44
+end
 function GPOSafe.maxHeight()
     local O = getgenv().Options
     return O and O.GAMaxHeight and O.GAMaxHeight.Value or 12
 end
 function GPOSafe.wave(pos)
-    local f = _G.getWavePosition -- the game's own sea-surface height (SwimClientV2); a function at runtime
+    local f = GG.getWavePosition -- the game's own sea-surface height (SwimClientV2); a function at runtime
     if type(f) == 'function' then
         local ok, y = pcall(f, Vector3.new(pos.x, pos.y, pos.z))
         if ok and type(y) == 'number' then return y end
     end
-    if type(_G.SeaLevel) == 'number' then return _G.SeaLevel end
+    if type(GG.SeaLevel) == 'number' then return GG.SeaLevel end
     return nil
 end
 local function solidFolders()
@@ -177,6 +212,7 @@ end
 function GPOSafe.step(cur, goal, speed, dt)
     if not GPOSafe.on() then return SharedPure.stepToward(cur, goal, speed, dt) end
     local maxVy, maxH = GPOSafe.maxVy(), GPOSafe.maxHeight()
+    speed = math.min(speed, GPOSafe.maxSpeed()) -- "TP Check: 80 your Threshold: 48" fired at 70 and 80
     local g = goal
     local gFloor = GPOSafe.floorY(goal)
     if gFloor then g = { x = goal.x, y = SharedPure.capHeight(goal.y, gFloor, maxH), z = goal.z } end
@@ -1880,11 +1916,12 @@ local GPO_PART_AUTO = (function()
             -- fallbackKey is the Enum.KeyCode the callback passes to ChargeSkill, used only when the
             -- Keys GUI has no button for the skill.
             SKILLS = {
-                ['Machine Gun Blows'] = { cd = 20, hold = 0.06 },
-                ['Laser Pulsar'] = { cd = 14, hold = 1.2, fallbackKey = 'R' },
-                ['Missle Shower'] = { cd = 19, hold = 1.2, fallbackKey = 'X' },
-                ['Self Repair'] = { cd = 25, hold = 1.5, fallbackKey = 'Z' },
+                ['Machine Gun Blows'] = { cd = 20, hold = 0.06, method = 'MachineGunBlows' },
+                ['Laser Pulsar'] = { cd = 14, hold = 1.2, fallbackKey = 'R', method = 'LaserPulsar' },
+                ['Missle Shower'] = { cd = 19, hold = 1.2, fallbackKey = 'X', method = 'MissleShower' },
+                ['Self Repair'] = { cd = 25, hold = 1.5, fallbackKey = 'Z', method = 'SelfRepair' },
             },
+            STYLE = 'Cyborg', -- key in SkillCallbacks.Skills (module name under ReplicatedStorage.SkillCallbacks.FistStyles)
             SKILL_ORDER = { 'Machine Gun Blows', 'Laser Pulsar', 'Missle Shower', 'Self Repair' },
             -- PlayerGui.Keys.Frame.<skill>:GetAttribute('buttonKey') = "Enum.KeyCode.X" (ClientMain.KeySetup L274)
             KEYS_GUI = 'Keys',
@@ -2102,23 +2139,37 @@ local GPO_PART_AUTO = (function()
 
         -- returns true when a key was pressed
         local function castNextSkill(targetPos)
-            if type(_G.canuse) == 'boolean' and _G.canuse == false then return false end
+            if type(GG.canuse) == 'boolean' and GG.canuse == false then return false end
             local order = chosenSkills()
             local now = os.clock()
             local name = Pure.nextReady(order, readyAt, now)
             if not name then return false end
-            if type(_G.StamCheck) == 'function' then
-                local ok, enough = pcall(_G.StamCheck, name)
+            if type(GG.StamCheck) == 'function' then
+                local ok, enough = pcall(GG.StamCheck, name)
                 if ok and enough == false then return false end
             end
+            if targetPos then aimAt(targetPos) end
+            -- Direct path (no input needed): Backpack.SkillCallbacks.Skills.Cyborg is the live callbacks object the game
+            -- builds for your style; Cyborg.lua defines :LaserPulsar / :MissleShower / ... on it. Charge skills end when
+            -- Input:Fire(Key) runs (the game fires it on key release), so we fire it after the hold time.
+            local SC = GPOInput.backpackModule('SkillCallbacks')
+            local inst = SC and SC.Skills and SC.Skills[CFG.STYLE]
+            local def = CFG.SKILLS[name]
+            if inst and def.method and type(inst[def.method]) == 'function' then
+                readyAt[name] = now + skillCooldown(name) + 0.5
+                task.spawn(function() pcall(inst[def.method], inst, nil) end)
+                if def.fallbackKey and type(inst.FireInput) == 'function' then
+                    task.delay(def.hold, function() pcall(inst.FireInput, inst, Enum.KeyCode[def.fallbackKey]) end)
+                end
+                return true
+            end
             local key = skillKey(name)
-            if not key then
-                readyAt[name] = now + 5 -- no bound key found; retry later
+            if not key or not GPOInput.active() then
+                readyAt[name] = now + 5 -- no callbacks object and no usable key; retry later
                 return false
             end
-            if targetPos then aimAt(targetPos) end
             readyAt[name] = now + skillCooldown(name) + 0.5
-            pressKey(key, CFG.SKILLS[name].hold)
+            pressKey(key, def.hold)
             return true
         end
 
@@ -2219,6 +2270,9 @@ local GPO_PART_AUTO = (function()
         -- settings first (read by the farms)
         Cfg:AddToggle('GASafeMove', { Text = 'Safe movement (stay under the alert limits)', Default = true,
             Tooltip = 'Caps vertical speed and height above floor and never steps into terrain. Observed trigger points: 17 studs/s up, 16.7 above floor.' })
+        Cfg:AddSlider('GAMaxSpeed', { Text = 'Max move speed (studs/s)', Default = 44, Min = 20, Max = 120, Rounding = 0,
+            Tooltip = 'Observed alert: TP Check 80 / 70 against a threshold of 48.' })
+        Cfg:AddToggle('GAFlySafe', { Text = 'Apply the limits to Fly too', Default = false })
         Cfg:AddSlider('GAMaxVy', { Text = 'Max vertical speed', Default = 14, Min = 5, Max = 17, Rounding = 0 })
         Cfg:AddSlider('GAMaxHeight', { Text = 'Max height above floor', Default = 12, Min = 3, Max = 16, Rounding = 0 })
         Cfg:AddToggle('GAMoveCursor', { Text = 'Move cursor to target (can lock the mouse)', Default = false,
@@ -2677,7 +2731,7 @@ local GPO_PART_AUTO = (function()
         local function antiStunTick()
             local char = character()
             if not char then return end
-            _G.allowJumpWhileStunned = true
+            GG.allowJumpWhileStunned = true
             for _, c in ipairs(char:GetChildren()) do
                 if c:IsA('ObjectValue') and c.Name ~= 'playerOwner' and c:GetAttribute('NoStun') == nil then
                     pcall(function() c:Destroy() end)
@@ -2751,7 +2805,7 @@ local GPO_PART_AUTO = (function()
             if down(Enum.KeyCode.Space) then d = d + Vector3.yAxis end
             if down(Enum.KeyCode.LeftControl) then d = d - Vector3.yAxis end
             local v = d.Magnitude > 0 and d.Unit * Options.GAFlySpeed.Value or Vector3.zero
-            if GPOSafe.on() then
+            if GPOSafe.on() and Toggles.GAFlySafe.Value then
                 local vy = math.clamp(v.Y, -GPOSafe.maxVy() * 2.5, GPOSafe.maxVy())
                 local floorY = GPOSafe.floorY({ x = hrp.Position.X, y = hrp.Position.Y, z = hrp.Position.Z })
                 if floorY and hrp.Position.Y > floorY + GPOSafe.maxHeight() and vy > 0 then vy = 0 end
