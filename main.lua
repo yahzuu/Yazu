@@ -92,6 +92,11 @@ local isGPO = placeId == 7465136166 or game.GameId == 648454481
 if isGPO then
     Tabs.GPO = Window:AddTab('GPO')
 end
+-- Titan / ODM-gear game: gameId 4658598196, mission place 13379349730, lobby place 14916516914 (dump manifests).
+local isAOT = placeId == 13379349730 or placeId == 14916516914 or game.GameId == 4658598196
+if isAOT then
+    Tabs.AOT = Window:AddTab('AOT')
+end
 -- UI Settings must always be last
 Tabs['UI Settings'] = Window:AddTab('UI Settings')
 
@@ -158,6 +163,10 @@ end
 
 if isGPO then
     safeLoad('features/gpo.lua')
+end
+
+if isAOT then
+    safeLoad('features/aot.lua')
 end
 
 -- ── 6. UI Settings tab ────────────────────────────────────────
