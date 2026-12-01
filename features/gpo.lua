@@ -9,6 +9,189 @@
 --  Every part keeps its own header, PURE section and provenance comments below.
 -- ================================================================
 
+-- ================================================================
+--  SHARED by every part below: movement-safety math, input guard, safe stepping.
+--  Thresholds come from the three alerts the game showed on screen (screenshots in the thread):
+--    "+Y Axis too fast: 34 / 17 | Ground: Not Grounded"  -> vertical limit about 17 studs/s in the air
+--    "Minor Flight Strike ... Distance from Floor: 16.66" -> alert at about 16.7 studs above floor
+--    "OverlapHead Noclip Detection: ...Terrain.Terrain.Part" -> head overlapping terrain
+--  The checks themselves run on the server and are NOT in the dump, so these are observed
+--  trigger points, not the real limits. The sliders (Farm Settings) let you move them.
+-- ================================================================
+-- >>> PURE  (no Roblox globals; tests/gpo_test.py section 0)
+local SharedPure = {}
+
+function SharedPure.dist(a, b)
+    local dx, dy, dz = a.x - b.x, a.y - b.y, a.z - b.z
+    return math.sqrt(dx * dx + dy * dy + dz * dz)
+end
+
+function SharedPure.stepToward(cur, goal, speed, dt)
+    local d = SharedPure.dist(cur, goal)
+    local maxStep = speed * dt
+    if d <= maxStep or d < 1e-6 then return { x = goal.x, y = goal.y, z = goal.z }, true end
+    local k = maxStep / d
+    return { x = cur.x + (goal.x - cur.x) * k, y = cur.y + (goal.y - cur.y) * k,
+        z = cur.z + (goal.z - cur.z) * k }, false
+end
+
+-- clamp the vertical part of one step: at most maxUp studs/s up, maxDown studs/s down
+function SharedPure.limitVertical(cur, nxt, dt, maxUp, maxDown)
+    local dy = nxt.y - cur.y
+    local up, down = maxUp * dt, maxDown * dt
+    local y = nxt.y
+    if dy > up then y = cur.y + up elseif dy < -down then y = cur.y - down end
+    return { x = nxt.x, y = y, z = nxt.z }
+end
+
+-- never ask for more than maxH above the floor; no floor known = no cap
+function SharedPure.capHeight(y, floorY, maxH)
+    if type(floorY) ~= 'number' or type(maxH) ~= 'number' then return y end
+    if y > floorY + maxH then return floorY + maxH end
+    return y
+end
+
+-- Swim.lua (SwimClientV2) puts you in the water when HumanoidRootPart.Y + 1 < wave height
+-- (it uses -1 once already swimming). Standing height is hip height + half root height.
+function SharedPure.waterStand(wave, hrpY, stand)
+    return { top = wave, standY = wave + stand, swimming = hrpY + 1 < wave, lift = math.max(0, wave + stand - hrpY) }
+end
+-- <<< PURE
+
+local GPOInput = { cursorWarp = false, lastWarp = 0, focused = true, down = {} }
+do
+    local UIS = game:GetService('UserInputService')
+    UIS.WindowFocused:Connect(function() GPOInput.focused = true end)
+    UIS.WindowFocusReleased:Connect(function() GPOInput.focused = false end)
+end
+-- false while the Roblox window is not the active window: every synthetic input stops, so alt-tab / the
+-- Windows key always frees your mouse
+function GPOInput.active()
+    if not GPOInput.focused then return false end
+    if type(isrbxactive) == 'function' then
+        local ok, a = pcall(isrbxactive)
+        if ok and a == false then return false end
+    end
+    return true
+end
+-- moving the real cursor is what locks your mouse: off unless you tick "Move cursor to target"
+function GPOInput.warp(x, y)
+    if not GPOInput.cursorWarp or not GPOInput.active() or type(mousemoveabs) ~= 'function' then return end
+    if os.clock() - GPOInput.lastWarp < 0.2 then return end
+    GPOInput.lastWarp = os.clock()
+    pcall(mousemoveabs, x, y)
+end
+function GPOInput.key(name, hold)
+    local code = Enum.KeyCode[name]
+    if not code or not GPOInput.active() then return false end
+    local VIM = game:GetService('VirtualInputManager')
+    GPOInput.down[code] = true
+    pcall(function() VIM:SendKeyEvent(true, code, false, game) end)
+    task.wait(hold)
+    pcall(function() VIM:SendKeyEvent(false, code, false, game) end)
+    GPOInput.down[code] = nil
+    return true
+end
+function GPOInput.click()
+    if not GPOInput.active() then return end
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+    local VIM = game:GetService('VirtualInputManager')
+    local vp = cam.ViewportSize
+    GPOInput.down.mouse = true
+    pcall(function() VIM:SendMouseButtonEvent(vp.X / 2, vp.Y / 2, 0, true, game, 0) end)
+    task.wait(0.03 + math.random() * 0.03)
+    pcall(function() VIM:SendMouseButtonEvent(vp.X / 2, vp.Y / 2, 0, false, game, 0) end)
+    GPOInput.down.mouse = nil
+end
+-- release anything still held (panic key, panic button, unload)
+function GPOInput.releaseAll()
+    local VIM = game:GetService('VirtualInputManager')
+    for code in pairs(GPOInput.down) do
+        if code == 'mouse' then
+            local cam = workspace.CurrentCamera
+            local vp = cam and cam.ViewportSize
+            if vp then pcall(function() VIM:SendMouseButtonEvent(vp.X / 2, vp.Y / 2, 0, false, game, 0) end) end
+        else
+            pcall(function() VIM:SendKeyEvent(false, code, false, game) end)
+        end
+        GPOInput.down[code] = nil
+    end
+end
+
+local GPOSafe = {}
+function GPOSafe.on()
+    local T = getgenv().Toggles
+    return not (T and T.GASafeMove) or T.GASafeMove.Value
+end
+function GPOSafe.maxVy()
+    local O = getgenv().Options
+    return O and O.GAMaxVy and O.GAMaxVy.Value or 14
+end
+function GPOSafe.maxHeight()
+    local O = getgenv().Options
+    return O and O.GAMaxHeight and O.GAMaxHeight.Value or 12
+end
+function GPOSafe.wave(pos)
+    local f = _G.getWavePosition -- the game's own sea-surface height (SwimClientV2); a function at runtime
+    if type(f) == 'function' then
+        local ok, y = pcall(f, Vector3.new(pos.x, pos.y, pos.z))
+        if ok and type(y) == 'number' then return y end
+    end
+    if type(_G.SeaLevel) == 'number' then return _G.SeaLevel end
+    return nil
+end
+local function solidFolders()
+    local inc = {}
+    for _, n in ipairs({ 'Islands', 'Ships' }) do
+        local f = workspace:FindFirstChild(n)
+        if f then inc[#inc + 1] = f end
+    end
+    return inc
+end
+-- ground height below pos (islands / ships / env), else the sea surface, else nil
+function GPOSafe.floorY(pos)
+    local inc = solidFolders()
+    if #inc > 0 then
+        local p = RaycastParams.new()
+        p.FilterType = Enum.RaycastFilterType.Include
+        p.FilterDescendantsInstances = inc
+        local hit = workspace:Raycast(Vector3.new(pos.x, pos.y + 2, pos.z), Vector3.new(0, -300, 0), p)
+        if hit then return hit.Position.Y, 'ground' end
+    end
+    return GPOSafe.wave(pos), 'sea'
+end
+function GPOSafe.headBlocked(pos)
+    local f = workspace:FindFirstChild('Islands')
+    if not f then return false end
+    local p = OverlapParams.new()
+    p.FilterType = Enum.RaycastFilterType.Include
+    p.FilterDescendantsInstances = { f }
+    local ok, parts = pcall(function()
+        return workspace:GetPartBoundsInRadius(Vector3.new(pos.x, pos.y + 1.5, pos.z), 2.4, p)
+    end)
+    return ok and #parts > 0
+end
+-- one movement step toward goal that respects the observed limits: bounded vertical speed, bounded
+-- height above floor, and it never advances into terrain (it climbs in place until the head is clear)
+function GPOSafe.step(cur, goal, speed, dt)
+    if not GPOSafe.on() then return SharedPure.stepToward(cur, goal, speed, dt) end
+    local maxVy, maxH = GPOSafe.maxVy(), GPOSafe.maxHeight()
+    local g = goal
+    local gFloor = GPOSafe.floorY(goal)
+    if gFloor then g = { x = goal.x, y = SharedPure.capHeight(goal.y, gFloor, maxH), z = goal.z } end
+    local nxt, arrived = SharedPure.stepToward(cur, g, speed, dt)
+    nxt = SharedPure.limitVertical(cur, nxt, dt, maxVy, maxVy * 2.5)
+    local nFloor = GPOSafe.floorY(nxt)
+    if nFloor and nxt.y > nFloor + maxH and nxt.y > cur.y then nxt = { x = nxt.x, y = cur.y, z = nxt.z } end
+    if GPOSafe.headBlocked(nxt) then
+        local cFloor = GPOSafe.floorY(cur)
+        if cFloor and cur.y >= cFloor + maxH then return { x = cur.x, y = cur.y, z = cur.z }, false end -- cannot climb higher: hold
+        return { x = cur.x, y = cur.y + maxVy * dt, z = cur.z }, false
+    end
+    return nxt, arrived
+end
+
 local GPO_PART_BASE = (function()
     -- >>> PURE  (no Roblox globals)
     local Pure = {}
@@ -174,7 +357,7 @@ local GPO_PART_BASE = (function()
             while gen == generation do
                 local hrp = root()
                 if not hrp then return false end
-                local nextPos, arrived = Pure.stepToward(toPos(hrp.Position), goal, Options.GPOSpeed.Value,
+                local nextPos, arrived = GPOSafe.step(toPos(hrp.Position), goal, Options.GPOSpeed.Value,
                     RunService.Heartbeat:Wait())
                 if not placeAt(nextPos, lookAt) then return false end
                 if arrived then return true end
@@ -195,16 +378,7 @@ local GPO_PART_BASE = (function()
             return char:FindFirstChildWhichIsA('Tool') ~= nil
         end
 
-        local function click()
-            local cam = workspace.CurrentCamera
-            if not cam then return end
-            local vp = cam.ViewportSize
-            pcall(function()
-                VirtualInputManager:SendMouseButtonEvent(vp.X / 2, vp.Y / 2, 0, true, game, 0)
-                task.wait(0.03 + math.random() * 0.03)
-                VirtualInputManager:SendMouseButtonEvent(vp.X / 2, vp.Y / 2, 0, false, game, 0)
-            end)
-        end
+        local function click() GPOInput.click() end
 
         local function livingMob(model)
             if not model:IsA('Model') then return nil end
@@ -252,25 +426,15 @@ local GPO_PART_BASE = (function()
         end
 
         local ABILITY_KEYS = { 'Z', 'X', 'C', 'V', 'B', 'F', 'G', 'R', 'T', 'Y', 'Q', 'E', 'One', 'Two', 'Three', 'Four' }
-        local function pressKey(name)
-            local code = Enum.KeyCode[name]
-            if not code then return end
-            pcall(function()
-                VirtualInputManager:SendKeyEvent(true, code, false, game)
-                task.wait(0.04 + math.random() * 0.03)
-                VirtualInputManager:SendKeyEvent(false, code, false, game)
-            end)
-        end
+        local function pressKey(name) GPOInput.key(name, 0.04 + math.random() * 0.03) end
 
         local function aimAt(worldPos)
             local cam = workspace.CurrentCamera
             if not cam or not Pure.validPos(worldPos) then return end
             local p = toV3(worldPos)
             cam.CFrame = CFrame.lookAt(cam.CFrame.Position, p)
-            if type(mousemoveabs) == 'function' then
-                local v, onScreen = cam:WorldToViewportPoint(p)
-                if onScreen then pcall(mousemoveabs, v.X, v.Y) end
-            end
+            local v, onScreen = cam:WorldToViewportPoint(p)
+            if onScreen then GPOInput.warp(v.X, v.Y) end
         end
 
         local extended = {}
@@ -316,7 +480,7 @@ local GPO_PART_BASE = (function()
                 local above = Options.GPOPosition.Value == 'Above'
                 local goal = Pure.approachPoint(tpos, toPos(hrp.Position),
                     above and 0.5 or Options.GPOStandoff.Value, Options.GPOHeight.Value)
-                local nextPos = Pure.stepToward(toPos(hrp.Position), goal, Options.GPOSpeed.Value, RunService.Heartbeat:Wait())
+                local nextPos = GPOSafe.step(toPos(hrp.Position), goal, Options.GPOSpeed.Value, RunService.Heartbeat:Wait())
                 placeAt(nextPos, tpos)
                 if Toggles.GPOAimLock.Value then aimAt(tpos) end
                 local inRange = Pure.dist(toPos(hrp.Position), goal) < 6
@@ -550,6 +714,7 @@ local GPO_PART_BASE = (function()
             for _, id in ipairs({ 'GPOAutoLevel', 'GPOTargetFarm', 'BG_AutoBuso', 'GPOAutoStats', 'GPOMobEsp', 'GPOHitbox', 'GPOAbilities', 'GPOAimLock' }) do
                 if Toggles[id] then Toggles[id]:SetValue(false) end
             end
+            GPOInput.releaseAll()
             setStatus('stopped')
         end })
 
@@ -1774,7 +1939,7 @@ local GPO_PART_AUTO = (function()
                 local hrp = root()
                 if not hrp then return false end
                 local dt = RunService.Heartbeat:Wait()
-                local nextPos, arrived = Pure.stepToward(toPos(hrp.Position), goal, speed, dt)
+                local nextPos, arrived = GPOSafe.step(toPos(hrp.Position), goal, speed, dt)
                 if not placeAt(nextPos, { x = goal.x, y = nextPos.y, z = goal.z }) then return false end
                 if arrived then return true end
                 if timeout and os.clock() - t0 > timeout then return false end
@@ -1802,38 +1967,18 @@ local GPO_PART_AUTO = (function()
             return char:FindFirstChildWhichIsA('Tool') ~= nil
         end
 
-        local function click()
-            local cam = workspace.CurrentCamera
-            if not cam then return end
-            local vp = cam.ViewportSize
-            pcall(function()
-                VirtualInputManager:SendMouseButtonEvent(vp.X / 2, vp.Y / 2, 0, true, game, 0)
-                task.wait(0.03 + math.random() * 0.03)
-                VirtualInputManager:SendMouseButtonEvent(vp.X / 2, vp.Y / 2, 0, false, game, 0)
-            end)
-        end
+        local function click() GPOInput.click() end
 
         local function aimAt(p)
             local cam = workspace.CurrentCamera
             if not cam or not Pure.validPos(p) then return end
             local v = toV3(p)
             cam.CFrame = CFrame.lookAt(cam.CFrame.Position, v)
-            if type(mousemoveabs) == 'function' then
-                local sp, onScreen = cam:WorldToViewportPoint(v)
-                if onScreen then pcall(mousemoveabs, sp.X, sp.Y) end
-            end
+            local sp, onScreen = cam:WorldToViewportPoint(v)
+            if onScreen then GPOInput.warp(sp.X, sp.Y) end
         end
 
-        local function pressKey(name, hold)
-            local code = Enum.KeyCode[name]
-            if not code then return false end
-            pcall(function()
-                VirtualInputManager:SendKeyEvent(true, code, false, game)
-                task.wait(hold)
-                VirtualInputManager:SendKeyEvent(false, code, false, game)
-            end)
-            return true
-        end
+        local function pressKey(name, hold) return GPOInput.key(name, hold) end
 
         -- ============================================================
         --  bosses and mobs
@@ -2028,7 +2173,7 @@ local GPO_PART_AUTO = (function()
                 else
                     goal = Pure.hoverPoint(tp, o.height)
                 end
-                local nextPos = Pure.stepToward(toPos(hrp.Position), goal, o.speed, dt)
+                local nextPos = GPOSafe.step(toPos(hrp.Position), goal, o.speed, dt)
                 placeAt(nextPos, { x = tp.x, y = nextPos.y, z = tp.z })
                 local pct = Pure.pct(target.hum.Health, target.hum.MaxHealth)
                 setStatus((o.label or 'fighting ') .. target.name .. (pct and (' ' .. pct .. '%') or ''))
@@ -2072,6 +2217,13 @@ local GPO_PART_AUTO = (function()
         end
 
         -- settings first (read by the farms)
+        Cfg:AddToggle('GASafeMove', { Text = 'Safe movement (stay under the alert limits)', Default = true,
+            Tooltip = 'Caps vertical speed and height above floor and never steps into terrain. Observed trigger points: 17 studs/s up, 16.7 above floor.' })
+        Cfg:AddSlider('GAMaxVy', { Text = 'Max vertical speed', Default = 14, Min = 5, Max = 17, Rounding = 0 })
+        Cfg:AddSlider('GAMaxHeight', { Text = 'Max height above floor', Default = 12, Min = 3, Max = 16, Rounding = 0 })
+        Cfg:AddToggle('GAMoveCursor', { Text = 'Move cursor to target (can lock the mouse)', Default = false,
+            Callback = function(v) GPOInput.cursorWarp = v end })
+        Cfg:AddLabel('Panic key'):AddKeyPicker('GAPanicKey', { Default = 'RightControl', NoUI = true, Mode = 'Hold', Text = 'Panic key' })
         Cfg:AddDropdown('GAAttack', { Text = 'Attack mode', Values = { 'M1', 'Skills', 'M1 + Skills' }, Default = 3 })
         Cfg:AddSlider('GASpeed', { Text = 'Move speed', Default = 80, Min = 20, Max = 160, Rounding = 0 })
         Cfg:AddSlider('GAHoverHeight', { Text = 'Hover height', Default = 10, Min = 2, Max = 60, Rounding = 0,
@@ -2177,7 +2329,7 @@ local GPO_PART_AUTO = (function()
             table.sort(compassNames)
         end
         Travel:AddDropdown('GAIsland', { Text = 'Island', Values = compassNames, Default = nil, AllowNull = true })
-        Travel:AddSlider('GAIslandLift', { Text = 'Arrive height above point', Default = 60, Min = 5, Max = 300, Rounding = 0 })
+        Travel:AddSlider('GAIslandLift', { Text = 'Arrive height above point', Default = 8, Min = 2, Max = 16, Rounding = 0 })
         Travel:AddSlider('GAIslandSpeed', { Text = 'Travel speed', Default = 120, Min = 20, Max = 300, Rounding = 0 })
         local travelGen = 0
         Travel:AddButton({ Text = 'Travel to island', Func = function()
@@ -2545,32 +2697,44 @@ local GPO_PART_AUTO = (function()
                 local cam = workspace.CurrentCamera
                 local dir = hum.MoveDirection.Magnitude > 0.1 and hum.MoveDirection or (cam and cam.CFrame.LookVector * Vector3.new(1, 0, 1)) or Vector3.zero
                 local p = Options.GAGeppoPower.Value
-                hrp.AssemblyLinearVelocity = Vector3.new(dir.X * p, p * 0.9, dir.Z * p)
+                local vy = GPOSafe.on() and math.min(p * 0.9, GPOSafe.maxVy()) or p * 0.9
+                hrp.AssemblyLinearVelocity = Vector3.new(dir.X * p, vy, dir.Z * p)
             end
         end)
 
+        -- Jesus Mode. The sea is not Terrain water: SwimClientV2 puts you in the water when
+        -- HumanoidRootPart.Y + 1 < _G.getWavePosition(position). So: put an invisible platform exactly at the
+        -- wave height under you and lift you to standing height (bounded vertical speed). Unconfirmed in game.
         local jesusPart
-        local rayParams = RaycastParams.new()
-        rayParams.IgnoreWater = false
-        rayParams.FilterType = Enum.RaycastFilterType.Exclude
-        local function jesusTick()
-            local char, hrp = character(), root()
-            if not char or not hrp then return end
-            rayParams.FilterDescendantsInstances = { char, jesusPart }
-            local hit = workspace:Raycast(hrp.Position + Vector3.new(0, 4, 0), Vector3.new(0, -60, 0), rayParams)
-            if hit and hit.Material == Enum.Material.Water then
-                if not jesusPart then
-                    jesusPart = Instance.new('Part')
-                    jesusPart.Name = 'GAWaterWalk'
-                    jesusPart.Size = Vector3.new(16, 1, 16)
-                    jesusPart.Anchored = true
-                    jesusPart.Transparency = 1
-                    jesusPart.Parent = workspace
-                end
-                jesusPart.CanCollide = true
-                jesusPart.CFrame = CFrame.new(hrp.Position.X, hit.Position.Y - 0.5, hrp.Position.Z)
-            elseif jesusPart then
-                jesusPart.CanCollide = false
+        local function jesusOff()
+            if jesusPart then pcall(function() jesusPart:Destroy() end) jesusPart = nil end
+        end
+        local function jesusTick(dt)
+            local hrp, hum = root(), humanoid()
+            if not hrp or not hum then return end
+            local pos = toPos(hrp.Position)
+            local wave = GPOSafe.wave(pos)
+            if not wave then return jesusOff() end
+            local floorY, kind = GPOSafe.floorY(pos)
+            if kind == 'ground' and floorY and floorY >= wave - 1.5 then return jesusOff() end -- on an island or ship
+            local stand = hum.HipHeight + hrp.Size.Y / 2
+            if pos.y > wave + stand + 8 then return jesusOff() end -- high in the air
+            if not jesusPart then
+                jesusPart = Instance.new('Part')
+                jesusPart.Name = 'GAWaterWalk'
+                jesusPart.Size = Vector3.new(18, 1, 18)
+                jesusPart.Anchored = true
+                jesusPart.Transparency = 1
+                jesusPart.Parent = workspace
+            end
+            jesusPart.CanCollide = true
+            jesusPart.CFrame = CFrame.new(pos.x, wave - 0.5, pos.z)
+            local w = SharedPure.waterStand(wave, pos.y, stand)
+            if w.swimming or w.lift > 0.3 then
+                local step = math.min(w.lift, (GPOSafe.on() and GPOSafe.maxVy() or 40) * dt)
+                hrp.CFrame = hrp.CFrame + Vector3.new(0, step, 0)
+                local v = hrp.AssemblyLinearVelocity
+                hrp.AssemblyLinearVelocity = Vector3.new(v.X, 0, v.Z)
             end
         end
 
@@ -2586,7 +2750,14 @@ local GPO_PART_AUTO = (function()
             if down(Enum.KeyCode.A) then d = d - cam.CFrame.RightVector end
             if down(Enum.KeyCode.Space) then d = d + Vector3.yAxis end
             if down(Enum.KeyCode.LeftControl) then d = d - Vector3.yAxis end
-            hrp.AssemblyLinearVelocity = d.Magnitude > 0 and d.Unit * Options.GAFlySpeed.Value or Vector3.zero
+            local v = d.Magnitude > 0 and d.Unit * Options.GAFlySpeed.Value or Vector3.zero
+            if GPOSafe.on() then
+                local vy = math.clamp(v.Y, -GPOSafe.maxVy() * 2.5, GPOSafe.maxVy())
+                local floorY = GPOSafe.floorY({ x = hrp.Position.X, y = hrp.Position.Y, z = hrp.Position.Z })
+                if floorY and hrp.Position.Y > floorY + GPOSafe.maxHeight() and vy > 0 then vy = 0 end
+                v = Vector3.new(v.X, vy, v.Z)
+            end
+            hrp.AssemblyLinearVelocity = v
         end
 
         local shownStatus = ''
@@ -2599,21 +2770,27 @@ local GPO_PART_AUTO = (function()
                 end
             end
             if Toggles.GAFly.Value then flyTick(dt) end
-            if Toggles.GAJesus.Value then jesusTick() elseif jesusPart then jesusPart.CanCollide = false end
+            if Toggles.GAJesus.Value then jesusTick(dt) else jesusOff() end
             if status ~= shownStatus then
                 shownStatus = status
                 statusLabel:SetText('Status: ' .. status)
             end
         end)
 
-        -- panic: every GA toggle off, all glides cancelled
-        Cfg:AddButton({ Text = 'GPO+ panic stop', Func = function()
+        -- panic: every GA toggle off, all glides cancelled, every synthetic key / mouse button released
+        local function panicStop()
             travelGen = travelGen + 1
             for _, id in ipairs(created) do
                 if Toggles[id] and Toggles[id].Value then Toggles[id]:SetValue(false) end
             end
+            GPOInput.releaseAll()
             setStatus('stopped')
-        end })
+        end
+        Cfg:AddButton({ Text = 'GPO+ panic stop', Func = panicStop })
+        conns[#conns + 1] = UserInputService.InputBegan:Connect(function(input)
+            local k = Options.GAPanicKey and Options.GAPanicKey.Value
+            if type(k) == 'string' and k ~= 'None' and input.KeyCode.Name == k then panicStop() end
+        end)
 
         -- keybind on every toggle made here (Linoria / Obsidian API, same as gpo_plus.lua)
         for _, id in ipairs(created) do
@@ -2630,7 +2807,8 @@ local GPO_PART_AUTO = (function()
             for k in pairs(jobs) do jobs[k] = jobs[k] + 1 end
             for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
             showCounter(false)
-            if jesusPart then pcall(function() jesusPart:Destroy() end) end
+            jesusOff()
+            GPOInput.releaseAll()
         end)
 
         if game.PlaceId ~= CFG.BUILD.placeId then
