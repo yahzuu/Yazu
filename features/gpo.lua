@@ -1,21 +1,5 @@
--- ================================================================
---  Yazu | features/gpo.lua   (Grand Piece Online)
---  Source of every path/remote below: universal dump
---    placeId 7465136166, gameId 648454481, placeVersion 1662,
---    generated 2026-11-30T19:55:27Z, executor Potassium v2.7.0.
---  Anything the dump did not show is not used; those features are listed
---  in GPO.UNKNOWN and stay off. Remote argument shapes are copied from the
---  game's own client call sites (cited next to each use).
---  Not run in-game by the author of this file.
--- ================================================================
-
--- >>> PURE  (plain Lua only, no Roblox globals; tests/gpo_test.lua)
 local Pure = {}
 
--- Route entries come from QuestTracker.Recommended.Routes[sea]; each has
--- QuestName, NPC, MobName, LevelRequirement, UntilLevel (optional).
--- Entries with HoldUntilComplete / AppliesUntilQuestCompleted are multi-step
--- or item quests that a kill loop cannot finish, so they are skipped.
 function Pure.candidates(route, level, skipMobs)
     local out = {}
     if type(route) ~= 'table' or type(level) ~= 'number' then return out end
@@ -51,7 +35,6 @@ function Pure.dist(a, b)
     return math.sqrt(dx * dx + dy * dy + dz * dz)
 end
 
--- items: { { pos = {x,y,z}, ... }, ... }; returns the nearest item and its distance.
 function Pure.nearest(items, from)
     local best, bestD
     for _, it in ipairs(items) do
@@ -63,7 +46,6 @@ function Pure.nearest(items, from)
     return best, bestD
 end
 
--- Point `standoff` studs from the target on the side facing `from`, `height` studs up.
 function Pure.approachPoint(target, from, standoff, height)
     local dx, dz = from.x - target.x, from.z - target.z
     local len = math.sqrt(dx * dx + dz * dz)
@@ -71,7 +53,6 @@ function Pure.approachPoint(target, from, standoff, height)
     return { x = target.x + dx / len * standoff, y = target.y + height, z = target.z + dz / len * standoff }
 end
 
--- Move at most speed*dt studs toward goal. Returns next point and whether it arrived.
 function Pure.stepToward(cur, goal, speed, dt)
     local d = Pure.dist(cur, goal)
     local maxStep = speed * dt
@@ -81,7 +62,6 @@ function Pure.stepToward(cur, goal, speed, dt)
         z = cur.z + (goal.z - cur.z) * k }, false
 end
 
--- Split `points` across `names` by integer weights; remainder goes to the first name.
 function Pure.splitPoints(points, names, weights)
     local out, total = {}, 0
     if type(points) ~= 'number' or points < 1 then return out end
@@ -100,7 +80,6 @@ function Pure.healthFraction(h, maxH)
     if not finite(h) or not finite(maxH) or maxH <= 0 then return nil end
     return math.max(0, math.min(1, h / maxH))
 end
--- <<< PURE
 
 return function(State, Tabs, Services, Library)
     local Players = Services.Players
@@ -110,28 +89,12 @@ return function(State, Tabs, Services, Library)
     local VirtualInputManager = game:GetService('VirtualInputManager')
     local Options, Toggles = getgenv().Options, getgenv().Toggles
 
-    -- ── Config: every build-dependent value with its source ───────────────
     local GPO = {
-        BUILD = { placeId = 7465136166, gameId = 648454481, placeVersion = 1662 }, -- dump manifest
-        -- Remote argument shapes, from the game's own client scripts (dump):
-        --   Events.Quest:InvokeServer({'takequest', questName})   Modules.NPCInteractions.QuestFunctions L21
-        --   Events.Quest:InvokeServer({'quit'})                   Guis.Core.Quest L163
-        --   Events.Quest:InvokeServer({'getQuestLocations'})      Guis.Core.QuestTracker L99
-        --   Events.Haki:FireServer('Buso')                        Backpack.InputCallbacks.Buso L38
-        --   Events.stats:FireServer(statName, nil, amount)        Guis.Core.Statistics L197
-        -- Route entries whose MobName is a carried item, not an NPC (Recommended route 'Find Sarah's
-        -- necklace' MobName='Necklace'; QuestHandle L249-L304 uses RItem / Backpack for it).
+        BUILD = { placeId = 7465136166, gameId = 648454481, placeVersion = 1662 },
         ITEM_QUEST_MOBS = { Necklace = true },
-        UNKNOWN = {
-            'Auto Bounty (BountyHunting remotes not walked in the dump)',
-            'Auto Jozu / Baal / Kraken / Impel boss loops (spawn rules not in the dump)',
-            'Auto Factory, Candy, World Scroll, Fishing (no matching remotes or paths in the dump)',
-            'Anticheat / stamina handling (not built)',
-        },
     }
 
-    -- ── Safety state ──────────────────────────────────────────────────────
-    local generation = 0           -- bumping it stops every running loop
+    local generation = 0
     local status = 'idle'
     local conns, espObjects = {}, {}
     local remoteFailures = 0
@@ -160,7 +123,6 @@ return function(State, Tabs, Services, Library)
     local function toPos(v) return { x = v.X, y = v.Y, z = v.Z } end
     local function toV3(p) return Vector3.new(p.x, p.y, p.z) end
 
-    -- A remote that keeps failing switches the feature off instead of looping.
     local function callRemote(kind, remote, ...)
         local args = table.pack(...)
         local ok, res = pcall(function()
@@ -184,7 +146,6 @@ return function(State, Tabs, Services, Library)
         return ev and ev:FindFirstChild(name)
     end
 
-    -- ── Movement: speed-limited stepping, never a blind teleport ──────────
     local function placeAt(pos, lookAt)
         local hrp = root()
         if not hrp or not Pure.validPos(pos) then return false end
@@ -194,7 +155,6 @@ return function(State, Tabs, Services, Library)
         return true
     end
 
-    -- Moves toward goal until arrived, the generation changes, or timeout seconds pass.
     local function travel(goal, lookAt, gen, timeout)
         local t0 = os.clock()
         while gen == generation do
@@ -209,7 +169,6 @@ return function(State, Tabs, Services, Library)
         return false
     end
 
-    -- ── Combat input: the game's own M1 path, driven by a real click ──────
     local function equipWeapon()
         local hum, char = humanoid(), character()
         if not hum or not char then return false end
@@ -233,7 +192,6 @@ return function(State, Tabs, Services, Library)
         end)
     end
 
-    -- ── Targets: living models under workspace.NPCs (QuestTracker L186/L272) ──
     local function livingMob(model)
         if not model:IsA('Model') then return nil end
         local hum = model:FindFirstChildOfClass('Humanoid')
@@ -270,7 +228,6 @@ return function(State, Tabs, Services, Library)
         return false
     end
 
-    -- Returns nil when it is safe to act, otherwise the reason to pause.
     local function safetyPause()
         local hum = humanoid()
         if not hum or hum.Health <= 0 then return 'dead / no character' end
@@ -280,7 +237,6 @@ return function(State, Tabs, Services, Library)
         return nil
     end
 
-    -- ── Ability keys: real key presses, so the game's own cooldown/stamina checks run ──
     local ABILITY_KEYS = { 'Z', 'X', 'C', 'V', 'B', 'F', 'G', 'R', 'T', 'Y', 'Q', 'E', 'One', 'Two', 'Three', 'Four' }
     local function pressKey(name)
         local code = Enum.KeyCode[name]
@@ -292,8 +248,6 @@ return function(State, Tabs, Services, Library)
         end)
     end
 
-    -- Camera (and cursor, when the executor has mousemoveabs) pointed at the target so
-    -- skills that read the mouse aim at it. Only active while a target is being fought.
     local function aimAt(worldPos)
         local cam = workspace.CurrentCamera
         if not cam or not Pure.validPos(worldPos) then return end
@@ -305,10 +259,7 @@ return function(State, Tabs, Services, Library)
         end
     end
 
-    -- Hitbox extender: grows the target's HumanoidRootPart on THIS client only. The game's own
-    -- hitbox test (Modules.Hitbox, RotatedRegion3 over _G.getTargets) runs on the client; whether
-    -- the server re-checks range is not visible in the dump, so reach beyond that is UNCONFIRMED.
-    local extended = {}   -- [HumanoidRootPart] = { size, canCollide, transparency, massless }
+    local extended = {}
     local function restoreHitboxes()
         for part, o in pairs(extended) do
             if part.Parent then
@@ -333,12 +284,11 @@ return function(State, Tabs, Services, Library)
                 part.Transparency = 0.9
             end
         end
-        for part in pairs(extended) do          -- drop entries for despawned mobs
+        for part in pairs(extended) do
             if not part.Parent then extended[part] = nil end
         end
     end
 
-    -- Hit the target until it dies, it despawns, or something unsafe happens.
     local function fightTarget(target, gen)
         local lastClick, lastAbility = 0, 0
         local keyIdx = 0
@@ -375,7 +325,6 @@ return function(State, Tabs, Services, Library)
         return true
     end
 
-    -- ── Quest data (read from the game, not copied) ───────────────────────
     local function loadRoutes()
         local ok, mod = pcall(function()
             local node = ReplicatedStorage
@@ -402,7 +351,6 @@ return function(State, Tabs, Services, Library)
         return nil
     end
 
-    -- ── Auto Level ────────────────────────────────────────────────────────
     local function autoLevel(gen)
         local routes = loadRoutes()
         if not routes then
@@ -473,7 +421,6 @@ return function(State, Tabs, Services, Library)
         setStatus('idle')
     end
 
-    -- ── Target Farm: a named mob or boss, whatever is alive right now ─────
     local function targetFarm(gen)
         while gen == generation do
             local name = Options.GPOTargetName.Value
@@ -494,7 +441,6 @@ return function(State, Tabs, Services, Library)
         setStatus('idle')
     end
 
-    -- ── Auto Stats helper: names come from the game's own Statistics UI ──
     local function statNamesFromUi()
         local out = {}
         pcall(function()
@@ -518,7 +464,6 @@ return function(State, Tabs, Services, Library)
         end
     end
 
-    -- ── Compass locations (ReplicatedStorage.CompassGuider: Vector3Values) ──
     local function compassList()
         local out, map = {}, {}
         local f = ReplicatedStorage:FindFirstChild('CompassGuider')
@@ -531,19 +476,63 @@ return function(State, Tabs, Services, Library)
         return out, map
     end
 
-    -- ── UI ────────────────────────────────────────────────────────────────
     local Tab = Tabs.GPO
-    local Left = Tab:AddLeftGroupbox('Farming')
-    local Right = Tab:AddRightGroupbox('Utility')
-    local Info = Tab:AddRightGroupbox('Safety + status')
+    local Farm = Tab:AddLeftGroupbox('Farm')
+    local Combat = Tab:AddLeftGroupbox('Combat')
+    local Utility = Tab:AddRightGroupbox('Utility')
+    local Settings = Tab:AddRightGroupbox('Settings')
 
-    local statusLabel = Info:AddLabel('Status: idle', true)
-    Info:AddSlider('GPOSpeed', { Text = 'Move speed (studs/s)', Default = 55, Min = 20, Max = 120, Rounding = 0 })
-    Info:AddSlider('GPOStandoff', { Text = 'Distance from target', Default = 4, Min = 2, Max = 10, Rounding = 0 })
-    Info:AddSlider('GPOHeight', { Text = 'Height above target', Default = 2, Min = 0, Max = 8, Rounding = 0 })
-    Info:AddSlider('GPOMinHealth', { Text = 'Pause below health %', Default = 40, Min = 5, Max = 90, Rounding = 0 })
-    Info:AddSlider('GPOPlayerRadius', { Text = 'Pause if player within (0 = off)', Default = 45, Min = 0, Max = 150, Rounding = 0 })
-    Info:AddButton({ Text = 'Panic stop (all off)', Func = function()
+    Farm:AddToggle('GPOAutoLevel', { Text = 'Auto Level', Default = false })
+    Farm:AddToggle('GPOTargetFarm', { Text = 'Target Farm', Default = false })
+    Farm:AddInput('GPOTargetName', { Text = 'Target name', Default = '', Placeholder = 'exact model name' })
+    Farm:AddButton({ Text = 'Print nearby mob names', Func = function()
+        local seen = {}
+        for _, t in ipairs(collectMobs(nil)) do seen[t.model.Name] = (seen[t.model.Name] or 0) + 1 end
+        for n, c in pairs(seen) do print('[GPO] ' .. n .. ' x' .. c) end
+    end })
+    Farm:AddDropdown('GPOWeapon', { Text = 'Weapon', Values = {}, Default = nil, AllowNull = true })
+    Farm:AddButton({ Text = 'Refresh weapons', Func = function()
+        local names = {}
+        local bp = LocalPlayer:FindFirstChildOfClass('Backpack')
+        if bp then for _, t in ipairs(bp:GetChildren()) do if t:IsA('Tool') then names[#names + 1] = t.Name end end end
+        Options.GPOWeapon:SetValues(names)
+    end })
+    Farm:AddDropdown('GPOPosition', { Text = 'Position', Values = { 'Beside', 'Above' }, Default = 1 })
+
+    Combat:AddToggle('GPOAimLock', { Text = 'Aim at target', Default = false })
+    Combat:AddToggle('GPOAbilities', { Text = 'Use abilities', Default = false })
+    Combat:AddDropdown('GPOAbilityKeys', { Text = 'Ability keys', Values = ABILITY_KEYS, Multi = true, Default = {} })
+    Combat:AddSlider('GPOAbilityInterval', { Text = 'Ability interval (s)', Default = 0.8, Min = 0.2, Max = 5, Rounding = 1 })
+    Combat:AddToggle('GPOHitbox', { Text = 'Hitbox extender', Default = false })
+    Combat:AddSlider('GPOHitboxSize', { Text = 'Hitbox size', Default = 8, Min = 3, Max = 20, Rounding = 0 })
+
+    Utility:AddToggle('GPOAutoBuso', { Text = 'Auto Buso', Default = false })
+    Utility:AddToggle('GPOMobEsp', { Text = 'Mob ESP', Default = false })
+    Utility:AddToggle('GPOAutoStats', { Text = 'Auto stats', Default = false })
+    Utility:AddDropdown('GPOStatPick', { Text = 'Stats to raise', Values = statNamesFromUi(), Multi = true, Default = {} })
+    Utility:AddButton({ Text = 'Refresh stats', Func = function() Options.GPOStatPick:SetValues(statNamesFromUi()) end })
+
+    local compassNames, compassMap = compassList()
+    Utility:AddDropdown('GPOCompass', { Text = 'Location', Values = compassNames, Default = nil, AllowNull = true })
+    Utility:AddButton({ Text = 'Go there', Func = function()
+        local v = compassMap[Options.GPOCompass.Value]
+        if not v then return notify('Pick a location first.') end
+        generation = generation + 1
+        local gen = generation
+        task.spawn(function()
+            setStatus('travelling to ' .. v.Name)
+            travel(toPos(v.Value), nil, gen, 120)
+            setStatus('idle')
+        end)
+    end })
+
+    local statusLabel = Settings:AddLabel('Status: idle', true)
+    Settings:AddSlider('GPOSpeed', { Text = 'Move speed', Default = 55, Min = 20, Max = 120, Rounding = 0 })
+    Settings:AddSlider('GPOStandoff', { Text = 'Distance', Default = 4, Min = 2, Max = 10, Rounding = 0 })
+    Settings:AddSlider('GPOHeight', { Text = 'Height', Default = 2, Min = 0, Max = 8, Rounding = 0 })
+    Settings:AddSlider('GPOMinHealth', { Text = 'Pause below HP %', Default = 40, Min = 5, Max = 90, Rounding = 0 })
+    Settings:AddSlider('GPOPlayerRadius', { Text = 'Pause if player within', Default = 45, Min = 0, Max = 150, Rounding = 0 })
+    Settings:AddButton({ Text = 'Panic stop', Func = function()
         generation = generation + 1
         for _, id in ipairs({ 'GPOAutoLevel', 'GPOTargetFarm', 'GPOAutoBuso', 'GPOAutoStats', 'GPOMobEsp', 'GPOHitbox', 'GPOAbilities', 'GPOAimLock' }) do
             if Toggles[id] then Toggles[id]:SetValue(false) end
@@ -551,32 +540,6 @@ return function(State, Tabs, Services, Library)
         setStatus('stopped')
     end })
 
-    Info:AddDropdown('GPOPosition', { Text = 'Position vs target', Values = { 'Beside', 'Above' }, Default = 1 })
-    Left:AddToggle('GPOAimLock', { Text = 'Aim camera/cursor at target while fighting', Default = false })
-    Left:AddToggle('GPOAbilities', { Text = 'Use abilities (presses the keys below)', Default = false })
-    Left:AddDropdown('GPOAbilityKeys', { Text = 'Ability keys (cycled in order)', Values = ABILITY_KEYS, Multi = true, Default = {} })
-    Left:AddSlider('GPOAbilityInterval', { Text = 'Seconds between ability presses', Default = 0.8, Min = 0.2, Max = 5, Rounding = 1 })
-    Left:AddToggle('GPOHitbox', { Text = 'Hitbox extender (client side)', Default = false })
-    Left:AddSlider('GPOHitboxSize', { Text = 'Hitbox size (studs)', Default = 8, Min = 3, Max = 20, Rounding = 0 })
-    Left:AddDropdown('GPOWeapon', { Text = 'Weapon tool name (blank = first tool)', Values = {}, Default = nil, AllowNull = true })
-    Left:AddButton({ Text = 'Refresh weapon list', Func = function()
-        local names = {}
-        local bp = LocalPlayer:FindFirstChildOfClass('Backpack')
-        if bp then for _, t in ipairs(bp:GetChildren()) do if t:IsA('Tool') then names[#names + 1] = t.Name end end end
-        Options.GPOWeapon:SetValues(names)
-    end })
-
-    Left:AddToggle('GPOAutoLevel', { Text = 'Auto Level (route quests)', Default = false })
-    Left:AddDivider()
-    Left:AddInput('GPOTargetName', { Text = 'Target mob / boss name', Default = '', Placeholder = 'exact model name' })
-    Left:AddButton({ Text = 'List living names to console', Func = function()
-        local seen = {}
-        for _, t in ipairs(collectMobs(nil)) do seen[t.model.Name] = (seen[t.model.Name] or 0) + 1 end
-        for n, c in pairs(seen) do print('[GPO] ' .. n .. ' x' .. c) end
-    end })
-    Left:AddToggle('GPOTargetFarm', { Text = 'Target Farm (named mob / boss)', Default = false })
-
-    -- Level, target farm and ESP use separate generations so only one farming loop runs.
     local farmActive = nil
     local function startFarm(id, fn)
         Toggles[id]:OnChanged(function()
@@ -597,13 +560,6 @@ return function(State, Tabs, Services, Library)
     startFarm('GPOAutoLevel', autoLevel)
     startFarm('GPOTargetFarm', targetFarm)
 
-    Right:AddToggle('GPOAutoBuso', { Text = 'Auto Buso Haki', Default = false })
-    Right:AddToggle('GPOMobEsp', { Text = 'Mob ESP', Default = false })
-    Right:AddToggle('GPOAutoStats', { Text = 'Auto stats', Default = false })
-    Right:AddDropdown('GPOStatPick', { Text = 'Stats to raise', Values = statNamesFromUi(), Multi = true, Default = {} })
-    Right:AddButton({ Text = 'Refresh stat list', Func = function() Options.GPOStatPick:SetValues(statNamesFromUi()) end })
-
-    -- Buso, stats and ESP run independently of the farm loop, each with its own token.
     local sideGen = { GPOAutoBuso = 0, GPOAutoStats = 0, GPOMobEsp = 0, GPOHitbox = 0 }
     local function runSide(id, body)
         Toggles[id]:OnChanged(function()
@@ -686,26 +642,12 @@ return function(State, Tabs, Services, Library)
     runSide('GPOAutoStats', sideAutoStats)
     runSide('GPOMobEsp', sideEsp)
 
-    local compassNames, compassMap = compassList()
-    Right:AddDropdown('GPOCompass', { Text = 'Compass location', Values = compassNames, Default = nil, AllowNull = true })
-    Right:AddButton({ Text = 'Go there (speed-limited)', Func = function()
-        local v = compassMap[Options.GPOCompass.Value]
-        if not v then return notify('Pick a location first.') end
-        generation = generation + 1
-        local gen = generation
-        task.spawn(function()
-            setStatus('travelling to ' .. v.Name)
-            travel(toPos(v.Value), nil, gen, 120)
-            setStatus('idle')
-        end)
-    end })
-
-    Info:AddLabel('Not built in this file:', true)
-    for _, line in ipairs(GPO.UNKNOWN) do Info:AddLabel('- ' .. line, true) end
-
-    -- keep the status label current and clean up on unload
+    local shown = ''
     conns[#conns + 1] = RunService.Heartbeat:Connect(function()
-        if statusLabel then statusLabel:SetText('Status: ' .. status) end
+        if status ~= shown then
+            shown = status
+            statusLabel:SetText('Status: ' .. status)
+        end
     end)
     Library:OnUnload(function()
         generation = generation + 1
