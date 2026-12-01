@@ -78,6 +78,52 @@ function Pure.tagText(distance, frac)
     local hp = frac and string.format('%d%%', math.floor(frac * 100 + 0.5)) or '?'
     return string.format('Titan %dm  HP %s', math.floor(distance + 0.5), hp)
 end
+-- Shape checks used to find the game's live tables in memory. They use rawget only and
+-- accept nothing that is not clearly the right shape (numbers where numbers are expected).
+function Pure.isLoadout(t)
+    if type(t) ~= 'table' then return false end
+    local st, sp = rawget(t, 'Stats'), rawget(t, 'Supply')
+    return type(st) == 'table' and type(sp) == 'table'
+        and type(rawget(st, 'Strike')) == 'number' and type(rawget(st, 'ODM_Speed')) == 'number'
+        and type(rawget(st, 'ODM_Gas')) == 'number' and type(rawget(st, 'Maximum_ODM_Gas')) == 'number'
+end
+function Pure.isRuntime(t)
+    if type(t) ~= 'table' then return false end
+    local ex = rawget(t, 'Extra_Stats')
+    return type(ex) == 'table' and type(rawget(ex, 'ODM_Speed')) == 'number'
+        and type(rawget(ex, 'ODM_Range')) == 'number' and type(rawget(ex, 'ODM_Control')) == 'number'
+end
+
+-- Remembers the first value seen for (tbl, key) and returns a function that puts it back.
+-- store: { [tbl] = { [key] = original } }
+function Pure.remember(store, tbl, key)
+    local per = store[tbl]
+    if not per then per = {} store[tbl] = per end
+    if per[key] == nil then per[key] = rawget(tbl, key) end
+end
+function Pure.restoreAll(store)
+    for tbl, per in pairs(store) do
+        for key, original in pairs(per) do rawset(tbl, key, original) end
+        store[tbl] = nil
+    end
+end
+
+-- Server -> client grab start: POST.OnClientEvent(module, func, ...) reaches
+-- Titans.Grab_Event(host, first, ...); "Start" is the first extra argument.
+function Pure.isGrabStart(module, func, first)
+    return module == 'Titans' and func == 'Grab_Event' and first == 'Start'
+end
+
+-- Allows at most `limit` actions in any `window` seconds. times is an array of timestamps.
+function Pure.rateAllow(times, now, window, limit)
+    local keep = {}
+    for _, t in ipairs(times) do if now - t < window then keep[#keep + 1] = t end end
+    for i = #times, 1, -1 do times[i] = nil end
+    for i, t in ipairs(keep) do times[i] = t end
+    if #times >= limit then return false end
+    times[#times + 1] = now
+    return true
+end
 -- <<< PURE
 
 return function(State, Tabs, Services, Library)
@@ -96,7 +142,8 @@ return function(State, Tabs, Services, Library)
         -- default below is UNCONFIRMED. It is a dropdown for that reason.
         SLASH_INPUTS = { 'MouseButton1', 'MouseButton2', 'E', 'Q', 'R', 'F', 'Z', 'X', 'C' },
         UNKNOWN = {
-            'Infinite gas / blades: gas is client-reported (Stats/Gas_Supply); not touched',
+            'Infinite blades: blade durability is rolled in Modules.Utilities.Blades.Check_Durability, which looks server-side; only auto reload is built',
+            'Instant kill: needs forged Hitboxes/Register calls with an unread Time_Difference argument; not built',
             'Auto retry, waves items, blessings, rewards: Invoke argument shapes not read yet',
             'Skill usage: skill ids and payloads not mapped',
             'Anticheat handling: not built',
@@ -105,7 +152,7 @@ return function(State, Tabs, Services, Library)
 
     local status = 'idle'
     local farmGen = 0
-    local sideGen = { AOTEsp = 0, AOTNape = 0, AOTRefillEsp = 0, AOTFullbright = 0, AOTFov = 0, AOTAntiAfk = 0 }
+    local sideGen = { AOTModSpeed = 0, AOTAutoReload = 0, AOTAntiGrab = 0, AOTLogger = 0, AOTEsp = 0, AOTNape = 0, AOTRefillEsp = 0, AOTFullbright = 0, AOTFov = 0, AOTAntiAfk = 0 }
     local conns = {}
     local espObjs, refillObjs, extended = {}, {}, {}
     local savedLighting, savedFov
@@ -416,6 +463,160 @@ return function(State, Tabs, Services, Library)
         c:Disconnect()
     end
 
+    -- ── Live game tables (Loadout and Runtime live inside the character Actor) ──
+    local liveLoadout, liveRuntime
+    local modStore = {}          -- originals for every value this file overwrote
+    local function findLiveTables()
+        if type(getgc) ~= 'function' then return nil, nil, 'getgc is not available in this executor' end
+        local loadout, runtime
+        local ok, all = pcall(getgc, true)
+        if not ok or type(all) ~= 'table' then return nil, nil, 'getgc failed' end
+        for i = 1, math.min(#all, 700000) do
+            local t = all[i]
+            if type(t) == 'table' then
+                if not loadout and Pure.isLoadout(t) then loadout = t end
+                if not runtime and Pure.isRuntime(t) then runtime = t end
+                if loadout and runtime then break end
+            end
+        end
+        return loadout, runtime, nil
+    end
+    local function refreshTables(force)
+        if not force and liveLoadout and liveRuntime then return true end
+        local l, r, err = findLiveTables()
+        if err then notify(err) return false end
+        if l ~= liveLoadout or r ~= liveRuntime then
+            Pure.restoreAll(modStore)          -- tables were replaced (respawn): old originals are stale
+        end
+        liveLoadout, liveRuntime = l, r
+        return liveLoadout ~= nil and liveRuntime ~= nil
+    end
+    local function setMod(tbl, key, value)
+        if type(tbl) ~= 'table' or type(value) ~= 'number' or value ~= value then return end
+        Pure.remember(modStore, tbl, key)
+        rawset(tbl, key, value)
+    end
+    local function restoreMod(tbl, key)
+        local per = modStore[tbl]
+        if per and per[key] ~= nil then rawset(tbl, key, per[key]) per[key] = nil end
+    end
+
+    -- Each entry: toggle id, how to reach the table, key, value source.
+    local MODS = {
+        { id = 'AOTModSpeed',   table = function() return liveRuntime and liveRuntime.Extra_Stats end, key = 'ODM_Speed',   val = function() return Options.AOTModSpeedV.Value end },
+        { id = 'AOTModRange',   table = function() return liveRuntime and liveRuntime.Extra_Stats end, key = 'ODM_Range',   val = function() return Options.AOTModRangeV.Value end },
+        { id = 'AOTModControl', table = function() return liveRuntime and liveRuntime.Extra_Stats end, key = 'ODM_Control', val = function() return Options.AOTModControlV.Value end },
+        { id = 'AOTModSwing',   table = function() return liveLoadout and liveLoadout.Stats end,       key = 'Swing_Speed', val = function() return Options.AOTModSwingV.Value end },
+        { id = 'AOTModStrike',  table = function() return liveLoadout and liveLoadout.Stats end,       key = 'Strike',      val = function() return Options.AOTModStrikeV.Value end },
+        { id = 'AOTInfGas',     table = function() return liveLoadout and liveLoadout.Stats end,       key = 'ODM_Gas',     val = function() local st = liveLoadout and liveLoadout.Stats return st and st.Maximum_ODM_Gas end },
+    }
+    local function sideMods(alive)
+        local lastFind = 0
+        while alive() do
+            local anyOn = false
+            for _, m in ipairs(MODS) do if Toggles[m.id] and Toggles[m.id].Value then anyOn = true end end
+            if anyOn then
+                if (not liveLoadout or not liveRuntime) and os.clock() - lastFind > 5 then
+                    lastFind = os.clock()
+                    refreshTables(true)
+                end
+                for _, m in ipairs(MODS) do
+                    local tbl = m.table()
+                    if Toggles[m.id].Value then setMod(tbl, m.key, m.val())
+                    elseif tbl then restoreMod(tbl, m.key) end
+                end
+            end
+            task.wait(0.15)
+        end
+        for _, m in ipairs(MODS) do local tbl = m.table() if tbl then restoreMod(tbl, m.key) end end
+    end
+
+    -- ── Auto reload: presses the game's own reload bind when blade segments run low ──
+    local function sideReload(alive)
+        local last, lastFind = 0, 0
+        while alive() do
+            task.wait(0.4)
+            if not liveLoadout and os.clock() - lastFind > 5 then
+                lastFind = os.clock()
+                refreshTables(true)
+            end
+            if liveLoadout then
+                local sp = liveLoadout.Supply
+                local seg, reloads = rawget(sp, 'Segments'), rawget(sp, 'Reloads')
+                if type(seg) == 'number' and seg <= Options.AOTReloadAt.Value
+                    and (reloads == nil or reloads > 0) and os.clock() - last > 3 then
+                    last = os.clock()
+                    local code = Enum.KeyCode[Options.AOTReloadKey.Value or 'R']
+                    if code then
+                        pcall(function()
+                            VirtualInputManager:SendKeyEvent(true, code, false, game)
+                            task.wait(0.06)
+                            VirtualInputManager:SendKeyEvent(false, code, false, game)
+                        end)
+                    end
+                end
+            end
+        end
+    end
+
+    -- ── Anti-grab: answers a grab with the same message the game sends after its key prompt ──
+    local postRemote
+    local function getPost()
+        if postRemote and postRemote.Parent then return postRemote end
+        local rs = game:GetService('ReplicatedStorage')
+        local assets = rs:FindFirstChild('Assets')
+        local remotes = assets and assets:FindFirstChild('Remotes')
+        postRemote = remotes and remotes:FindFirstChild('POST')
+        return postRemote
+    end
+    local escapeTimes = {}
+    local function sideAntiGrab(alive)
+        local post = getPost()
+        if not post then notify('Assets.Remotes.POST not found; anti-grab off.') Toggles.AOTAntiGrab:SetValue(false) return end
+        local conn = post.OnClientEvent:Connect(function(module, func, first)
+            if not Pure.isGrabStart(module, func, first) then return end
+            task.delay(Options.AOTGrabDelay.Value + math.random() * 0.25, function()
+                if not alive() then return end
+                local hum = myHumanoid()
+                if not hum or hum.Health <= 0 then return end
+                if not Pure.rateAllow(escapeTimes, os.clock(), 10, 6) then return end
+                pcall(function() post:FireServer('Attacks', 'Slash_Escape') end)
+            end)
+        end)
+        while alive() do task.wait(0.5) end
+        conn:Disconnect()
+    end
+
+    -- ── Remote logger: prints what the game itself sends through POST (for calibration) ──
+    local loggerOn, loggerHooked = false, false
+    local function installLogger()
+        if loggerHooked then return true end
+        if type(hookmetamethod) ~= 'function' or type(getnamecallmethod) ~= 'function' then
+            notify('hookmetamethod/getnamecallmethod missing; logger unavailable.')
+            return false
+        end
+        local old
+        old = hookmetamethod(game, '__namecall', (newcclosure or function(f) return f end)(function(self, ...)
+            if loggerOn and getnamecallmethod() == 'FireServer' and self == postRemote then
+                local parts = {}
+                for _, a in ipairs({ ... }) do
+                    parts[#parts + 1] = typeof(a) == 'string' and ('"' .. a .. '"') or (typeof(a) == 'Instance' and a:GetFullName() or tostring(a))
+                end
+                print('[AOT POST] ' .. table.concat(parts, ', '))
+            end
+            return old(self, ...)
+        end))
+        loggerHooked = true
+        return true
+    end
+    local function sideLogger(alive)
+        if not getPost() then notify('POST remote not found.') Toggles.AOTLogger:SetValue(false) return end
+        if not installLogger() then Toggles.AOTLogger:SetValue(false) return end
+        loggerOn = true
+        while alive() do task.wait(0.5) end
+        loggerOn = false      -- the hook stays installed (cannot be removed safely) but does nothing
+    end
+
     -- ── UI ───────────────────────────────────────────────────────────────
     local Tab = Tabs.AOT
     local Left = Tab:AddLeftGroupbox('Titans')
@@ -433,6 +634,30 @@ return function(State, Tabs, Services, Library)
     Left:AddSlider('AOTSlashInterval', { Text = 'Seconds between slashes', Default = 0.9, Min = 0.4, Max = 3, Rounding = 1 })
     Left:AddToggle('AOTNape', { Text = 'Nape extender (client side)', Default = false })
     Left:AddSlider('AOTNapeSize', { Text = 'Nape size (studs)', Default = 8, Min = 3, Max = 30, Rounding = 0 })
+
+    local Gear = Tab:AddLeftGroupbox('Gear, speeds, grabs (client state)')
+    Gear:AddLabel('Edits the game\'s own live tables on this client. Values restore when a toggle is turned off. Server-side checks are unknown.', true)
+    Gear:AddButton({ Text = 'Find game tables now', Func = function()
+        local ok = refreshTables(true)
+        notify(ok and 'Loadout and Runtime tables found.' or 'Not found yet (join a mission and try again).')
+    end })
+    Gear:AddToggle('AOTModSpeed', { Text = 'ODM speed multiplier', Default = false })
+    Gear:AddSlider('AOTModSpeedV', { Text = 'Speed x (game default 1.0)', Default = 1.3, Min = 0.5, Max = 4, Rounding = 2 })
+    Gear:AddToggle('AOTModRange', { Text = 'Hook range multiplier', Default = false })
+    Gear:AddSlider('AOTModRangeV', { Text = 'Range x (game default 1.0)', Default = 1.3, Min = 0.5, Max = 4, Rounding = 2 })
+    Gear:AddToggle('AOTModControl', { Text = 'ODM control', Default = false })
+    Gear:AddSlider('AOTModControlV', { Text = 'Control (game caps at 200, default 0)', Default = 40, Min = 0, Max = 200, Rounding = 0 })
+    Gear:AddToggle('AOTModSwing', { Text = 'Swing speed stat', Default = false })
+    Gear:AddSlider('AOTModSwingV', { Text = 'Swing_Speed (base unknown, lower = quicker recovery)', Default = 80, Min = 20, Max = 200, Rounding = 0 })
+    Gear:AddToggle('AOTModStrike', { Text = 'Multi-hit (max napes per slash)', Default = false })
+    Gear:AddSlider('AOTModStrikeV', { Text = 'Strike count', Default = 3, Min = 1, Max = 10, Rounding = 0 })
+    Gear:AddToggle('AOTInfGas', { Text = 'Infinite gas (client value)', Default = false })
+    Gear:AddToggle('AOTAutoReload', { Text = 'Auto reload blades (presses your reload key)', Default = false })
+    Gear:AddSlider('AOTReloadAt', { Text = 'Reload when segments <=', Default = 1, Min = 0, Max = 6, Rounding = 0 })
+    Gear:AddDropdown('AOTReloadKey', { Text = 'Reload key (default unconfirmed)', Values = { 'R', 'E', 'Q', 'F', 'T', 'G', 'X', 'C', 'V' }, Default = 1 })
+    Gear:AddToggle('AOTAntiGrab', { Text = 'Anti-grab (auto escape)', Default = false })
+    Gear:AddSlider('AOTGrabDelay', { Text = 'Escape delay (seconds)', Default = 0.6, Min = 0.2, Max = 2.5, Rounding = 1 })
+    Gear:AddToggle('AOTLogger', { Text = 'Log game POST calls to console', Default = false })
 
     Right:AddToggle('AOTEsp', { Text = 'Titan ESP (nape marker + distance/HP)', Default = false })
     Right:AddToggle('AOTRefillEsp', { Text = 'Refill station ESP', Default = false })
@@ -456,7 +681,8 @@ return function(State, Tabs, Services, Library)
 
     Info:AddButton({ Text = 'Panic stop (all off)', Func = function()
         farmGen = farmGen + 1
-        for _, id in ipairs({ 'AOTAutoSlash', 'AOTNape', 'AOTEsp', 'AOTRefillEsp', 'AOTFullbright', 'AOTFov', 'AOTAntiAfk' }) do
+        for _, id in ipairs({ 'AOTAutoSlash', 'AOTNape', 'AOTEsp', 'AOTRefillEsp', 'AOTFullbright', 'AOTFov', 'AOTAntiAfk',
+            'AOTModSpeed', 'AOTModRange', 'AOTModControl', 'AOTModSwing', 'AOTModStrike', 'AOTInfGas', 'AOTAutoReload', 'AOTAntiGrab', 'AOTLogger' }) do
             if Toggles[id] then Toggles[id]:SetValue(false) end
         end
         setStatus('stopped')
@@ -478,6 +704,17 @@ return function(State, Tabs, Services, Library)
             if Toggles[id].Value then task.spawn(body, function() return sideGen[id] == mine end) end
         end)
     end
+    -- every Mods toggle shares one loop; start it when any of them turns on
+    for _, m in ipairs(MODS) do
+        Toggles[m.id]:OnChanged(function()
+            sideGen.AOTModSpeed = sideGen.AOTModSpeed + 1
+            local mine = sideGen.AOTModSpeed
+            task.spawn(sideMods, function() return sideGen.AOTModSpeed == mine end)
+        end)
+    end
+    runSide('AOTAutoReload', sideReload)
+    runSide('AOTAntiGrab', sideAntiGrab)
+    runSide('AOTLogger', sideLogger)
     runSide('AOTEsp', sideEsp)
     runSide('AOTNape', sideNape)
     runSide('AOTRefillEsp', sideRefillEsp)
@@ -498,6 +735,8 @@ return function(State, Tabs, Services, Library)
         destroyAll(espObjs)
         destroyAll(refillObjs)
         restoreNapes()
+        Pure.restoreAll(modStore)
+        loggerOn = false
     end)
 
     if game.GameId ~= AOT.BUILD.gameId then
