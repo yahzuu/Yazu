@@ -163,6 +163,15 @@ end
 
 if isGPO then
     safeLoad('features/gpo.lua')
+    safeLoad('features/gpo_auto.lua') -- farms, auto skills, travel, movement (needs the GPO tab from gpo.lua)
+    safeLoad('features/gpo_record.lua') -- Record button: remotes, server events, animations, world, snapshots
+end
+-- A saved config must never start a GPO farm or the recorder on its own: GA* / GR* toggles are not saved.
+local GpoNoSaveIds = {}
+if isGPO then
+    for idx in pairs(Toggles) do
+        if idx:sub(1, 2) == 'GA' or idx:sub(1, 2) == 'GR' then GpoNoSaveIds[#GpoNoSaveIds + 1] = idx end
+    end
 end
 
 if isAOT then
@@ -180,6 +189,7 @@ SaveManager:SetLibrary(Library)
 SaveManager:IgnoreThemeSettings()
 SaveManager:SetIgnoreIndexes({ 'MenuKeybind' })
 SaveManager:SetIgnoreIndexes(MiscToggleIds)
+SaveManager:SetIgnoreIndexes(GpoNoSaveIds)
 ThemeManager:SetFolder('Yazu')
 SaveManager:SetFolder('Yazu/configs')
 SaveManager:BuildConfigSection(Tabs['UI Settings'])
