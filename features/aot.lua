@@ -253,25 +253,35 @@ return function(State, Tabs, Services, Library)
     end
 
     -- ── Nape extender (client side) ──────────────────────────────────────
+    local function o_transparency(part, o) return o.transparency, o.color, o.material end
     local function restoreNapes()
         for part, o in pairs(extended) do
             if part.Parent then
-                pcall(function() part.Size, part.CanCollide, part.Massless = o.size, o.canCollide, o.massless end)
+                pcall(function()
+                    part.Size, part.CanCollide, part.Massless = o.size, o.canCollide, o.massless
+                    part.Transparency, part.Color, part.Material = o.transparency, o.color, o.material
+                end)
             end
             extended[part] = nil
         end
     end
     local function sideNape(alive)
         while alive() do
-            local size = Pure.clampSize(Options.AOTNapeSize.Value, 3, 30)
+            local size = Pure.clampSize(Options.AOTNapeSize.Value, 3, 60)
             for _, t in ipairs(collectTitans()) do
                 local part = t.nape
                 if not extended[part] then
-                    extended[part] = { size = part.Size, canCollide = part.CanCollide, massless = part.Massless }
+                    extended[part] = { size = part.Size, canCollide = part.CanCollide, massless = part.Massless,
+                        transparency = part.Transparency, color = part.Color, material = part.Material }
                 end
                 part.Size = Vector3.new(size, size, size)
                 part.CanCollide = false
                 part.Massless = true
+                if Toggles.AOTNapeVisible.Value then   -- cosmetic, local only
+                    part.Transparency, part.Color, part.Material = 0.5, Color3.fromRGB(255, 0, 0), Enum.Material.Neon
+                else
+                    part.Transparency, part.Color, part.Material = o_transparency(part, extended[part])
+                end
             end
             for part in pairs(extended) do
                 if not part.Parent then extended[part] = nil end
@@ -633,7 +643,8 @@ return function(State, Tabs, Services, Library)
     Left:AddDropdown('AOTSlashInput', { Text = 'Slash input (default unconfirmed)', Values = AOT.SLASH_INPUTS, Default = 1 })
     Left:AddSlider('AOTSlashInterval', { Text = 'Seconds between slashes', Default = 0.9, Min = 0.4, Max = 3, Rounding = 1 })
     Left:AddToggle('AOTNape', { Text = 'Nape extender (client side)', Default = false })
-    Left:AddSlider('AOTNapeSize', { Text = 'Nape size (studs)', Default = 8, Min = 3, Max = 30, Rounding = 0 })
+    Left:AddSlider('AOTNapeSize', { Text = 'Nape size (studs; bigger = easier to flag)', Default = 8, Min = 3, Max = 60, Rounding = 0 })
+    Left:AddToggle('AOTNapeVisible', { Text = 'Show extended nape (red, local only)', Default = false })
 
     local Gear = Tab:AddLeftGroupbox('Gear, speeds, grabs (client state)')
     Gear:AddLabel('Edits the game\'s own live tables on this client. Values restore when a toggle is turned off. Server-side checks are unknown.', true)
