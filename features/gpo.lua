@@ -1108,7 +1108,7 @@ local function buildLayout(C)
     ui.gPlace:AddDivider()
     ui.gPlace:AddToggle('GPOCapHover', { Text = 'Cap hover height unless Cyborg Flight', Default = true,
         Tooltip = 'The server sent "Greater Flight Strike ... Distance from Floor: >15" notes (then a kick) while hovering at 30 with the Velocity mover. With any other mover the hover height is limited to the cap below. The hover trial sets the cap.' })
-    ui.gPlace:AddSlider('GPOHoverCap', { Text = 'Hover cap (studs above floor)', Default = 14, Min = 6, Max = 60, Rounding = 0 })
+    ui.gPlace:AddSlider('GPOHoverCap', { Text = 'Hover cap (studs above floor)', Default = 18, Min = 6, Max = 60, Rounding = 0 })
     ui.gPlace:AddToggle('GPOStayHigh', { Text = 'Stay high between attacks', Default = true,
         Tooltip = 'Hover at the Height above, dive to the strike height when an M1 is ready and the target is near, rise again after. Only used when the attack mode includes M1; skill-only fights just hover.' })
     ui.gPlace:AddToggle('GPOHighMobs', { Text = '  ...on mob farms', Default = true })
@@ -1599,9 +1599,18 @@ local function buildEngine(C)
 
     local function chosenSkills()
         local out, pick = {}, Options.GPOSkills and Options.GPOSkills.Value
-        if type(pick) ~= 'table' then return out end
+        if type(pick) ~= 'table' then pick = {} end
         for _, n in ipairs(C.skillNames()) do
             if pick[n] then out[#out + 1] = n end
+        end
+        -- Log of a Skills-only farm: skills=[] for the whole run, so Missile Shower never cast. Linoria multi-dropdowns can ignore a
+        -- dictionary Default, which leaves nothing ticked. Nothing ticked now means Missile Shower (if the style has it).
+        if #out == 0 then
+            for _, n in ipairs(C.skillNames()) do
+                if n == 'Missle Shower' then out[1] = n end
+            end
+            if #out == 0 and CFG.DIRECT['Missle Shower'] then out[1] = 'Missle Shower' end
+            if not C.warnedNoSkill then C.warnedNoSkill = true C.log('no skill ticked in Combat > Skills: using Missile Shower') end
         end
         -- longest cooldown first: a short-cooldown skill (Laser Pulsar) must not starve Missile Shower
         local idx = {}
@@ -2006,7 +2015,7 @@ local function buildEngine(C)
         local hover = boss and optv('GPOBossHeight', 35) or optv('GPOMobHeight', 30)
         -- server log: "Greater Flight Strike ... Distance from Floor: >15" came after a few seconds of hovering above ~15 studs
         -- with the Velocity mover. Only the Cyborg Flight mover is allowed past the cap until a hover trial says otherwise.
-        if tog('GPOCapHover', true) and GPOMove.mode() ~= 'flight' then hover = math.min(hover, optv('GPOHoverCap', 14)) end
+        if tog('GPOCapHover', true) and GPOMove.mode() ~= 'flight' then hover = math.min(hover, optv('GPOHoverCap', 18)) end
         local o = {
             kind = kind,
             style = boss and optv('GPOBossStyle', 'Above') or optv('GPOMobStyle', 'Above'),
@@ -2208,6 +2217,8 @@ local function buildEngine(C)
                 local dist = d.Magnitude
                 local v = Vector3.zero
                 if now >= C.skillBusyUntil and dist > 1 then v = d.Unit * math.min(speed, 70, dist / math.max(dt, 1e-3)) end
+                -- server note "+Y Axis too fast: 25 | 17 | Not Grounded": upward speed in the air must stay under 17
+                v = Vector3.new(v.X, math.clamp(v.Y, -30, 16), v.Z)
                 fl.vel, fl.velAt = v, now
                 GPOMove.velAt = now
                 GPOMove.why = 'Cyborg Flight'
@@ -2221,8 +2232,23 @@ local function buildEngine(C)
                         fl.nextTry = now + 2.5
                         C.log('cyborg flight: starting')
                         task.spawn(function()
+                            local okT, whyT = C.ensureStyleTool() -- the flight is a Cyborg skill: the style tool must be in hand
+                            if not okT then C.log('cyborg flight: ' .. tostring(whyT)) return end
+                            local t0 = os.clock()
                             local ok, err = pcall(inst.CyborgFlight, inst)
-                            C.log('cyborg flight: ended' .. (ok and '' or (' with error: ' .. tostring(err))))
+                            C.log(string.format('cyborg flight: ended after %.2fs%s', os.clock() - t0, ok and '' or (' with error: ' .. tostring(err))))
+                            if os.clock() - t0 < 0.3 then
+                                -- the game's function returns silently when a precondition fails; show them
+                                local char = C.character()
+                                local okI, insp = false, nil
+                                if type(GG.check) == 'table' and char then okI, insp = pcall(function() return GG.check:inspect(char) end) end
+                                local okS, stam = false, nil
+                                if type(GG.StamCheck) == 'function' then okS, stam = pcall(GG.StamCheck, 'Cyborg Flight') end
+                                C.log(string.format('  flight refused: grounded=%s canuse=%s inspect=%s stamcheck=%s cooldownFlight=%s lowerTorso=%s tool=%s',
+                                    tostring(GG.grounded), tostring(GG.canuse), tostring(okI and insp), tostring(okS and stam),
+                                    tostring(inst.Cooldowns and inst.Cooldowns.Flight), tostring(char and char:FindFirstChild('LowerTorso') ~= nil),
+                                    tostring(char and char:FindFirstChildWhichIsA('Tool') and char:FindFirstChildWhichIsA('Tool').Name)))
+                            end
                         end)
                     else
                         fl.nextTry = now + 5
