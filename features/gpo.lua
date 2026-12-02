@@ -503,7 +503,7 @@ end
 
 -- Server check back-off. A note like "TP Check: 126 your Threshold: 97" scales every speed down for a while.
 local Guard = { scale = 1, alerts = 0, last = '', noHopUntil = 0, fastUntil = 0,
-    cap = nil, capUntil = 0, minY = nil, counts = {}, logFn = nil }
+    cap = nil, capUntil = 0, minY = nil, counts = {}, logFn = nil, pulseBlockUntil = 0 }
 local function glog(msg) if Guard.logFn then Guard.logFn(msg) end end
 
 local GPOInput = { cursorWarp = false, lastWarp = 0, focused = true, down = {} }
@@ -829,6 +829,7 @@ end
 function GPOMove.pulse(dir)
     if not tog('GPOFireSkill', true) then return false end
     local now = os.clock()
+    if now < Guard.pulseBlockUntil then return false end -- a charge skill is running: its stamina is not ours to spend
     local gap = now < Guard.fastUntil and 0.2 or optv('GPOPulse', 0.3)
     if now - GPOMove.lastPulse < gap then return false end
     local char = localPlayer().Character
@@ -1521,11 +1522,12 @@ local function buildEngine(C)
             local total = (def.lift or 0) + (def.windup or 0) + hold
             readyAt[name] = now + math.max(skillCooldown(name), total) + 0.5
             if def.lift then C.moveHoldUntil = now + def.lift end
+            Guard.pulseBlockUntil = now + total + 0.6 -- Geppo fires cost stamina; the laser also ends at 0 stamina
             local fn = targetFn or (targetPos and function() return targetPos end) or nil
             local release = fn and aimOverride(inst, fn, def.face) or function() end
             local finished, started = false, os.clock()
             local char = C.character()
-            C.log(string.format('cast %s: hold %.1fs, canuse=%s, marker "%s" %s, PB %s', name, total, tostring(GG.canuse),
+            C.log(string.format('cast %s: hold %.1fs, window focused=%s, canuse=%s, marker "%s" %s, PB %s', name, total, tostring(GPOInput.active()), tostring(GG.canuse),
                 CFG.STYLE, (char and char:FindFirstChild(CFG.STYLE)) and 'present' or 'MISSING', (char and char:FindFirstChild('PB')) and 'present' or 'absent'))
             task.spawn(function()
                 local ok, err = pcall(inst[def.method], inst, nil) -- returns when the skill is over
@@ -1556,6 +1558,32 @@ local function buildEngine(C)
                     C.log(string.format('%s: releasing %s after %.2fs (finished=%s)', name, def.fallbackKey, os.clock() - t0, tostring(finished)))
                     pcall(inst.FireInput, inst, Enum.KeyCode[def.fallbackKey])
                 end)
+            end
+            -- ChargeSkill ends the hold at once when the Roblox window is not focused (its upvalue u3, set by
+            -- WindowFocused / WindowFocusReleased). Hold that one boolean upvalue at true while the skill runs.
+            if def.fallbackKey and type(inst.ChargeSkill) == 'function' then
+                local getups = getupvalues or (debug and debug.getupvalues)
+                local setup = setupvalue or (debug and debug.setupvalue)
+                if type(getups) == 'function' and type(setup) == 'function' then
+                    local okU, ups = pcall(getups, inst.ChargeSkill)
+                    local idx, count = nil, 0
+                    if okU and type(ups) == 'table' then
+                        for i, v in pairs(ups) do if type(v) == 'boolean' then idx, count = i, count + 1 end end
+                    end
+                    if count == 1 then
+                        C.log('focus fix: forcing ChargeSkill upvalue #' .. tostring(idx) .. ' true while ' .. name .. ' runs')
+                        task.spawn(function()
+                            while not finished and os.clock() - started < total + 1 do
+                                pcall(setup, inst.ChargeSkill, idx, true)
+                                RunService.Heartbeat:Wait()
+                            end
+                        end)
+                    else
+                        C.log('focus fix unavailable: ' .. tostring(count) .. ' boolean upvalues in ChargeSkill (expected 1)')
+                    end
+                else
+                    C.log('focus fix unavailable: this executor has no getupvalues / setupvalue')
+                end
             end
             if def.face and fn then -- keep the character turned to the target while the laser charges
                 task.spawn(function()
@@ -3530,7 +3558,7 @@ end
 -- ================================================================
 --  BUILDER raid: survive the Law raid (and anything else with rising lava)
 --  Nothing here comes from the dumps (the raid is not in them). What it uses is generic:
---    * low-HP retreat: climb 50 studs and Self Repair until healed
+--    * low-HP retreat: rise to 13 above the floor (>15 trips Flight Strike) and Self Repair until healed
 --    * lava: parts whose own or parent name contains "lava" set a floor the movement never goes under
 --      (the part names are an ASSUMPTION; the log prints the surface height it found so you can check it)
 --    * return: you save the door and arena points yourself, and after a respawn it noclips back to them
@@ -3544,7 +3572,7 @@ local function buildRaid(C)
     g:AddDivider()
     g:AddLabel('Raid safety (Law raid)')
     g:AddToggle('GPORaidGuard', { Text = 'Raid survival', Default = false,
-        Tooltip = 'Low HP: climb away and Self Repair until healed. Lava: never go under the lava surface. Not in the dumps, so unverified in game.' })
+        Tooltip = 'Low HP: rise to 13 studs above the floor and Self Repair until healed. Lava: never go under the lava surface. Not in the dumps, so unverified in game.' })
     g:AddSlider('GPORaidHP', { Text = 'Retreat below HP %', Default = 55, Min = 10, Max = 90, Rounding = 0 })
     g:AddToggle('GPORaidLava', { Text = 'Stay above lava (finds parts named lava)', Default = true })
     g:AddToggle('GPORaidReturn', { Text = 'Return to the raid after dying', Default = false,
@@ -3630,8 +3658,10 @@ local function buildRaid(C)
         local limit = Options.GPORaidHP.Value / 100
         if not raid.retreating and frac < limit then
             raid.retreating = true
-            raid.retreatY = hrp.Position.Y + 50
-            C.log(string.format('raid retreat: HP %.0f%%, climbing to Y=%.0f', frac * 100, raid.retreatY))
+            -- the server flags "Greater Flight Strike ... Distance from Floor: >15", so climb to 13 above the floor only
+            local floorY = GPOSafe.floorY(C.toPos(hrp.Position))
+            raid.retreatY = (floorY and floorY + 13) or (hrp.Position.Y + 13)
+            C.log(string.format('raid retreat: HP %.0f%%, moving to Y=%.0f', frac * 100, raid.retreatY))
         elseif raid.retreating and frac >= math.max(limit + 0.2, 0.8) then
             raid.retreating = false
             C.log('raid retreat over: HP back to ' .. math.floor(frac * 100) .. '%')
