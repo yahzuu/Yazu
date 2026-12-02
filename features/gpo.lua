@@ -1142,7 +1142,8 @@ local function buildLayout(C)
     -- ---------- Status ----------
     C.statusLabel = ui.status:AddLabel('Status: idle', true)
     ui.status:AddButton({ Text = 'Panic stop', Func = function() C.panicStop() end })
-    ui.status:AddToggle('GPOAutoSaveLog', { Text = 'Save the log to GPO_log.txt every 5 s', Default = true })
+    ui.status:AddToggle('GPOAutoSaveLog', { Text = 'Write the log to GPO_log.txt as it happens', Default = true,
+        Tooltip = 'Appends every log line to GPO_log.txt once a second, so the file is complete up to a kick or crash.' })
     ui.status:AddToggle('GPOLog', { Text = 'Record debug log', Default = true,
         Tooltip = 'Keeps the last 500 lines: skill casts, holds and releases, M1 state changes, server notes, mover trials.' })
     ui.status:AddButton({ Text = 'Log combat snapshot', Tooltip = 'Writes stamina, canuse, M1 readiness, stun / block flags and leftover overrides into the log. Press it while the attack is stuck.', Func = function() if C.snapshot then C.log('snapshot: ' .. C.snapshot()) C.notify('Snapshot added to the log.') end end })
@@ -1444,6 +1445,9 @@ local function buildEngine(C)
             else
                 wps = nil
             end
+            C.navNote = string.format('goal=(%.0f %.0f %.0f) next=(%.0f %.0f %.0f) wp=%s/%s stuck=%d noclip=%s', goal.x, goal.y, goal.z, nextPt.x, nextPt.y, nextPt.z,
+                tostring(wps and wi or '-'), tostring(wps and #wps or '-'), stuck, tostring(usedNoclip))
+            C.navAt = os.clock()
             local legEnd = os.clock() + 0.25
             while alive() and os.clock() < legEnd do
                 local h2 = C.root()
@@ -1470,10 +1474,37 @@ local function buildEngine(C)
     -- ---------- debug log ----------
     local logLines = {}
     local t0Log = os.clock()
+    local pending = {}
     function C.log(msg)
         if not tog('GPOLog', true) then return end
-        logLines[#logLines + 1] = string.format('[%7.2f] %s', os.clock() - t0Log, tostring(msg))
+        local line = string.format('[%s %7.2f] %s', os.date('%H:%M:%S'), os.clock() - t0Log, tostring(msg))
+        logLines[#logLines + 1] = line
         if #logLines > 1500 then table.remove(logLines, 1) end
+        pending[#pending + 1] = line
+        if #pending > 6000 then table.remove(pending, 1) end
+    end
+    -- Everything logged is appended to GPO_log.txt (executor workspace) once a second, so the file is complete up to the moment
+    -- of a kick. A new run adds a "session start" line; the file restarts empty past 3 MB.
+    local LOGFILE, sessionStarted = 'GPO_log.txt', false
+    function C.flushLog()
+        if #pending == 0 or type(writefile) ~= 'function' then return end
+        local text = table.concat(pending, '\n') .. '\n'
+        pending = {}
+        if not sessionStarted then
+            sessionStarted = true
+            local keep = false
+            if type(appendfile) == 'function' and type(isfile) == 'function' and type(readfile) == 'function' then
+                local okE, ex = pcall(isfile, LOGFILE)
+                if okE and ex then
+                    local okR, body = pcall(readfile, LOGFILE)
+                    keep = okR and type(body) == 'string' and #body < 3000000
+                end
+            end
+            if not keep then pcall(writefile, LOGFILE, '') end
+            text = string.format('\n===== session start %s | place %s | server %s =====\n', os.date('%Y-%m-%d %H:%M:%S'), tostring(game.PlaceId), tostring(game.JobId)) .. text
+        end
+        if type(appendfile) == 'function' then pcall(appendfile, LOGFILE, text)
+        else pcall(writefile, LOGFILE, C.logText()) end
     end
     Guard.logFn = C.log
     function C.logText() return table.concat(logLines, '\n') end
@@ -1485,8 +1516,8 @@ local function buildEngine(C)
     end
     function C.saveLog()
         if type(writefile) ~= 'function' then return C.notify('writefile is not available in this executor; use Copy log.') end
-        local ok = pcall(writefile, 'GPO_log.txt', C.logText())
-        C.notify(ok and 'Saved to GPO_log.txt in the executor workspace folder.' or 'Could not write GPO_log.txt.')
+        local ok = pcall(writefile, 'GPO_log_manual.txt', C.logText())
+        C.notify(ok and 'Saved to GPO_log_manual.txt (the live log is GPO_log.txt).' or 'Could not write GPO_log_manual.txt.')
     end
 
     -- M1 diagnostics shown in the status box
@@ -2238,6 +2269,14 @@ local function buildEngine(C)
             end)
         end
         local angle, killed, navCool = 0, false, 0
+        local fightT0 = os.clock()
+        do
+            local r0 = C.rootOf(target.model)
+            local p0 = r0 and C.toPos(r0.Position)
+            C.log(string.format('fight start: %s hp %s/%s at %s | kind=%s style=%s dist=%s height=%s m1=%s skills=%s dive=%s', target.name,
+                tostring(target.hum.Health), tostring(target.hum.MaxHealth), p0 and string.format('%.0f %.0f %.0f', p0.x, p0.y, p0.z) or '?',
+                tostring(o.kind), tostring(o.style), tostring(o.dist), tostring(o.height), tostring(o.m1), tostring(o.skills), tostring(o.dive)))
+        end
         while alive() do
             if not target.model.Parent or target.hum.Health <= 0 then killed = true break end
             local reason = C.pauseReason(o.kind)
@@ -2253,6 +2292,7 @@ local function buildEngine(C)
             local h = Pure.fightHeight(o.dive, os.clock() < strikeUntil, o.height, o.strike)
             local goal = Pure.fightGoal(o.style, tp, { x = look.X, z = look.Z }, C.toPos(hrp.Position), o.dist, h, angle)
             local hereP = C.toPos(hrp.Position)
+            C.fightTarget, C.fightGoal, C.fightAt = target, goal, os.clock()
             local routed = false
             if tog('GPOSmartPath', true) and os.clock() >= navCool and Pure.dist(hereP, goal) > 30 and not C.lineClear(hereP, goal, 2.5) then
                 routed = true
@@ -2268,6 +2308,7 @@ local function buildEngine(C)
             C.setStatus((o.label or 'fighting ') .. target.name .. (pct and (' ' .. pct .. '%') or ''))
         end
         fighting = false
+        C.log(string.format('fight end: %s killed=%s after %.1fs', target.name, tostring(killed), os.clock() - fightT0))
         return killed
     end
 
@@ -2287,6 +2328,7 @@ local function buildEngine(C)
         Toggles[id]:OnChanged(function()
             C.jobs[id] = C.jobs[id] + 1
             local mine = C.jobs[id]
+            C.log('job ' .. id .. (Toggles[id].Value and ' ON' or ' OFF'))
             if Toggles[id].Value then
                 if exclusive then
                     for _, other in ipairs(C.exclusive) do
@@ -2431,18 +2473,14 @@ local function buildEngine(C)
         end)
     end
 
-    -- Log to the executor workspace by itself every 5 s, so nothing has to be saved by hand.
+    -- flush the log file once a second (and at once on a kick message, see the telemetry builder)
     do
-        local lastN, nextSave = -1, 0
+        local nextFlush = 0
         C.onHeartbeat(function()
             local now = os.clock()
-            if now < nextSave or not tog('GPOAutoSaveLog', true) or type(writefile) ~= 'function' then return end
-            nextSave = now + 5
-            local n = #C.logText()
-            if n ~= lastN then
-                lastN = n
-                pcall(writefile, 'GPO_log.txt', C.logText())
-            end
+            if now < nextFlush or not tog('GPOAutoSaveLog', true) then return end
+            nextFlush = now + 1
+            C.flushLog()
         end)
     end
 
@@ -3101,7 +3139,7 @@ local function buildFarms(C)
     local W = ui.farmWorld
     T(W, 'GAMerchant', 'Hunt the Traveling Merchant', false, 'Follows its CompassGuider point.')
     W:AddToggle('GAMerchantShop', { Text = 'Open shop on arrival', Default = false })
-    T(W, 'GAStoreFruit', 'Auto Store Fruits')
+    T(W, 'GAStoreFruit', 'Auto Store Fruits', false, 'On from the start. Stores any fruit in your backpack (the Law raid reward) through Events.FruitStorage, only while no fight is running.')
     T(W, 'GARejoin', 'Rejoin after timer')
     W:AddSlider('GARejoinHours', { Text = 'Hours', Default = 1, Min = 1, Max = 12, Rounding = 0 })
     W:AddToggle('GARejoinReload', { Text = 'Reload hub after rejoin', Default = true })
@@ -3137,7 +3175,7 @@ local function buildFarms(C)
             task.wait(1.5)
             local char, hum = C.character(), C.humanoid()
             local remote = C.remote(CFG.FRUIT_REMOTE)
-            if char and hum and hum.Health > 0 and remote then
+            if char and hum and hum.Health > 0 and remote and os.clock() - C.inFight > 2.5 then
                 local fruit
                 local bp = LP:FindFirstChildOfClass('Backpack')
                 for _, c in ipairs({ char, bp }) do
@@ -3151,15 +3189,20 @@ local function buildFarms(C)
                     local marker = fruit:FindFirstChild(CFG.FRUIT_MARKER)
                     local busy = marker and marker:FindFirstChild('Busy')
                     if fruit.Parent == char and not (busy and busy.Value == true) then
-                        setStatus('storing ' .. fruit.Name)
-                        pcall(function() remote:InvokeServer(true) end)
+                        C.log('auto store: storing ' .. fruit.Name)
+                        local okS, res = pcall(function() return remote:InvokeServer(true) end)
+                        C.log('auto store: ' .. fruit.Name .. ' -> ' .. (okS and tostring(res) or ('error ' .. tostring(res))))
+                        if C.webhook then C.webhook('notes', 'Stored fruit: ' .. fruit.Name) end
                         task.wait(1)
+                    elseif fruit.Parent ~= char then
+                        C.log('auto store: could not equip ' .. fruit.Name)
                     end
                 end
             end
         end
     end, false)
 
+    Toggles.GAStoreFruit:SetValue(true) -- the job starts from the toggle change
     job('GARejoin', function(alive)
         local started = os.clock()
         while alive() do
@@ -3384,6 +3427,7 @@ local function buildTools(C)
     local noteRemote = C.remote('note')
     if noteRemote then
         C.conns[#C.conns + 1] = noteRemote.OnClientEvent:Connect(function(text)
+            C.log('server note: ' .. Pure.stripTags(tostring(text)))
             local kind, a, b = Pure.parseNote(text)
             if not kind then return end
             C.log('note: ' .. kind .. ' | ' .. Pure.stripTags(text) .. ' | mover=' .. GPOMove.mode() .. ' fire=' .. tostring(tog('GPOFireSkill', true)))
@@ -4791,6 +4835,31 @@ local function buildRaid(C)
         end
         return list, sci
     end
+    -- one log line describing the raid: where you are against the lava, door, arena and core spot, and the nearest targets
+    function raid.describe()
+        local hrp = C.root()
+        local here = hrp and C.toPos(hrp.Position)
+        local parts = {}
+        local f = factoryModel()
+        local lava = f and f:FindFirstChild('Lava')
+        parts[#parts + 1] = string.format('factory=%s lavaY=%s minY=%s', f and 'loaded' or 'NOT loaded (streamed out)',
+            (lava and lava:IsA('BasePart')) and string.format('%.1f', lava.Position.Y) or '?', Guard.minY and string.format('%.1f', Guard.minY) or '-')
+        local function d(label, pt) parts[#parts + 1] = label .. '=' .. ((pt and here) and string.format('%.0f', Pure.dist(here, pt)) or '?') end
+        d('toDoor', raid.doorPoint()) d('toArena', raid.arenaPoint()) d('toFactoryArea', factoryPoint('factoryArea'))
+        d('toCoreStand', raid.coreStand) d('toCoreAim', raid.coreAim)
+        parts[#parts + 1] = string.format('returning=%s retreating=%s', tostring(raid.returning), tostring(raid.retreating))
+        local list, sci = raidTargets()
+        parts[#parts + 1] = string.format('targets=%d scientists=%d', #list, #sci)
+        if here then
+            table.sort(list, function(a, b) return Pure.dist(a.pos, here) < Pure.dist(b.pos, here) end)
+            for i = 1, math.min(6, #list) do
+                local m = list[i]
+                parts[#parts + 1] = string.format('[%s %s %d/%d d=%.0f y=%.0f]', m.name, m.floor or '?', m.hum.Health, m.hum.MaxHealth, Pure.dist(here, m.pos), m.pos.y)
+            end
+        end
+        return table.concat(parts, ' ')
+    end
+
     C.job('GALawRaid', function(alive)
         while alive() do
             local reason = C.pauseReason('boss')
@@ -4916,6 +4985,213 @@ local function buildWebhook(C)
 end
 
 -- ================================================================
+--  BUILDER telemetry: what the script is doing and what the game answers, in the log, until the kick.
+--  Passive only: it reads and connects to signals, it fires nothing.
+-- ================================================================
+local function buildTelemetry(C)
+    local Toggles, Options = C.Toggles, C.Options
+    local Players, RunService = C.Players, C.RunService
+    local LP = C.LocalPlayer
+    local function v3(p)
+        local ok, text = pcall(function() return string.format('%.1f %.1f %.1f', p.X or p.x, p.Y or p.y, p.Z or p.z) end)
+        return ok and text or '?'
+    end
+
+    -- ---- kick and disconnect messages: written and flushed at once
+    task.spawn(function()
+        local ok, GuiService = pcall(game.GetService, game, 'GuiService')
+        if ok and GuiService then
+            pcall(function()
+                C.conns[#C.conns + 1] = GuiService.ErrorMessageChanged:Connect(function(msg)
+                    C.log('!!! CLIENT ERROR MESSAGE (kick or disconnect): ' .. tostring(msg) .. ' | code ' .. tostring(pcall(GuiService.GetErrorCode, GuiService) and GuiService:GetErrorCode() or '?'))
+                    C.log('!!! last state: ' .. tostring(C.lastState))
+                    C.flushLog()
+                end)
+            end)
+        end
+        pcall(function()
+            local overlay = game:GetService('CoreGui'):WaitForChild('RobloxPromptGui', 5):WaitForChild('promptOverlay', 5)
+            C.conns[#C.conns + 1] = overlay.ChildAdded:Connect(function(ch)
+                task.wait(0.15)
+                local texts = {}
+                for _, d in ipairs(ch:GetDescendants()) do
+                    if d:IsA('TextLabel') and d.Text ~= '' then texts[#texts + 1] = d.Text end
+                end
+                C.log('!!! PROMPT ' .. ch.Name .. ': ' .. table.concat(texts, ' | '))
+                C.log('!!! last state: ' .. tostring(C.lastState))
+                C.flushLog()
+            end)
+        end)
+        pcall(function()
+            C.conns[#C.conns + 1] = Players.PlayerRemoving:Connect(function(p)
+                if p == LP then C.log('!!! local player is leaving the game') C.log('!!! last state: ' .. tostring(C.lastState)) C.flushLog() end
+            end)
+        end)
+        pcall(function()
+            C.conns[#C.conns + 1] = game:GetService('TeleportService').TeleportInitFailed:Connect(function(_, res, msg)
+                C.log('!!! teleport failed: ' .. tostring(res) .. ' ' .. tostring(msg)) C.flushLog()
+            end)
+        end)
+    end)
+
+    -- ---- the console: errors and warnings (game and script)
+    pcall(function()
+        local LogService = game:GetService('LogService')
+        local n, windowAt = 0, 0
+        C.conns[#C.conns + 1] = LogService.MessageOut:Connect(function(msg, kind)
+            if kind ~= Enum.MessageType.MessageError and kind ~= Enum.MessageType.MessageWarning then return end
+            local now = os.clock()
+            if now - windowAt > 1 then windowAt, n = now, 0 end
+            n = n + 1
+            if n <= 6 then C.log('console ' .. (kind == Enum.MessageType.MessageError and 'ERROR' or 'WARN') .. ': ' .. tostring(msg):sub(1, 300)) end
+        end)
+    end)
+
+    -- ---- server events (every RemoteEvent under ReplicatedStorage.Events, except the noisy ones)
+    local SKIP = { note = true }
+    local NOISE = { 'stream', 'vfx', 'aim', 'camera', 'sound', 'effect', 'replic', 'tween', 'anim', 'particle', 'mouse', 'cursor' }
+    local hooked = {}
+    local function hookRemote(r)
+        if hooked[r] or not r:IsA('RemoteEvent') or SKIP[r.Name] then return end
+        local low = r.Name:lower()
+        for _, w in ipairs(NOISE) do if low:find(w, 1, true) then return end end
+        hooked[r] = true
+        local n, windowAt = 0, 0
+        pcall(function()
+            C.conns[#C.conns + 1] = r.OnClientEvent:Connect(function(...)
+                local now = os.clock()
+                if now - windowAt > 1 then windowAt, n = now, 0 end
+                n = n + 1
+                if n > 4 then return end
+                local args = table.pack(...)
+                local out = {}
+                for i = 1, math.min(args.n, 4) do
+                    local v = args[i]
+                    local t = typeof(v)
+                    out[#out + 1] = (t == 'string' or t == 'number' or t == 'boolean' or t == 'Vector3' or t == 'Instance' or t == 'nil') and tostring(v):sub(1, 80) or t
+                end
+                C.log('server event ' .. r.Name .. '(' .. table.concat(out, ', ') .. ')')
+            end)
+        end)
+    end
+    pcall(function()
+        local ev = C.RS:FindFirstChild('Events')
+        if ev then
+            for _, r in ipairs(ev:GetChildren()) do hookRemote(r) end
+            C.conns[#C.conns + 1] = ev.ChildAdded:Connect(hookRemote)
+        end
+    end)
+
+    -- ---- the character: attributes, flags, state, health, death
+    local charConns = {}
+    local function clearChar() for _, c in ipairs(charConns) do pcall(function() c:Disconnect() end) end charConns = {} end
+    local function hookChar(char)
+        clearChar()
+        if not char then return end
+        local hum = char:WaitForChild('Humanoid', 5)
+        C.log(string.format('character ready at %s', v3(char:GetPivot().Position)))
+        local seen, win = {}, 0
+        charConns[#charConns + 1] = char.AttributeChanged:Connect(function(name)
+            local now = os.clock()
+            if (seen[name] or 0) + 0.25 > now then return end
+            seen[name] = now
+            C.log('character attribute ' .. name .. ' = ' .. tostring(char:GetAttribute(name)))
+        end)
+        charConns[#charConns + 1] = char.ChildAdded:Connect(function(ch) C.log('character +' .. ch.ClassName .. ' ' .. ch.Name) end)
+        charConns[#charConns + 1] = char.ChildRemoved:Connect(function(ch) C.log('character -' .. ch.ClassName .. ' ' .. ch.Name) end)
+        if hum then
+            local last = hum.Health
+            charConns[#charConns + 1] = hum.StateChanged:Connect(function(old, new) C.log('humanoid state ' .. tostring(old) .. ' -> ' .. tostring(new)) end)
+            charConns[#charConns + 1] = hum.HealthChanged:Connect(function(h)
+                local drop = last - h
+                last = h
+                if drop >= hum.MaxHealth * 0.04 then
+                    local near, nd = nil, math.huge
+                    local hrp = char:FindFirstChild('HumanoidRootPart')
+                    if hrp then
+                        for _, m in ipairs(C.liveMobs(nil)) do
+                            local d = (m.pos.x - hrp.Position.X) ^ 2 + (m.pos.z - hrp.Position.Z) ^ 2
+                            if d < nd then near, nd = m, d end
+                        end
+                    end
+                    C.log(string.format('damage taken: -%.0f -> %.0f/%.0f | nearest enemy %s at %.0f studs', drop, h, hum.MaxHealth, near and near.name or 'none', math.sqrt(nd)))
+                end
+            end)
+            charConns[#charConns + 1] = hum.Died:Connect(function()
+                C.log('!!! DIED at ' .. v3(char:GetPivot().Position) .. ' | last state: ' .. tostring(C.lastState))
+                if C.raid and C.raid.describe then C.log('!!! raid at death: ' .. C.raid.describe()) end
+                C.flushLog()
+            end)
+        end
+    end
+    task.spawn(function() hookChar(LP.Character) end)
+    C.conns[#C.conns + 1] = LP.CharacterAdded:Connect(function(ch) task.spawn(hookChar, ch) end)
+
+    -- ---- the state line, every 2 s: where you are, what you are doing, what you are targeting
+    local nextState, nextRaid = 0, 0
+    local function telemetryTick()
+        local now = os.clock()
+        if now >= nextState then
+            nextState = now + 2
+            local char, hum, hrp = C.character(), C.humanoid(), C.root()
+            local jobs = {}
+            for _, id in ipairs(C.toggleIds) do
+                if Toggles[id] and Toggles[id].Value then jobs[#jobs + 1] = id end
+            end
+            local parts = { string.format('state: jobs=[%s] status="%s"', table.concat(jobs, ','), tostring(C.status)) }
+            if char and hum and hrp then
+                local floor = GPOSafe.floorY(C.toPos(hrp.Position))
+                local vel = hrp.AssemblyLinearVelocity
+                local sv, sm = GPOMove.stamina()
+                parts[#parts + 1] = string.format('pos=(%s) aboveFloor=%s vel=(%s) speed=%.0f hum=%s hp=%.0f/%.0f stam=%s/%s', v3(hrp.Position),
+                    floor and string.format('%.1f', hrp.Position.Y - floor) or '?', v3(vel), vel.Magnitude, tostring(hum:GetState()), hum.Health, hum.MaxHealth,
+                    sv and math.floor(sv) or '?', sm and math.floor(sm) or '?')
+                local tool = char:FindFirstChildWhichIsA('Tool')
+                parts[#parts + 1] = string.format('tool=%s mover=%s fires=%d flight=%s ac=%s notes=%d scale=%.2f', tool and tool.Name or 'none', GPOMove.mode(), GPOMove.pulses,
+                    tostring(GPOMove.flightActive and GPOMove.flightActive() or false), tostring(char:GetAttribute('AntiCheatTriggers')), Guard.alerts, Guard.scale)
+                local ft = C.fightTarget
+                if ft and now - (C.fightAt or 0) < 1.5 and ft.model.Parent and C.rootOf(ft.model) then
+                    local tr = C.rootOf(ft.model)
+                    local g = C.fightGoal
+                    parts[#parts + 1] = string.format('target=%s hp=%.0f/%.0f at (%s) dist=%.0f goal=(%s)', ft.name, ft.hum.Health, ft.hum.MaxHealth, v3(tr.Position),
+                        (tr.Position - hrp.Position).Magnitude, g and v3(g) or '?')
+                else
+                    parts[#parts + 1] = 'target=none'
+                end
+                parts[#parts + 1] = string.format('skill: cast=%s busy=%.1fs', tostring(C.castWhy), math.max(0, C.skillBusyUntil - now))
+                if C.navNote and now - (C.navAt or 0) < 2 then parts[#parts + 1] = 'nav: ' .. C.navNote end
+                local nearP = 0
+                for _, p in ipairs(Players:GetPlayers()) do
+                    local c2 = p ~= LP and p.Character
+                    local r2 = c2 and c2:FindFirstChild('HumanoidRootPart')
+                    if r2 and (r2.Position - hrp.Position).Magnitude <= 120 then nearP = nearP + 1 end
+                end
+                parts[#parts + 1] = 'players<=120=' .. nearP
+            else
+                parts[#parts + 1] = 'no character'
+            end
+            C.lastState = table.concat(parts, ' | ')
+            C.log(C.lastState)
+        end
+        if now >= nextRaid and C.raid and C.raid.describe and ((Toggles.GALawRaid and Toggles.GALawRaid.Value) or C.raid.returning) then
+            nextRaid = now + 3
+            local ok, text = pcall(C.raid.describe)
+            C.log('raid: ' .. (ok and text or ('describe failed: ' .. tostring(text))))
+        end
+    end
+    local tickErrAt = 0
+    C.onHeartbeat(function()
+        local ok, err = pcall(telemetryTick)
+        if not ok and os.clock() - tickErrAt > 10 then
+            tickErrAt = os.clock()
+            C.log('telemetry error: ' .. tostring(err))
+        end
+    end)
+    C.onCleanup(clearChar)
+    C.log('telemetry on: state every 2 s, raid every 3 s, server notes and events, kick messages, damage, attributes, console errors')
+end
+
+-- ================================================================
 --  ENTRY: build everything. Each builder is wrapped so one failing cannot stop the others.
 -- ================================================================
 local GATES = {
@@ -4940,7 +5216,7 @@ return function(State, Tabs, Services, Library)
     if not ok then warn('[GPO] engine failed, nothing else can run: ' .. tostring(err)) return end
     for _, part in ipairs({
         { 'layout', buildLayout }, { 'farms', buildFarms }, { 'tools', buildTools },
-        { 'visuals', buildVisuals }, { 'movement', buildMovement }, { 'raid', buildRaid }, { 'webhook', buildWebhook },
+        { 'visuals', buildVisuals }, { 'movement', buildMovement }, { 'raid', buildRaid }, { 'webhook', buildWebhook }, { 'telemetry', buildTelemetry },
     }) do
         local okPart, errPart = pcall(part[2], C)
         if not okPart then warn('[GPO] ' .. part[1] .. ' failed: ' .. tostring(errPart)) end
