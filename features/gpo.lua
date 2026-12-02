@@ -705,6 +705,7 @@ function GPOMove.mode()
     if m == 'Geppo / Sky Walk' then return 'hops' end
     if m == 'Glide' then return 'glide' end
     if m == 'Body velocity' then return 'body' end
+    if m == 'Cyborg Flight' then return 'flight' end
     return 'velocity'
 end
 function GPOMove.enabled() return GPOMove.mode() == 'hops' end
@@ -999,6 +1000,10 @@ function GPOSafe.step(cur, goal, speed, dt)
     Guard.scale = Pure.scaleRecover(Guard.scale, dt)
     goal = Pure.clampMinY(goal, Guard.minY) -- lava: never aim below the surface
     if tog('GPOAdaptiveCap', true) then speed = Pure.adaptiveCap(speed, Guard.cap, os.clock(), Guard.capUntil) end
+    if GPOMove.mode() == 'flight' and GPOMove.flightStep then
+        local fn, fa, handled = GPOMove.flightStep(cur, goal, speed * Guard.scale, dt)
+        if handled then return fn, fa end
+    end
     local nxt, arrived = safeStep(cur, goal, speed * Guard.scale, dt)
     local dx, dy, dz = nxt.x - cur.x, nxt.y - cur.y, nxt.z - cur.z
     if dx * dx + dy * dy + dz * dz < 1e-4 then return nxt, arrived end
@@ -1064,8 +1069,8 @@ local function buildLayout(C)
     local Options = C.Options
 
     -- ---------- General Settings > Move ----------
-    ui.gMove:AddDropdown('GPOMoveMode', { Text = 'Mover', Values = { 'Geppo / Sky Walk', 'Velocity', 'Body velocity', 'Glide' }, Default = 2,
-        Tooltip = 'Velocity: sets the character velocity toward the goal. Body velocity: the same, through a BodyVelocity named geppo like the game makes. Glide: small CFrame steps. Geppo / Sky Walk: far trips are the game\'s own hops. Whatever you pick, the Geppo skill remote is fired while you move (next toggle).' })
+    ui.gMove:AddDropdown('GPOMoveMode', { Text = 'Mover', Values = { 'Geppo / Sky Walk', 'Velocity', 'Body velocity', 'Glide', 'Cyborg Flight' }, Default = 2,
+        Tooltip = 'Velocity: sets the character velocity toward the goal. Body velocity: the same, through a BodyVelocity named geppo like the game makes. Glide: small CFrame steps. Geppo / Sky Walk: far trips are the game\'s own hops. Cyborg Flight: the game\'s own T flight (Cyborg only), so the server sees real flight; you hover at any height. Whatever else you pick, the Geppo skill remote is fired while you move (next toggle).' })
     ui.gMove:AddToggle('GPOAvoidZipline', { Text = 'Never ride ziplines', Default = true,
         Tooltip = 'While a farm or travel moves you, the game\'s zipline detection is switched off, and a ride that already started is left the way the jump button does. Restored a few seconds after you stop.' })
     ui.gMove:AddToggle('GPOFireSkill', { Text = 'Fire Geppo skill while moving', Default = true,
@@ -1101,6 +1106,9 @@ local function buildLayout(C)
     ui.gPlace:AddSlider('GPOBossHeight', { Text = 'Height', Default = 35, Min = 2, Max = 60, Rounding = 0,
         Tooltip = 'M1 only reaches about 14 studs; use Skills above that. Missile Shower is aimed at the target from up here, so Law raid scientists\' fruit attacks stay below you. Untested height: the server may send a Flight Strike note above ~15 studs of floor distance.' })
     ui.gPlace:AddDivider()
+    ui.gPlace:AddToggle('GPOCapHover', { Text = 'Cap hover height unless Cyborg Flight', Default = true,
+        Tooltip = 'The server sent "Greater Flight Strike ... Distance from Floor: >15" notes (then a kick) while hovering at 30 with the Velocity mover. With any other mover the hover height is limited to the cap below. The hover trial sets the cap.' })
+    ui.gPlace:AddSlider('GPOHoverCap', { Text = 'Hover cap (studs above floor)', Default = 14, Min = 6, Max = 60, Rounding = 0 })
     ui.gPlace:AddToggle('GPOStayHigh', { Text = 'Stay high between attacks', Default = true,
         Tooltip = 'Hover at the Height above, dive to the strike height when an M1 is ready and the target is near, rise again after. Only used when the attack mode includes M1; skill-only fights just hover.' })
     ui.gPlace:AddToggle('GPOHighMobs', { Text = '  ...on mob farms', Default = true })
@@ -1130,6 +1138,7 @@ local function buildLayout(C)
     -- ---------- Status ----------
     C.statusLabel = ui.status:AddLabel('Status: idle', true)
     ui.status:AddButton({ Text = 'Panic stop', Func = function() C.panicStop() end })
+    ui.status:AddToggle('GPOAutoSaveLog', { Text = 'Save the log to GPO_log.txt every 5 s', Default = true })
     ui.status:AddToggle('GPOLog', { Text = 'Record debug log', Default = true,
         Tooltip = 'Keeps the last 500 lines: skill casts, holds and releases, M1 state changes, server notes, mover trials.' })
     ui.status:AddButton({ Text = 'Log combat snapshot', Tooltip = 'Writes stamina, canuse, M1 readiness, stun / block flags and leftover overrides into the log. Press it while the attack is stuck.', Func = function() if C.snapshot then C.log('snapshot: ' .. C.snapshot()) C.notify('Snapshot added to the log.') end end })
@@ -1314,7 +1323,7 @@ local function buildEngine(C)
     function C.log(msg)
         if not tog('GPOLog', true) then return end
         logLines[#logLines + 1] = string.format('[%7.2f] %s', os.clock() - t0Log, tostring(msg))
-        if #logLines > 500 then table.remove(logLines, 1) end
+        if #logLines > 1500 then table.remove(logLines, 1) end
     end
     Guard.logFn = C.log
     function C.logText() return table.concat(logLines, '\n') end
@@ -1605,6 +1614,8 @@ local function buildEngine(C)
         end)
         return out
     end
+
+    C.chosenSkills = chosenSkills
 
     -- Direct skills aim with inst:GetMouseCFrame() (it returns _G.MouseCF, the real mouse). While one runs we put an
     -- instance-level GetMouseCFrame on the Cyborg object that answers with the target, so the real mouse never moves.
@@ -1914,13 +1925,23 @@ local function buildEngine(C)
 
     -- true when a skill was started. The game's own stamina / cooldown / canuse checks stay in charge.
     function C.castNextSkill(targetPos, targetFn)
-        if os.clock() < C.skillBusyUntil then return false end
-        if os.clock() < (C.stamWaitUntil or 0) then return false end
-        if type(GG.canuse) == 'boolean' and GG.canuse == false then return false end
+        if os.clock() < C.skillBusyUntil then C.castWhy = 'a skill is already running' return false end
+        if os.clock() < (C.stamWaitUntil or 0) then C.castWhy = 'waiting for stamina' return false end
+        if type(GG.canuse) == 'boolean' and GG.canuse == false then C.castWhy = 'canuse is false' return false end
         local now = os.clock()
-        local name = Pure.nextReady(chosenSkills(), readyAt, now)
-        if not name then return false end
+        local chosen = chosenSkills()
+        local name = Pure.nextReady(chosen, readyAt, now)
+        if not name then
+            if #chosen == 0 then C.castWhy = 'no skill ticked in Combat > Skills'
+            else
+                local soon = math.huge
+                for _, n in ipairs(chosen) do soon = math.min(soon, (readyAt[n] or 0) - now) end
+                C.castWhy = string.format('all ticked skills on cooldown (next in %.1fs)', soon)
+            end
+            return false
+        end
         local started = startSkill(name, targetPos, targetFn)
+        C.castWhy = started and ('started ' .. name) or ('startSkill refused ' .. name)
         if started ~= nil then return started end
         local def = CFG.DIRECT[name]
         local key = skillKey(name)
@@ -1982,11 +2003,15 @@ local function buildEngine(C)
     function C.fightOptions(kind, extra)
         local boss = kind == 'boss'
         local mode = optv('GPOAttack', 'Skills')
+        local hover = boss and optv('GPOBossHeight', 35) or optv('GPOMobHeight', 30)
+        -- server log: "Greater Flight Strike ... Distance from Floor: >15" came after a few seconds of hovering above ~15 studs
+        -- with the Velocity mover. Only the Cyborg Flight mover is allowed past the cap until a hover trial says otherwise.
+        if tog('GPOCapHover', true) and GPOMove.mode() ~= 'flight' then hover = math.min(hover, optv('GPOHoverCap', 14)) end
         local o = {
             kind = kind,
             style = boss and optv('GPOBossStyle', 'Above') or optv('GPOMobStyle', 'Above'),
             dist = boss and optv('GPOBossDist', 14) or optv('GPOMobDist', 4),
-            height = boss and optv('GPOBossHeight', 35) or optv('GPOMobHeight', 30),
+            height = hover,
             strike = optv('GPOStrikeHeight', 6),
             orbitSpeed = optv('GPOOrbitSpeed', 1.2),
             m1 = mode ~= 'Skills', skills = mode ~= 'M1', m1Range = 14,
@@ -2009,6 +2034,7 @@ local function buildEngine(C)
         local strikeUntil = 0 -- while this is in the future the fight height is the strike height
         if o.m1 then
             task.spawn(function()
+              local okLoop, errLoop = pcall(function()
                 while on() do
                     local tp, hrp = tpos(), C.root()
                     if tp and hrp and C.equipWeapon(true) then
@@ -2032,19 +2058,24 @@ local function buildEngine(C)
                     end
                     task.wait(0.06 + math.random() * 0.04)
                 end
+              end)
+              if not okLoop then C.log('M1 loop error: ' .. tostring(errLoop)) end
             end)
         end
         local aimFn
         if o.skills then
             task.spawn(function()
-                while on() do
-                    local tp = tpos()
-                    if tp and C.equipWeapon() then
-                        aimFn = aimFn or C.makeAimFn(target, o.kind, o.nextList)
-                        C.castNextSkill(tp, aimFn)
+                local okLoop, errLoop = pcall(function()
+                    while on() do
+                        local tp = tpos()
+                        if tp and C.equipWeapon() then
+                            aimFn = aimFn or C.makeAimFn(target, o.kind, o.nextList)
+                            C.castNextSkill(tp, aimFn)
+                        elseif not tp then C.castWhy = 'target has no root part' else C.castWhy = 'equipWeapon failed' end
+                        task.wait(0.25)
                     end
-                    task.wait(0.25)
-                end
+                end)
+                if not okLoop then C.log('skills loop error: ' .. tostring(errLoop)) end
             end)
         end
         local angle, killed = 0, false
@@ -2150,6 +2181,85 @@ local function buildEngine(C)
         if okIdle and conn then C.conns[#C.conns + 1] = conn end
     end
 
+    -- Cyborg Flight mover. The game's own T flight (SkillCallbacks.FistStyles.Cyborg, CyborgFlight in the dump): it needs
+    -- _G.grounded == false, then calls Events.Skill:InvokeServer("Cyborg Flight") (the server answer is its flight object),
+    -- puts a BodyVelocity named "geppo" and a BodyGyro under LowerTorso, sets PlatformStand, and runs until stamina is 0,
+    -- _G.grounded is true or the key is pressed again. We start it by calling the game's own function, then write the
+    -- BodyVelocity every Stepped (after the game's RenderStepped write, before physics) so we steer. Whether the server's
+    -- Flight Strike check exempts it is NOT in the dump: the hover trial measures it.
+    do
+        local fl = { vel = nil, velAt = 0, nextTry = 0 }
+        local function flightBV()
+            local char = C.character()
+            local lt = char and char:FindFirstChild('LowerTorso')
+            local bv = lt and lt:FindFirstChild('geppo')
+            return (bv and bv:IsA('BodyVelocity')) and bv or nil
+        end
+        function GPOMove.flightActive() return flightBV() ~= nil end
+        local stepConn = C.RunService.Stepped:Connect(function()
+            local bv = flightBV()
+            if bv and fl.vel and os.clock() - fl.velAt < 0.1 then bv.Velocity = fl.vel end
+        end)
+        C.conns[#C.conns + 1] = stepConn
+        function GPOMove.flightStep(cur, goal, speed, dt)
+            local now = os.clock()
+            if flightBV() then
+                local d = Vector3.new(goal.x - cur.x, goal.y - cur.y, goal.z - cur.z)
+                local dist = d.Magnitude
+                local v = Vector3.zero
+                if now >= C.skillBusyUntil and dist > 1 then v = d.Unit * math.min(speed, 70, dist / math.max(dt, 1e-3)) end
+                fl.vel, fl.velAt = v, now
+                GPOMove.velAt = now
+                GPOMove.why = 'Cyborg Flight'
+                return cur, dist <= 3, true
+            end
+            if now >= fl.nextTry then
+                if GG.grounded == false then
+                    local SC = GPOInput.backpackModule('SkillCallbacks')
+                    local inst = SC and SC.Skills and SC.Skills[CFG.STYLE]
+                    if inst and type(inst.CyborgFlight) == 'function' then
+                        fl.nextTry = now + 2.5
+                        C.log('cyborg flight: starting')
+                        task.spawn(function()
+                            local ok, err = pcall(inst.CyborgFlight, inst)
+                            C.log('cyborg flight: ended' .. (ok and '' or (' with error: ' .. tostring(err))))
+                        end)
+                    else
+                        fl.nextTry = now + 5
+                        C.log('cyborg flight: CyborgFlight method not found on the ' .. CFG.STYLE .. ' skill object')
+                    end
+                else
+                    GPOMove.why = 'Cyborg Flight: lifting off first (velocity)'
+                end
+            end
+            return nil -- no flight yet: the velocity mover moves us this frame (it also gets us off the ground)
+        end
+        -- when nothing has moved us for 3 s (or the mover changed), land the flight: fall slowly until the game ends it
+        C.onHeartbeat(function()
+            local bv = flightBV()
+            if not bv then return end
+            local now = os.clock()
+            if GPOMove.mode() ~= 'flight' or now - (GPOMove.stepAt or 0) > 3 then
+                fl.vel, fl.velAt = Vector3.new(0, -30, 0), now
+            end
+        end)
+    end
+
+    -- Log to the executor workspace by itself every 5 s, so nothing has to be saved by hand.
+    do
+        local lastN, nextSave = -1, 0
+        C.onHeartbeat(function()
+            local now = os.clock()
+            if now < nextSave or not tog('GPOAutoSaveLog', true) or type(writefile) ~= 'function' then return end
+            nextSave = now + 5
+            local n = #C.logText()
+            if n ~= lastN then
+                lastN = n
+                pcall(writefile, 'GPO_log.txt', C.logText())
+            end
+        end)
+    end
+
     -- Combat snapshot: everything that can make the game refuse M1 or a skill, in one log line.
     local RESTRICT = { Stun = 1, Stunned = 1, Blocking = 1, Cuffed = 1, Ragdoll = 1, Ragdolled = 1, Knocked = 1, Frozen = 1, Slowed = 1, Exhausted = 1, PB = 1, Cooldown = 1 }
     function C.snapshot()
@@ -2185,6 +2295,8 @@ local function buildEngine(C)
             if #leaks > 0 then parts[#parts + 1] = 'overrides=' .. table.concat(leaks, ',') end
         end
         parts[#parts + 1] = string.format('busy=%.1fs fires=%d', math.max(0, C.skillBusyUntil - os.clock()), GPOMove.pulses)
+        parts[#parts + 1] = string.format('mover=%s ac=%s attack=%s', GPOMove.mode(), tostring(char and char:GetAttribute('AntiCheatTriggers')), tostring(optv('GPOAttack', 'Skills')))
+        parts[#parts + 1] = 'skills=[' .. table.concat(C.chosenSkills and C.chosenSkills() or {}, ',') .. '] cast=' .. tostring(C.castWhy)
         return table.concat(parts, ' | ')
     end
     -- Our rawset overrides on the Cyborg skill object (no-op key poll, mouse aim, FireInput) are only meant to live while
@@ -4080,6 +4192,86 @@ local function buildMovement(C)
     end
     G:AddButton({ Text = 'Run mover trial (8 runs, 240 studs each)', Func = runTrial,
         Tooltip = 'Stand in open space or air. Tries each mover and skill-fire setting on the same route, counts the server notes each one earns, then applies the best. Results go to the debug log.' })
+
+    -- ---------- hover trial ----------
+    -- Holds one point in the air for 10 s per mover and height, counts the server notes (Flight Strike, TP Check ...) each one
+    -- earns, and aborts a run at 2 notes so it cannot reach a kick. Heights go up only while the mover stays clean. At the end
+    -- it applies the mover with the highest clean height and sets the hover cap to it. Everything is written to the log.
+    local HOVER_MODES = {
+        { 'Velocity', 'Velocity', true, 0.3 },
+        { 'Body velocity', 'Body velocity', true, 0.3 },
+        { 'Glide', 'Glide', true, 0.3 },
+        { 'Cyborg Flight', 'Cyborg Flight', false, 0.3 },
+    }
+    local HOVER_HEIGHTS = { 12, 20, 30, 40 }
+    local hoverBusy = false
+    local function runHoverTrial()
+        if hoverBusy or trialBusy then return C.notify('A trial is already running.') end
+        local hrp0 = C.root()
+        if not hrp0 then return C.notify('No character.') end
+        hoverBusy = true
+        local gen = C.travelGen
+        task.spawn(function()
+            local saved = {
+                mode = Options.GPOMoveMode.Value, fire = Toggles.GPOFireSkill.Value,
+                cap = Toggles.GPOAdaptiveCap and Toggles.GPOAdaptiveCap.Value,
+            }
+            local origin = C.toPos(hrp0.Position)
+            local floorY = GPOSafe.floorY(origin) or origin.y
+            local function alive() return hoverBusy and C.travelGen == gen end
+            C.log(string.format('=== hover trial: origin %.0f %.0f %.0f, floor %.1f ===', origin.x, origin.y, origin.z, floorY))
+            C.notify('Hover trial started. Stand in open space; it aborts a run at 2 server notes. Panic stop cancels.')
+            if Toggles.GPOAdaptiveCap then Toggles.GPOAdaptiveCap:SetValue(false) end
+            local best, results = nil, {}
+            for _, m in ipairs(HOVER_MODES) do
+                if not alive() then break end
+                Options.GPOMoveMode:SetValue(m[2])
+                Toggles.GPOFireSkill:SetValue(m[3])
+                Options.GPOPulse:SetValue(m[4])
+                local cleanTop = 0
+                for _, h in ipairs(HOVER_HEIGHTS) do
+                    if not alive() then break end
+                    local point = { x = origin.x, y = floorY + h, z = origin.z }
+                    Guard.cap, Guard.capUntil, Guard.scale = nil, 0, 1
+                    local a0, ac0 = Guard.alerts, (C.character() and C.character():GetAttribute('AntiCheatTriggers')) or 0
+                    C.glideTo(point, alive, 14)
+                    local t0, aborted = os.clock(), false
+                    while alive() and os.clock() - t0 < 10 do
+                        local hrp = C.root()
+                        if not hrp then break end
+                        local dt = C.RunService.Heartbeat:Wait()
+                        local nextPos = GPOSafe.step(C.toPos(hrp.Position), point, 40, dt)
+                        if not C.placeAt(nextPos, nil) then break end
+                        if Guard.alerts - a0 >= 2 then aborted = true break end
+                    end
+                    task.wait(2)
+                    local notes = Guard.alerts - a0
+                    local ac1 = (C.character() and C.character():GetAttribute('AntiCheatTriggers')) or 0
+                    C.log(string.format('hover "%s" at %d: %d notes, AntiCheatTriggers %s -> %s%s, stamina %s', m[1], h, notes, tostring(ac0), tostring(ac1), aborted and ' (aborted)' or '',
+                        (function() local v, mx = GPOMove.stamina() return v and string.format('%d/%d', v, mx or 0) or '?' end)()))
+                    results[#results + 1] = { mode = m, height = h, notes = notes }
+                    if notes == 0 then cleanTop = h else break end
+                    task.wait(5) -- let the server thresholds fall back
+                end
+                C.log(string.format('hover result: %s is clean up to %d studs', m[1], cleanTop))
+                if cleanTop > 0 and (not best or cleanTop > best.top) then best = { mode = m, top = cleanTop } end
+                task.wait(6)
+            end
+            Options.GPOMoveMode:SetValue(saved.mode)
+            Toggles.GPOFireSkill:SetValue(saved.fire)
+            if Toggles.GPOAdaptiveCap then Toggles.GPOAdaptiveCap:SetValue(saved.cap ~= false) end
+            Guard.cap, Guard.capUntil = nil, 0
+            hoverBusy = false
+            if not best then return C.notify('Hover trial ended with no clean height (see the log).') end
+            Options.GPOMoveMode:SetValue(best.mode[2])
+            Toggles.GPOFireSkill:SetValue(best.mode[3])
+            Options.GPOHoverCap:SetValue(best.top)
+            C.log(string.format('hover trial best: %s at %d studs (applied; hover cap set to %d)', best.mode[1], best.top, best.top))
+            C.notify(string.format('Hover trial done. Best: %s, clean up to %d studs. Applied. Details are in the log.', best.mode[1], best.top))
+        end)
+    end
+    G:AddButton({ Text = 'Run hover trial (holds heights 12-40)', Func = runHoverTrial,
+        Tooltip = 'Holds a point in the air for 10 s per mover and height, counts server notes, aborts at 2 notes, then applies the mover with the highest clean height and sets the hover cap to it. Stand in open space.' })
 
     -- Sprint through the game's own Run callback (General Settings > Move)
     Toggles.GPOSprint:OnChanged(function()
