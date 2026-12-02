@@ -1505,6 +1505,53 @@ local function buildEngine(C)
     C.moveHoldUntil = 0 -- fights keep their hands off the character until then (the lift is a BodyVelocity)
     C.skillBusyUntil = 0 -- one held skill at a time: a second cast on top of a running one gets refused by the game
 
+    -- Held skills: Cyborg's ChargeSkill uses SkillCallbacks.MobileBase._PCDefault, which every RenderStepped asks
+    -- UserInputService:IsKeyDown(Key) and fires the release the moment it is false (confirmed by the log:
+    -- "game FireInput ... MobileBase:1324" 0.5 s after the cast). With no real key held, the hold ended at once.
+    -- So while we run a held skill, IsKeyDown(Key) answers true to the game's own calls (never to ours), through
+    -- a __namecall hook. Without hookmetamethod it falls back to a virtual key press. No real mouse or key is touched.
+    local heldKeys, keyHook, keyMode = {}, nil, nil
+    local function installKeyHook()
+        if keyHook ~= nil then return keyHook end
+        keyHook = false
+        if type(hookmetamethod) == 'function' and type(getnamecallmethod) == 'function' then
+            local UIS = game:GetService('UserInputService')
+            local old
+            local wrap = type(newcclosure) == 'function' and newcclosure or function(f) return f end
+            local ok = pcall(function()
+                old = hookmetamethod(game, '__namecall', wrap(function(self, ...)
+                    if self == UIS and next(heldKeys) ~= nil and getnamecallmethod() == 'IsKeyDown' then
+                        local k = ...
+                        if heldKeys[k] and (type(checkcaller) ~= 'function' or not checkcaller()) then return true end
+                    end
+                    return old(self, ...)
+                end))
+            end)
+            keyHook = ok and true or false
+        end
+        return keyHook
+    end
+    local function holdKey(code)
+        if installKeyHook() then
+            heldKeys[code] = true
+            keyMode = 'IsKeyDown hook'
+        else
+            local VIM = game:GetService('VirtualInputManager')
+            GPOInput.down[code] = true
+            pcall(function() VIM:SendKeyEvent(true, code, false, game) end)
+            keyMode = 'virtual key press'
+        end
+        return keyMode
+    end
+    local function releaseKey(code)
+        heldKeys[code] = nil
+        if GPOInput.down[code] then
+            pcall(function() game:GetService('VirtualInputManager'):SendKeyEvent(false, code, false, game) end)
+            GPOInput.down[code] = nil
+        end
+    end
+    C.onCleanup(function() for k in pairs(heldKeys) do heldKeys[k] = nil end end)
+
     -- Starts one skill by name. true when it was started. targetFn (optional) returns the live target position.
     local function startSkill(name, targetPos, targetFn)
         local now = os.clock()
@@ -1521,13 +1568,15 @@ local function buildEngine(C)
         if def and inst and def.method and type(inst[def.method]) == 'function' then
             local hold = def.holdOption and optv(def.holdOption, def.hold) or def.hold
             local total = (def.lift or 0) + (def.windup or 0) + hold
-            readyAt[name] = now + math.max(skillCooldown(name), total) + 0.5
+            readyAt[name] = now + 60 -- until the game's own call returns (it waits out the cooldown); set again below
             if def.lift then C.moveHoldUntil = now + def.lift end
             Guard.pulseBlockUntil = now + total + 0.6 -- Geppo fires cost stamina; the laser also ends at 0 stamina
             if def.fallbackKey then C.skillBusyUntil = now + total + 1.5 end
             local fn = targetFn or (targetPos and function() return targetPos end) or nil
             local release = fn and aimOverride(inst, fn, def.face) or function() end
             local finished, started = false, os.clock()
+            local keyCode = def.fallbackKey and Enum.KeyCode[def.fallbackKey] or nil
+            if keyCode then C.log('holding ' .. def.fallbackKey .. ' for the game through: ' .. tostring(holdKey(keyCode))) end
             local char = C.character()
             C.log(string.format('cast %s: hold %.1fs, window focused=%s, canuse=%s, marker "%s" %s, PB %s', name, total, tostring(GPOInput.active()), tostring(GG.canuse),
                 CFG.STYLE, (char and char:FindFirstChild(CFG.STYLE)) and 'present' or 'MISSING', (char and char:FindFirstChild('PB')) and 'present' or 'absent'))
@@ -1565,6 +1614,9 @@ local function buildEngine(C)
             task.spawn(function()
                 local ok, err = pcall(inst[def.method], inst, nil) -- returns when the skill is over
                 finished = true
+                if keyCode then releaseKey(keyCode) end
+                -- the game's call returns when its cooldown is over; refused calls return at once
+                readyAt[name] = os.clock() + ((os.clock() - started) < 1 and 3 or 0.2)
                 C.skillBusyUntil = math.min(C.skillBusyUntil, os.clock() + 0.3)
                 pcall(rawset, inst, 'FireInput', nil)
                 if instant and instantWas == true then pcall(function() instant.Value = true end) end
@@ -1594,6 +1646,7 @@ local function buildEngine(C)
                     end
                     C.log(string.format('%s: releasing %s after %.2fs (finished=%s)', name, def.fallbackKey, os.clock() - t0, tostring(finished)))
                     ours = true
+                    if keyCode then releaseKey(keyCode) end -- the game sees the key come up and ends the hold itself
                     pcall(inst.FireInput, inst, Enum.KeyCode[def.fallbackKey])
                     ours = false
                     task.wait(0.4)
