@@ -1,33 +1,48 @@
 -- ================================================================
 --  Yazu | features/gpo.lua   (Grand Piece Online, ONE file for the whole GPO tab)
---  PlaceId 7465136166, GameId 648454481, dump PlaceVersion 1662.
---  Four parts, loaded in order, each wrapped so one failing cannot stop the others:
---    1. Base   Auto Level, Target Farm, combat helpers, Auto Buso / Stats, Mob ESP, compass travel
---    2. Plus   ESP, boss tracker and alerts, bounty targets, streamer mode, FOV, server tools
---    3. Auto   boss farms, Auto Skills, Factory / Bounty / Merchant / Mob farms, travel, movement
+--  PlaceId 7465136166, GameId 648454481, dump PlaceVersion 1662, Potassium v2.7.0.
 --  features/gpo_record.lua stays a separate file (the Record button).
---  Every part keeps its own header, PURE section and provenance comments below.
+--
+--  LAYOUT OF THIS FILE (top to bottom)
+--    1. PURE      math, parsing, planning. No Roblox globals, checked by tests/gpo_test.py.
+--    2. CORE      the game's _G, input guard, safe stepping, and GPOMove (the Geppo / Sky Walk mover).
+--    3. BUILDERS  one local function per area. Each gets the shared context C and is pcall-wrapped
+--                 at the bottom, so one failing cannot stop the others:
+--                   layout    every group on the GPO tab, plus ALL general settings
+--                   engine    shared helpers: character, mobs, bosses, skills, one fight routine, job runner
+--                   farms     Auto Level, Target, Mob, Aura, Factory, Bounty, Merchant, bosses, world boss, gun aura
+--                   tools     stats, Buso, hitbox, mob ESP, fruit, travel, ship, server alerts, rejoin
+--                   visuals   ESP, boss tracker, island names, streamer mode, servers, performance
+--                   movement  anti-stun, jump, speed, fly, water walk, sprint
+--
+--  SETTINGS: every setting that more than one feature reads lives in General Settings
+--  (movement, positions, safety) or Combat (weapon, attack mode, skills). A farm only keeps the
+--  controls that are about that one farm (names to hunt, ranges, lists).
+--
+--  Where each fact comes from: runtime paths, remotes and argument layouts are from the universal dump
+--  (scripts/..., remotes.json, tree.json) and the two Record sessions of Robloxianklerde. Anything the
+--  server decides (TP Check thresholds, Geppo budget in combat) is an OBSERVED trigger point, not a
+--  known limit. Nothing here has been run in the game.
 -- ================================================================
 
--- ================================================================
---  SHARED by every part below: movement-safety math, input guard, safe stepping.
---  Thresholds come from the three alerts the game showed on screen (screenshots in the thread):
---    "+Y Axis too fast: 34 / 17 | Ground: Not Grounded"  -> vertical limit about 17 studs/s in the air
---    "Minor Flight Strike ... Distance from Floor: 16.66" -> alert at about 16.7 studs above floor
---    "OverlapHead Noclip Detection: ...Terrain.Terrain.Part" -> head overlapping terrain
---  The checks themselves run on the server and are NOT in the dump, so these are observed
---  trigger points, not the real limits. The sliders (Farm Settings) let you move them.
--- ================================================================
--- >>> PURE  (no Roblox globals; tests/gpo_test.py section 0)
-local SharedPure = {}
+-- >>> PURE  (no Roblox globals; tests/gpo_test.py)
+local Pure = {}
 
-function SharedPure.dist(a, b)
+local function finite(n) return type(n) == 'number' and n == n and n > -1e9 and n < 1e9 end
+local function clamp(x, lo, hi) if x < lo then return lo elseif x > hi then return hi end return x end
+
+-- ---------- geometry ----------
+function Pure.validPos(p)
+    return type(p) == 'table' and finite(p.x) and finite(p.y) and finite(p.z)
+end
+
+function Pure.dist(a, b)
     local dx, dy, dz = a.x - b.x, a.y - b.y, a.z - b.z
     return math.sqrt(dx * dx + dy * dy + dz * dz)
 end
 
-function SharedPure.stepToward(cur, goal, speed, dt)
-    local d = SharedPure.dist(cur, goal)
+function Pure.stepToward(cur, goal, speed, dt)
+    local d = Pure.dist(cur, goal)
     local maxStep = speed * dt
     if d <= maxStep or d < 1e-6 then return { x = goal.x, y = goal.y, z = goal.z }, true end
     local k = maxStep / d
@@ -36,7 +51,7 @@ function SharedPure.stepToward(cur, goal, speed, dt)
 end
 
 -- clamp the vertical part of one step: at most maxUp studs/s up, maxDown studs/s down
-function SharedPure.limitVertical(cur, nxt, dt, maxUp, maxDown)
+function Pure.limitVertical(cur, nxt, dt, maxUp, maxDown)
     local dy = nxt.y - cur.y
     local up, down = maxUp * dt, maxDown * dt
     local y = nxt.y
@@ -45,7 +60,7 @@ function SharedPure.limitVertical(cur, nxt, dt, maxUp, maxDown)
 end
 
 -- never ask for more than maxH above the floor; no floor known = no cap
-function SharedPure.capHeight(y, floorY, maxH)
+function Pure.capHeight(y, floorY, maxH)
     if type(floorY) ~= 'number' or type(maxH) ~= 'number' then return y end
     if y > floorY + maxH then return floorY + maxH end
     return y
@@ -53,10 +68,397 @@ end
 
 -- Swim.lua (SwimClientV2) puts you in the water when HumanoidRootPart.Y + 1 < wave height
 -- (it uses -1 once already swimming). Standing height is hip height + half root height.
-function SharedPure.waterStand(wave, hrpY, stand)
+function Pure.waterStand(wave, hrpY, stand)
     return { top = wave, standY = wave + stand, swimming = hrpY + 1 < wave, lift = math.max(0, wave + stand - hrpY) }
 end
+
+function Pure.nearest(items, from)
+    local best, bestD
+    for _, it in ipairs(items) do
+        if Pure.validPos(it.pos) then
+            local d = Pure.dist(it.pos, from)
+            if not bestD or d < bestD then best, bestD = it, d end
+        end
+    end
+    return best, bestD
+end
+
+-- unit vector in the XZ plane (look = {x=, z=}); falls back to +Z when degenerate
+function Pure.horizontalUnit(look)
+    local x, z = look and look.x or 0, look and look.z or 1
+    local len = math.sqrt(x * x + z * z)
+    if len < 1e-4 then return { x = 0, z = 1 } end
+    return { x = x / len, z = z / len }
+end
+
+function Pure.hoverPoint(target, height)
+    return { x = target.x, y = target.y + height, z = target.z }
+end
+
+-- circle in the horizontal plane around target, y up, angle in radians
+function Pure.orbitPoint(target, radius, angle, height)
+    return { x = target.x + math.cos(angle) * radius, y = target.y + height, z = target.z + math.sin(angle) * radius }
+end
+
+-- Roblox right vector for a look vector with y up is (-lz, 0, lx)
+function Pure.attachPoint(target, look, side, dist, hip)
+    local u = Pure.horizontalUnit(look)
+    local dx, dz
+    if side == 'Front' then dx, dz = u.x, u.z
+    elseif side == 'Left' then dx, dz = u.z, -u.x
+    elseif side == 'Right' then dx, dz = -u.z, u.x
+    else dx, dz = -u.x, -u.z end -- 'Behind' (default)
+    return { x = target.x + dx * dist, y = target.y + hip, z = target.z + dz * dist }
+end
+
+-- stand `standoff` studs from the target on the side you are already on
+function Pure.approachPoint(target, from, standoff, height)
+    local dx, dz = from.x - target.x, from.z - target.z
+    local len = math.sqrt(dx * dx + dz * dz)
+    if len < 1e-3 then dx, dz, len = 0, 1, 1 end
+    return { x = target.x + dx / len * standoff, y = target.y + height, z = target.z + dz / len * standoff }
+end
+
+-- ONE position rule for every farm. style: Above | Beside | Behind | Front | Left | Right | Orbit
+function Pure.fightGoal(style, tp, look, from, dist, height, angle)
+    if style == 'Above' then return Pure.hoverPoint(tp, height) end
+    if style == 'Orbit' then return Pure.orbitPoint(tp, dist, angle or 0, height) end
+    if style == 'Beside' then return Pure.approachPoint(tp, from, dist, height) end
+    return Pure.attachPoint(tp, look, style, dist, height)
+end
+
+-- arrive above a compass point
+function Pure.arrivalPoint(p, lift) return { x = p.x, y = p.y + lift, z = p.z } end
+
+-- ---------- small helpers ----------
+function Pure.healthFraction(h, maxH)
+    if not finite(h) or not finite(maxH) or maxH <= 0 then return nil end
+    return math.max(0, math.min(1, h / maxH))
+end
+
+function Pure.pct(h, maxH)
+    local f = Pure.healthFraction(h, maxH)
+    return f and math.floor(f * 100 + 0.5) or nil
+end
+
+-- first skill in order whose ready-time has passed (readyAt[name] = os.clock value)
+function Pure.nextReady(order, readyAt, now)
+    for _, name in ipairs(order) do
+        if (readyAt[name] or 0) <= now then return name end
+    end
+    return nil
+end
+
+function Pure.nextIndex(i, n)
+    if n < 1 then return 0 end
+    return (i % n) + 1
+end
+
+function Pure.rejoinDue(startedAt, now, hours)
+    if type(hours) ~= 'number' or hours <= 0 then return false end
+    return now - startedAt >= hours * 3600
+end
+
+function Pure.counterText(label, n)
+    return string.format('%s: %d', label or 'Loops', math.floor(n or 0))
+end
+
+function Pure.splitPoints(points, names, weights)
+    local out, total = {}, 0
+    if type(points) ~= 'number' or points < 1 then return out end
+    for _, n in ipairs(names) do total = total + math.max(0, weights[n] or 0) end
+    if total <= 0 then return out end
+    local used = 0
+    for _, n in ipairs(names) do
+        local share = math.floor(points * math.max(0, weights[n] or 0) / total)
+        if share > 0 then out[n] = share; used = used + share end
+    end
+    if used < points and names[1] then out[names[1]] = (out[names[1]] or 0) + (points - used) end
+    return out
+end
+
+-- ---------- names ----------
+-- lowercase, drop apostrophes (straight and curly), spaces, underscores, dots
+function Pure.norm(s)
+    if type(s) ~= 'string' then return '' end
+    s = s:lower():gsub("\226\128\152", ''):gsub("\226\128\153", ''):gsub("[%s_%.'`]", '')
+    return s
+end
+
+-- patterns: array of strings; true when the normalised name contains any normalised pattern
+function Pure.matchesAny(name, patterns)
+    local n = Pure.norm(name)
+    if n == '' or type(patterns) ~= 'table' then return false end
+    for _, p in ipairs(patterns) do
+        local q = Pure.norm(p)
+        if q ~= '' and n:find(q, 1, true) then return true end
+    end
+    return false
+end
+
+function Pure.splitList(text)
+    local out = {}
+    if type(text) ~= 'string' then return out end
+    for piece in text:gmatch('[^,;\n]+') do
+        local t = piece:match('^%s*(.-)%s*$')
+        if t ~= '' then out[#out + 1] = t end
+    end
+    return out
+end
+
+-- "Enum.KeyCode.R" (the buttonKey attribute KeySetup writes) -> "R"
+function Pure.parseKeyAttr(attr)
+    if type(attr) ~= 'string' then return nil end
+    return attr:match('^Enum%.KeyCode%.(%w+)$')
+end
+
+-- ---------- quests (Auto Level) ----------
+function Pure.candidates(route, level, skipMobs)
+    local out = {}
+    if type(route) ~= 'table' or type(level) ~= 'number' then return out end
+    for _, e in ipairs(route) do
+        if type(e) == 'table' and type(e.QuestName) == 'string' and type(e.MobName) == 'string'
+            and type(e.NPC) == 'string' and type(e.LevelRequirement) == 'number'
+            and not e.HoldUntilComplete and not e.AppliesUntilQuestCompleted
+            and not (skipMobs and skipMobs[e.MobName])
+            and level >= e.LevelRequirement
+            and (e.UntilLevel == nil or level < e.UntilLevel) then
+            out[#out + 1] = e
+        end
+    end
+    table.sort(out, function(a, b) return a.LevelRequirement > b.LevelRequirement end)
+    return out
+end
+
+function Pure.findByQuestName(route, name)
+    if type(route) ~= 'table' then return nil end
+    for _, e in ipairs(route) do
+        if type(e) == 'table' and e.QuestName == name then return e end
+    end
+    return nil
+end
+
+-- ---------- Geppo / Sky Walk (Backpack.InputCallbacks.Geppo, tryGeppo) ----------
+-- Which Events.Skill name the game itself sends for your fighting style.
+function Pure.geppoSkill(style, skyWalkOwned)
+    if style == 'Rokushiki' then return 'Geppo' end
+    if style == 'BlackLeg' then return 'Sky Walk' end
+    if style == 'Kamishiki' then return 'KamishikiGeppo' end
+    if skyWalkOwned == true then return 'Sky Walk2' end
+    return nil
+end
+
+-- the game returns early below these mastery values (Skills.Rokushiki < 4, Skills.BlackLeg < 3)
+function Pure.geppoMasteryOk(style, m)
+    m = m or {}
+    if style == 'Rokushiki' then return (tonumber(m.Rokushiki) or 0) >= 4 end
+    if style == 'BlackLeg' then return (tonumber(m.BlackLeg) or 0) >= 3 end
+    return true
+end
+
+-- BodyVelocity horizontal speed: ScaleWithHP(_G.running and 75 or 50); upward part ScaleWithHP(25)
+function Pure.hopSpeed(running) return running and 75 or 50 end
+
+-- Velocity of one hop toward goal. The game adds a fixed upward part to the move direction; with no
+-- move direction it goes straight up at the horizontal speed (Geppo2 animation). Here the upward part
+-- is only as large as the goal needs, never above `up`, never negative.
+function Pure.hopVelocity(cur, goal, hSpeed, up, hopTime, minHoriz)
+    local dx, dz = goal.x - cur.x, goal.z - cur.z
+    local len = math.sqrt(dx * dx + dz * dz)
+    if len < (minHoriz or 2) then
+        return { x = 0, y = hSpeed, z = 0 }, true
+    end
+    local vy = clamp((goal.y - cur.y) / hopTime, 0, up)
+    return { x = dx / len * hSpeed, y = vy, z = dz / len * hSpeed }, false
+end
+
+-- Combat budget: in combat the game blocks the 6th hop until you stand on the ground (one hop back per
+-- second on the ground, or all at once when ReplicatedStorage.reservedCode has InstantGeppoLandingReset).
+function Pure.newBudget() return { hops = 0, ground = 0 } end
+function Pure.budgetCanHop(b, inCombat) return not (inCombat and b.hops >= 5) end
+function Pure.budgetOnHop(b, inCombat)
+    if inCombat then b.hops = b.hops + 1 else b.hops = 0 end
+    b.ground = 0
+end
+function Pure.budgetTick(b, grounded, dt, instant)
+    if b.hops <= 0 or not grounded then return end
+    if instant then b.hops = 0 b.ground = 0 return end
+    b.ground = b.ground + dt
+    if b.ground >= 1 then
+        b.hops = math.max(0, math.min(b.hops, 5) - 1)
+        b.ground = 0
+    end
+end
+
+-- ---------- server notes (Events.note) ----------
+function Pure.stripTags(s)
+    if type(s) ~= 'string' then return '' end
+    s = s:gsub('<[^>]*>', '')
+    s = s:gsub('^%s+', '')
+    s = s:gsub('%s+$', '')
+    return s
+end
+
+-- Returns kind, a, b.  Wording comes from the Record sessions (Events.note) and the on-screen alerts
+-- quoted in the thread.  tpcheck: a = your speed, b = the threshold.  arrived: a = who, b = where.
+function Pure.parseNote(text)
+    local s = Pure.stripTags(text)
+    if s == '' then return nil end
+    local v, th = s:match('^TP Check:%s*(%d+)%s+your Threshold:%s*(%d+)')
+    if v then return 'tpcheck', tonumber(v), tonumber(th) end
+    if s:find('Axis too fast', 1, true) then return 'axis' end
+    if s:find('Flight Strike', 1, true) then return 'flight' end
+    if s:find('Noclip Detection', 1, true) then return 'noclip' end
+    local who, where = s:match('^(.-) has arrived at (.-)!?$')
+    if who and where and who ~= '' and where ~= '' then return 'arrived', who, where end
+    local dead = s:match('^(.-) has been defeated!?$')
+    if dead and dead ~= '' then return 'defeated', dead end
+    if s:find('DEVIL FRUIT DROP', 1, true) then return 'fruitdrop' end
+    if s:find('LAVA HAS STARTED RISING', 1, true) then return 'lava' end
+    if s:find('SOUL KING PERFORMS', 1, true) then return 'soulking' end
+    return nil
+end
+
+-- movement back-off after a server check note: 15 % slower each time (floor 50 %), +1 % per second back
+function Pure.scaleAfterAlert(scale) return math.max(0.5, scale * 0.85) end
+function Pure.scaleRecover(scale, dt) return math.min(1, scale + 0.01 * dt) end
+
+-- ---------- visuals / info ----------
+-- islands = { { name=, pos={x,y,z}, size={x,y,z} } } from workspace.Islands attributes islandPosition / islandSize.
+-- Returns the smallest island box that holds p, or else the nearest island centre and its distance.
+function Pure.islandAt(islands, p)
+    local inside, insideVol, near, nearD
+    for _, isl in ipairs(islands or {}) do
+        local c, s = isl.pos, isl.size
+        if c and s then
+            local dx, dy, dz = math.abs(p.x - c.x), math.abs(p.y - c.y), math.abs(p.z - c.z)
+            if dx <= s.x / 2 and dy <= s.y / 2 + 150 and dz <= s.z / 2 then
+                local vol = s.x * s.y * s.z
+                if not insideVol or vol < insideVol then inside, insideVol = isl.name, vol end
+            end
+            local d = math.sqrt(dx * dx + dz * dz)
+            if not nearD or d < nearD then near, nearD = isl.name, d end
+        end
+    end
+    if inside then return inside, 0 end
+    return near, nearD
+end
+
+function Pure.where(islands, p)
+    local name, d = Pure.islandAt(islands, p)
+    if not name then return 'open sea' end
+    if d == 0 then return name end
+    if d < 2500 then return 'near ' .. name end
+    return 'open sea'
+end
+
+function Pure.fmtNum(n)
+    n = tonumber(n) or 0
+    local a = math.abs(n)
+    if a >= 1e9 then return string.format('%.2fB', n / 1e9) end
+    if a >= 1e6 then return string.format('%.2fM', n / 1e6) end
+    if a >= 1e4 then return string.format('%.1fK', n / 1e3) end
+    return tostring(math.floor(n + 0.5))
+end
+
+-- "1,234,567", "$1.2M", "Bounty: 50K" -> number (nil when none)
+function Pure.parseBounty(text)
+    if type(text) == 'number' then return text end
+    if type(text) ~= 'string' then return nil end
+    local s = text:gsub(',', '')
+    local num, suf = s:match('(%d+%.?%d*)%s*([KkMmBb]?)')
+    num = tonumber(num)
+    if not num then return nil end
+    local mult = ({ k = 1e3, m = 1e6, b = 1e9 })[suf:lower()] or 1
+    return math.floor(num * mult + 0.5)
+end
+
+function Pure.fmtSec(s)
+    s = math.max(0, math.floor(tonumber(s) or 0))
+    if s >= 3600 then return string.format('%dh%02dm', s // 3600, (s % 3600) // 60) end
+    if s >= 60 then return string.format('%dm%02ds', s // 60, s % 60) end
+    return s .. 's'
+end
+
+-- Mirrors Backpack.InputCallbacks.Buso.PC_Activate:
+-- needs a Tool out, BusoMastery > 0, BusoBar >= 10% of max, not already on,
+-- the game's own 2 s gate, and _G.canuse when we can read it.
+-- s = { tool, active, mastery, bar, maxBar, now, last, cooldown, canuse }
+function Pure.shouldBuso(s)
+    if s.active then return false, 'already on' end
+    if not s.tool then return false, 'no tool out' end
+    if (tonumber(s.mastery) or 0) <= 0 then return false, 'no buso mastery' end
+    local maxBar = tonumber(s.maxBar) or 0
+    if maxBar <= 0 or (tonumber(s.bar) or 0) < maxBar * 0.1 then return false, 'bar under 10%' end
+    if s.canuse == false then return false, 'game says busy' end
+    if s.last and s.now - s.last < math.max(2.1, s.cooldown or 0) then return false, 'cooldown' end
+    return true, 'ready'
+end
+
+-- before/after = { [key] = name }. Returns sorted name lists.
+function Pure.diff(before, after)
+    local added, removed = {}, {}
+    for k, n in pairs(after) do if before[k] == nil then added[#added + 1] = n end end
+    for k, n in pairs(before) do if after[k] == nil then removed[#removed + 1] = n end end
+    table.sort(added); table.sort(removed)
+    return added, removed
+end
+
+-- rows = { { name=, hp=, max=, dist=, where= } } -> sorted lines, nearest first
+function Pure.bossLines(rows)
+    table.sort(rows, function(a, b)
+        local da, db = a.dist or math.huge, b.dist or math.huge
+        if da ~= db then return da < db end
+        return a.name < b.name
+    end)
+    local out = {}
+    for i, r in ipairs(rows) do
+        local p = (r.max and r.max > 0) and math.floor(100 * (r.hp or 0) / r.max + 0.5) or nil
+        out[i] = string.format('%s  %s  %s%s', r.name, p and (p .. '%') or '?',
+            r.where or '?', r.dist and string.format('  %dm', math.floor(r.dist)) or '')
+    end
+    return out
+end
+
+-- "Juzo the Diamondback's Bounty Poster" -> "Juzo the Diamondback"
+function Pure.posterTarget(toolName)
+    if type(toolName) ~= 'string' then return nil end
+    return toolName:match("^(.-)'s Bounty Poster$")
+end
+
+-- Pick who gets the limited Highlights (Roblox caps them near 31).
+-- items = { { key=, dist=, prio= } }, higher prio first, then nearest.
+function Pure.pickHighlights(items, cap)
+    table.sort(items, function(a, b)
+        if (a.prio or 0) ~= (b.prio or 0) then return (a.prio or 0) > (b.prio or 0) end
+        return (a.dist or math.huge) < (b.dist or math.huge)
+    end)
+    local keep = {}
+    for i = 1, math.min(cap, #items) do keep[items[i].key] = true end
+    return keep
+end
+
+function Pure.smallServers(list, currentJobId, maxPlayers, limit)
+    local ok = {}
+    for _, s in ipairs(list or {}) do
+        if type(s) == 'table' and s.id ~= currentJobId and type(s.playing) == 'number'
+            and type(s.maxPlayers) == 'number' and s.playing < s.maxPlayers
+            and (maxPlayers == nil or s.playing <= maxPlayers) then
+            ok[#ok + 1] = s
+        end
+    end
+    table.sort(ok, function(a, b)
+        if a.playing ~= b.playing then return a.playing < b.playing end
+        return (tonumber(a.ping) or 9999) < (tonumber(b.ping) or 9999)
+    end)
+    while limit and #ok > limit do table.remove(ok) end
+    return ok
+end
 -- <<< PURE
+
+-- ================================================================
+--  CORE: the game's _G, option readers, input guard, safe stepping, the Geppo mover
+-- ================================================================
 
 -- The game's _G (StamCheck, canuse, getWavePosition, SeaLevel ...) is getrenv()._G. The executor's own _G is a
 -- different table, which is why Jesus Mode could not see getWavePosition.
@@ -65,6 +467,24 @@ local GG = (function()
     if ok and type(r) == 'table' then return r end
     return _G
 end)()
+local GG_READABLE = rawequal(GG, _G) == false
+
+-- option readers that survive a control that was not built (returns the default)
+local function optv(id, default)
+    local O = getgenv().Options
+    local o = O and O[id]
+    if o and o.Value ~= nil then return o.Value end
+    return default
+end
+local function tog(id, default)
+    local T = getgenv().Toggles
+    local t = T and T[id]
+    if t then return t.Value == true end
+    return default == true
+end
+
+-- Server check back-off. A note like "TP Check: 126 your Threshold: 97" scales every speed down for a while.
+local Guard = { scale = 1, alerts = 0, last = '', noHopUntil = 0 }
 
 local GPOInput = { cursorWarp = false, lastWarp = 0, focused = true, down = {} }
 do
@@ -150,23 +570,20 @@ function GPOInput.releaseAll()
     end
 end
 
+-- ================================================================
+--  GPOSafe: one safe movement step. Thresholds come from alerts the game showed on screen:
+--    "+Y Axis too fast: 34 / 17 | Ground: Not Grounded"  -> vertical limit about 17 studs/s in the air
+--    "Minor Flight Strike ... Distance from Floor: 16.66" -> alert at about 16.7 studs above floor
+--    "OverlapHead Noclip Detection: ...Terrain.Terrain.Part" -> head overlapping terrain
+--    "TP Check: 80 your Threshold: 48" at 70 and 80 studs/s on foot
+--  The checks run on the server and are NOT in the dump: these are observed trigger points, not the
+--  real limits. The sliders in General Settings let you move them.
+-- ================================================================
 local GPOSafe = {}
-function GPOSafe.on()
-    local T = getgenv().Toggles
-    return not (T and T.GASafeMove) or T.GASafeMove.Value
-end
-function GPOSafe.maxVy()
-    local O = getgenv().Options
-    return O and O.GAMaxVy and O.GAMaxVy.Value or 14
-end
-function GPOSafe.maxSpeed()
-    local O = getgenv().Options
-    return O and O.GAMaxSpeed and O.GAMaxSpeed.Value or 44
-end
-function GPOSafe.maxHeight()
-    local O = getgenv().Options
-    return O and O.GAMaxHeight and O.GAMaxHeight.Value or 12
-end
+function GPOSafe.on() return tog('GASafeMove', true) end
+function GPOSafe.maxVy() return optv('GAMaxVy', 14) * Guard.scale end
+function GPOSafe.maxSpeed() return optv('GAMaxSpeed', 44) * Guard.scale end
+function GPOSafe.maxHeight() return optv('GAMaxHeight', 12) end
 function GPOSafe.wave(pos)
     local f = GG.getWavePosition -- the game's own sea-surface height (SwimClientV2); a function at runtime
     if type(f) == 'function' then
@@ -207,17 +624,232 @@ function GPOSafe.headBlocked(pos)
     end)
     return ok and #parts > 0
 end
--- one movement step toward goal that respects the observed limits: bounded vertical speed, bounded
--- height above floor, and it never advances into terrain (it climbs in place until the head is clear)
+
+-- ================================================================
+--  GPOMove: move the way the game's own Geppo / Sky Walk does, so the server sees a real skill use.
+--  Source: Backpack.InputCallbacks.Geppo (tryGeppo) in the dump, and the Record session where 28 hops
+--  were fired with Events.Skill:InvokeServer("Geppo", { char = <character>, cf = <CFrame> }):
+--    hops 0.35 to 0.38 s apart, about 72 studs/s sideways, +7 studs up per hop, server answer
+--    Events.skillManager("Geppo", 0.2) after each. The BodyVelocity runs 0.25 s.
+--  Stamina is charged by the server when the skill remote lands, so it drains like a normal Geppo.
+--  What the server does with the remote is NOT in the dump. In the session the TP Check threshold read
+--  85 to 97 around Geppo chains, against 48 on foot, which is why this is the default mover.
+-- ================================================================
+local HOP = { TIME = 0.25, GAP = 0.11, UP = 25 }
+local GPOMove = { flightUntil = 0, lastHop = -1e9, nextTry = 0, chain = false, anim = 1,
+    budget = Pure.newBudget(), why = 'idle', count = 0, lastTick = nil, sprinting = false }
+
+local function rsvc() return game:GetService('ReplicatedStorage') end
+local function localPlayer() return game:GetService('Players').LocalPlayer end
+
+function GPOMove.enabled() return optv('GPOMoveMode', 'Geppo / Sky Walk') == 'Geppo / Sky Walk' end
+function GPOMove.flying() return os.clock() < GPOMove.flightUntil end
+
+-- the Events.Skill name for your fighting style (same choice the game makes)
+function GPOMove.skill()
+    local sf = rsvc():FindFirstChild('Stats' .. localPlayer().Name)
+    if not sf then return nil, 'stats folder not ready' end
+    local st = sf:FindFirstChild('Stats')
+    local style = st and st:FindFirstChild('FightingStyle')
+    local sk = sf:FindFirstChild('Skills')
+    local sw, rok, bl = sk and sk:FindFirstChild('skyWalk'), sk and sk:FindFirstChild('Rokushiki'), sk and sk:FindFirstChild('BlackLeg')
+    local styleName = style and style.Value
+    local name = Pure.geppoSkill(styleName, sw and sw.Value == true)
+    if not name then return nil, 'this style has no Geppo / Sky Walk' end
+    if not Pure.geppoMasteryOk(styleName, { Rokushiki = rok and rok.Value, BlackLeg = bl and bl.Value }) then
+        return nil, 'Geppo mastery too low'
+    end
+    return name, styleName
+end
+
+local function scaleHp(v)
+    if type(GG.ScaleWithHP) == 'function' then
+        local ok, r = pcall(GG.ScaleWithHP, v)
+        if ok and type(r) == 'number' then return r end
+    end
+    return v
+end
+function GPOMove.hopSpeed() return scaleHp(Pure.hopSpeed(GG.running == true)) end
+
+local function inCombat(char)
+    return char:FindFirstChild('inCombat') ~= nil and not localPlayer():GetAttribute('IgnoreGeppoCombatRestriction')
+end
+
+-- the game's own preconditions for a Geppo, in the game's order. Returns true, skillName or false, reason.
+function GPOMove.canHop()
+    if os.clock() < Guard.noHopUntil then return false, 'paused after a server check note' end
+    if not GG_READABLE then return false, 'game _G not readable (getrenv)' end
+    local char = localPlayer().Character
+    local hum = char and char:FindFirstChildOfClass('Humanoid')
+    local hrp = char and char:FindFirstChild('HumanoidRootPart')
+    if not hum or not hrp or hum.Health <= 0 then return false, 'no character' end
+    local name, why = GPOMove.skill()
+    if not name then return false, why end
+    if GG.isCustomHUB ~= false or GG.canGlide ~= true then return false, 'game blocks Geppo right now' end
+    if hum.Sit or hum.PlatformStand or hrp.Anchored or hum:GetState() == Enum.HumanoidStateType.Physics then
+        return false, 'seated, stunned or anchored'
+    end
+    if char:GetAttribute('flyMode') then return false, 'flyMode' end
+    if char:FindFirstChild('Cuffed') then return false, 'cuffed' end
+    local evading = char:GetAttribute('evading') ~= nil
+    if GG.check and type(GG.check.inspect) == 'function' then
+        local ok, good = pcall(function() return GG.check:inspect(char) end)
+        if ok and good == false and not evading and not char:FindFirstChild('ragcarry') then return false, 'stunned' end
+    end
+    if GG.canuse ~= true and not evading then return false, 'game busy (canuse)' end
+    if GG.swimming ~= false then return false, 'swimming' end
+    if not Pure.budgetCanHop(GPOMove.budget, inCombat(char)) then return false, 'combat budget: land to recover hops' end
+    local okS, Skills = pcall(function() return require(rsvc().Modules.Skills) end)
+    if okS and type(Skills) == 'table' and type(Skills.GetM) == 'function' then
+        local okM, m = pcall(Skills.GetM, name)
+        if okM and type(m) == 'table' and m.statreq and type(GG.MeetReq) == 'function' then
+            local okR, met = pcall(GG.MeetReq, m.statreq, nil, true)
+            if okR and met == false then return false, 'stat requirement not met' end
+        end
+    end
+    -- the game checks "Sky Walk2" here for every style (stamina cost comes from that entry)
+    if type(GG.StamCheck) == 'function' then
+        local okC, enough = pcall(GG.StamCheck, 'Sky Walk2', true)
+        if okC and enough ~= true then return false, 'stamina low' end
+    end
+    return true, name
+end
+
+-- one hop with velocity vel = {x,y,z}; vertical = true for the straight-up version. true when launched.
+function GPOMove.launch(vel, vertical)
+    local char = localPlayer().Character
+    local hrp = char and char:FindFirstChild('HumanoidRootPart')
+    local hum = char and char:FindFirstChildOfClass('Humanoid')
+    if not hrp or not hum then return false end
+    local name = GPOMove.skill()
+    if not name then return false end
+    local now = os.clock()
+    local v3 = Vector3.new(vel.x, vel.y, vel.z)
+    local cf = CFrame.lookAt(hrp.Position, v3 + hrp.Position) -- same CFrame the game sends
+    if not vertical then
+        hrp.CFrame = CFrame.lookAt(hrp.Position, hrp.Position + Vector3.new(vel.x, 0, vel.z))
+    end
+    local bv = Instance.new('BodyVelocity')
+    bv.Name = 'geppo'
+    bv.MaxForce = Vector3.new(1000000, 1000000, 1000000)
+    bv.Velocity = v3
+    bv.Parent = hrp
+    game:GetService('Debris'):AddItem(bv, HOP.TIME)
+    hum.AutoRotate = false
+    task.delay(HOP.TIME, function()
+        pcall(function()
+            hum.AutoRotate = true
+            hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+        end)
+    end)
+    task.delay(0.3, function() -- the game also drops a short-lived marker in the root part
+        pcall(function()
+            local b = Instance.new('BoolValue')
+            b.Name = 'geppo'
+            b.Parent = hrp
+            game:GetService('Debris'):AddItem(b, HOP.TIME)
+        end)
+    end)
+    task.spawn(function()
+        local ev = rsvc():FindFirstChild('Events')
+        local r = ev and ev:FindFirstChild('Skill')
+        if r then pcall(function() r:InvokeServer(name, { char = char, cf = cf }) end) end
+    end)
+    pcall(function() -- visuals only: the game's own effect and animation
+        if type(GG.PlayEffect) == 'function' then GG.PlayEffect('Geppo', nil, { char = char, cf = cf }) end
+        local AnimUtil = require(rsvc().Modules.Shared.AnimUtil)
+        local anim = rsvc().Util.Movement[(vertical and 'Geppo2' or 'Geppo') .. GPOMove.anim]
+        local tr = AnimUtil.PlayHeld(hum.Animator, anim, { fadeIn = 0.25, priority = Enum.AnimationPriority.Action, bindTo = char })
+        tr:AdjustWeight(5)
+        tr:AdjustSpeed(2)
+        task.delay(HOP.TIME, function() pcall(function() tr:Release(0.25) end) end)
+    end)
+    GPOMove.anim = GPOMove.anim % 2 + 1
+    Pure.budgetOnHop(GPOMove.budget, inCombat(char))
+    GPOMove.lastHop, GPOMove.flightUntil = now, now + HOP.TIME
+    GPOMove.count = GPOMove.count + 1
+    GPOMove.why = 'hopping (' .. name .. ')'
+    return true
+end
+
+local function budgetTick()
+    local now = os.clock()
+    local last = GPOMove.lastTick
+    GPOMove.lastTick = now
+    if not last then return end
+    local char = localPlayer().Character
+    local hum = char and char:FindFirstChildOfClass('Humanoid')
+    local rc = rsvc():FindFirstChild('reservedCode')
+    local grounded = hum ~= nil and hum.FloorMaterial ~= Enum.Material.Air
+    Pure.budgetTick(GPOMove.budget, grounded, math.min(now - last, 1),
+        rc ~= nil and rc:GetAttribute('InstantGeppoLandingReset') == true)
+end
+
+-- Called by GPOSafe.step every frame while something is travelling. true = the hop owns this frame
+-- (airborne, the short gap between chained hops, or just launched); false = glide as usual.
+function GPOMove.drive(cur, goal)
+    if not GPOMove.enabled() then GPOMove.chain = false return false end
+    budgetTick()
+    local now = os.clock()
+    if now < GPOMove.flightUntil then return true end
+    if Pure.dist(cur, goal) <= optv('GPOHopMin', 30) then GPOMove.chain = false return false end
+    if now < GPOMove.lastHop + HOP.TIME + HOP.GAP then return GPOMove.chain end
+    if now < GPOMove.nextTry then return false end
+    local ok, why = GPOMove.canHop()
+    if not ok then
+        GPOMove.why, GPOMove.nextTry, GPOMove.chain = 'gliding: ' .. tostring(why), now + 0.6, false
+        return false
+    end
+    local vel, vertical = Pure.hopVelocity(cur, goal, GPOMove.hopSpeed(), scaleHp(HOP.UP), HOP.TIME, 2)
+    GPOMove.chain = GPOMove.launch(vel, vertical)
+    return GPOMove.chain
+end
+
+-- hop along a free 3D direction (Fly in hop mode). dir = Vector3, any length. true when launched.
+function GPOMove.hopDir(dir)
+    if os.clock() < GPOMove.lastHop + HOP.TIME + HOP.GAP then return false end
+    local ok, why = GPOMove.canHop()
+    if not ok then GPOMove.why = 'fly: ' .. tostring(why) return false end
+    local s = GPOMove.hopSpeed()
+    local h = Vector3.new(dir.X, 0, dir.Z)
+    if h.Magnitude < 0.05 then return GPOMove.launch({ x = 0, y = s, z = 0 }, true) end
+    local hu = h.Unit
+    local vy = math.clamp(dir.Y * s, -s, scaleHp(HOP.UP))
+    return GPOMove.launch({ x = hu.X * s, y = vy, z = hu.Z * s }, false)
+end
+
+-- Sprint through the game's own Run callback (what Movements.lua does for AutoRun): hops then use 75, not 50.
+function GPOMove.setSprint(on)
+    local IC = GPOInput.backpackModule('InputCallbacks')
+    local run = IC and IC.Callbacks and IC.Callbacks.Run
+    if not run or type(run.PC_Activate) ~= 'function' then return false end
+    if on and not GPOMove.sprinting then
+        GPOMove.sprinting = true
+        run.HoldingRun = true
+        GG.running = true
+        task.spawn(function() pcall(function() run:PC_Activate() end) end)
+    elseif not on and GPOMove.sprinting then
+        GPOMove.sprinting = false
+        run.HoldingRun = false
+        GG.running = false
+    end
+    return true
+end
+
+-- one movement step toward goal. Hops first (when the mover is on and the goal is far), else the safe glide:
+-- bounded vertical speed, bounded height above floor, never advancing into terrain.
 function GPOSafe.step(cur, goal, speed, dt)
-    if not GPOSafe.on() then return SharedPure.stepToward(cur, goal, speed, dt) end
+    if GPOMove.drive(cur, goal) then return { x = cur.x, y = cur.y, z = cur.z }, false end
+    Guard.scale = Pure.scaleRecover(Guard.scale, dt)
+    speed = speed * Guard.scale
+    if not GPOSafe.on() then return Pure.stepToward(cur, goal, speed, dt) end
     local maxVy, maxH = GPOSafe.maxVy(), GPOSafe.maxHeight()
     speed = math.min(speed, GPOSafe.maxSpeed()) -- "TP Check: 80 your Threshold: 48" fired at 70 and 80
     local g = goal
     local gFloor = GPOSafe.floorY(goal)
-    if gFloor then g = { x = goal.x, y = SharedPure.capHeight(goal.y, gFloor, maxH), z = goal.z } end
-    local nxt, arrived = SharedPure.stepToward(cur, g, speed, dt)
-    nxt = SharedPure.limitVertical(cur, nxt, dt, maxVy, maxVy * 2.5)
+    if gFloor then g = { x = goal.x, y = Pure.capHeight(goal.y, gFloor, maxH), z = goal.z } end
+    local nxt, arrived = Pure.stepToward(cur, g, speed, dt)
+    nxt = Pure.limitVertical(cur, nxt, dt, maxVy, maxVy * 2.5)
     local nFloor = GPOSafe.floorY(nxt)
     if nFloor and nxt.y > nFloor + maxH and nxt.y > cur.y then nxt = { x = nxt.x, y = cur.y, z = nxt.z } end
     if GPOSafe.headBlocked(nxt) then
@@ -228,789 +860,1370 @@ function GPOSafe.step(cur, goal, speed, dt)
     return nxt, arrived
 end
 
-local GPO_PART_BASE = (function()
-    -- >>> PURE  (no Roblox globals)
-    local Pure = {}
+-- ================================================================
+--  BUILDER layout: every group on the GPO tab, and ALL the general settings
+--  Linoria: Tab:AddLeftTabbox(name) -> :AddTab(name) gives a group that takes the same Add* calls.
+-- ================================================================
+local STYLES = { 'Behind', 'Above', 'Beside', 'Front', 'Left', 'Right', 'Orbit' }
 
-    function Pure.candidates(route, level, skipMobs)
-        local out = {}
-        if type(route) ~= 'table' or type(level) ~= 'number' then return out end
-        for _, e in ipairs(route) do
-            if type(e) == 'table' and type(e.QuestName) == 'string' and type(e.MobName) == 'string'
-                and type(e.NPC) == 'string' and type(e.LevelRequirement) == 'number'
-                and not e.HoldUntilComplete and not e.AppliesUntilQuestCompleted
-                and not (skipMobs and skipMobs[e.MobName])
-                and level >= e.LevelRequirement
-                and (e.UntilLevel == nil or level < e.UntilLevel) then
-                out[#out + 1] = e
+local function buildLayout(C)
+    local Tab = C.Tabs.GPO
+    local ui = C.ui
+
+    -- left column: things you switch on
+    local farm = Tab:AddLeftTabbox('Farm')
+    ui.farmMobs, ui.farmBoss, ui.farmWorld = farm:AddTab('Mobs'), farm:AddTab('Bosses'), farm:AddTab('World')
+    local combat = Tab:AddLeftTabbox('Combat')
+    ui.attack, ui.skills, ui.misc = combat:AddTab('Attack'), combat:AddTab('Skills'), combat:AddTab('Misc')
+    local vis = Tab:AddLeftTabbox('Visuals')
+    ui.esp, ui.bossTrack, ui.streamer = vis:AddTab('ESP'), vis:AddTab('Bosses'), vis:AddTab('Hide')
+
+    -- right column: status and the settings every feature shares
+    ui.status = Tab:AddRightGroupbox('Status')
+    local general = Tab:AddRightTabbox('General Settings')
+    ui.gMove, ui.gPlace, ui.gSafe = general:AddTab('Move'), general:AddTab('Place'), general:AddTab('Safety')
+    local go = Tab:AddRightTabbox('Go')
+    ui.travel, ui.moveTools = go:AddTab('Travel'), go:AddTab('Move tools')
+    local world = Tab:AddRightTabbox('World')
+    ui.ship, ui.servers, ui.perf = world:AddTab('Events'), world:AddTab('Servers'), world:AddTab('Perf')
+    ui.gates = Tab:AddRightGroupbox('Not wired')
+
+    local Options = C.Options
+
+    -- ---------- General Settings > Move ----------
+    ui.gMove:AddDropdown('GPOMoveMode', { Text = 'Mover', Values = { 'Geppo / Sky Walk', 'Glide' }, Default = 1,
+        Tooltip = 'Geppo / Sky Walk: far trips are done with the game\'s own hop and its Events.Skill remote (stamina drains like a normal Geppo). Glide: small CFrame steps. Falls back to Glide when the hop is not allowed (stamina, style, combat budget).' })
+    ui.gMove:AddSlider('GPOSpeed', { Text = 'Glide speed (studs/s)', Default = 44, Min = 20, Max = 120, Rounding = 0,
+        Tooltip = 'Used for the last stretch and whenever Glide is the mover. Observed: "TP Check: 80 your Threshold: 48" fired at 70 and 80 on foot.' })
+    ui.gMove:AddSlider('GPOHopMin', { Text = 'Hop when farther than', Default = 30, Min = 10, Max = 150, Rounding = 0,
+        Tooltip = 'Closer than this the mover glides, so fights stay precise.' })
+    ui.gMove:AddToggle('GPOSprint', { Text = 'Sprint while moving', Default = false,
+        Tooltip = 'Runs the game\'s own Run callback. Hops then use 75 studs/s instead of 50 (ScaleWithHP(_G.running and 75 or 50)).' })
+    ui.gMove:AddDivider()
+    ui.gMove:AddToggle('GASafeMove', { Text = 'Safe movement', Default = true,
+        Tooltip = 'Caps glide speed, vertical speed and height above floor, and never steps into terrain. Observed trigger points, not the real limits.' })
+    ui.gMove:AddSlider('GAMaxSpeed', { Text = 'Max glide speed', Default = 44, Min = 20, Max = 120, Rounding = 0 })
+    ui.gMove:AddSlider('GAMaxVy', { Text = 'Max vertical speed', Default = 14, Min = 5, Max = 17, Rounding = 0,
+        Tooltip = 'Observed alert: "+Y Axis too fast: 34 / 17".' })
+    ui.gMove:AddSlider('GAMaxHeight', { Text = 'Max height above floor', Default = 12, Min = 3, Max = 16, Rounding = 0,
+        Tooltip = 'Observed alert: Minor Flight Strike at 16.66 above floor.' })
+
+    -- ---------- General Settings > Place ----------
+    ui.gPlace:AddLabel('Mobs (every mob farm)')
+    ui.gPlace:AddDropdown('GPOMobStyle', { Text = 'Stand', Values = STYLES, Default = 1 })
+    ui.gPlace:AddSlider('GPOMobDist', { Text = 'Distance', Default = 4, Min = 1, Max = 20, Rounding = 0 })
+    ui.gPlace:AddSlider('GPOMobHeight', { Text = 'Height', Default = 1, Min = -3, Max = 30, Rounding = 0 })
+    ui.gPlace:AddDivider()
+    ui.gPlace:AddLabel('Bosses (every boss farm)')
+    ui.gPlace:AddDropdown('GPOBossStyle', { Text = 'Stand', Values = STYLES, Default = 2 })
+    ui.gPlace:AddSlider('GPOBossDist', { Text = 'Distance / orbit radius', Default = 14, Min = 3, Max = 60, Rounding = 0 })
+    ui.gPlace:AddSlider('GPOBossHeight', { Text = 'Height', Default = 10, Min = 2, Max = 60, Rounding = 0,
+        Tooltip = 'M1 only reaches about 14 studs; use Skills above that.' })
+    ui.gPlace:AddSlider('GPOOrbitSpeed', { Text = 'Orbit speed (rad/s)', Default = 1.2, Min = 0.2, Max = 6, Rounding = 1 })
+
+    -- ---------- General Settings > Safety ----------
+    ui.gSafe:AddSlider('GPOMinHealth', { Text = 'Pause below HP %', Default = 40, Min = 5, Max = 90, Rounding = 0 })
+    ui.gSafe:AddSlider('GPOPlayerRadius', { Text = 'Pause if a player is within', Default = 45, Min = 0, Max = 150, Rounding = 0,
+        Tooltip = '0 = never pause for players.' })
+    ui.gSafe:AddToggle('GPOBossIgnorePlayers', { Text = 'Boss fights ignore nearby players', Default = true })
+    ui.gSafe:AddToggle('BG_AlertWatch', { Text = 'Slow down after a server check note', Default = true,
+        Tooltip = 'Events.note texts like "TP Check: 126 your Threshold: 97" cut every speed by 15% (down to 50%) and pause hops for 4 s. It recovers by 1% per second.' })
+    ui.gSafe:AddToggle('GAMoveCursor', { Text = 'Move cursor to target (can lock the mouse)', Default = false,
+        Callback = function(v) C.setCursorWarp(v) end })
+    ui.gSafe:AddLabel('Panic key'):AddKeyPicker('GAPanicKey', { Default = 'RightControl', NoUI = true, Mode = 'Hold', Text = 'Panic key' })
+    ui.gSafe:AddToggle('GALoopCounter', { Text = 'Loop counter box', Default = true, Callback = function(v) C.showCounter(v) end })
+    ui.gSafe:AddButton({ Text = 'Reset counter', Func = function() C.resetCounter() end })
+
+    -- ---------- Status ----------
+    C.statusLabel = ui.status:AddLabel('Status: idle', true)
+    ui.status:AddButton({ Text = 'Panic stop', Func = function() C.panicStop() end })
+
+    -- ---------- Combat > Attack (settings every fight reads) ----------
+    ui.attack:AddDropdown('GPOWeapon', { Text = 'Weapon', Values = {}, Default = nil, AllowNull = true })
+    ui.attack:AddButton({ Text = 'Refresh weapons', Func = function()
+        local names = {}
+        local bp = C.LocalPlayer:FindFirstChildOfClass('Backpack')
+        if bp then for _, t in ipairs(bp:GetChildren()) do if t:IsA('Tool') then names[#names + 1] = t.Name end end end
+        Options.GPOWeapon:SetValues(names)
+    end })
+    ui.attack:AddDropdown('GPOAttack', { Text = 'Attack mode', Values = { 'M1', 'Skills', 'M1 + Skills' }, Default = 3 })
+    ui.attack:AddToggle('GPOAimLock', { Text = 'Aim camera at target', Default = true })
+
+    -- ---------- Combat > Skills ----------
+    ui.skills:AddDropdown('GPOSkills', { Text = 'Skills to use', Values = C.skillNames(), Multi = true, Default = {},
+        Tooltip = 'Read from PlayerGui.Keys.Frame (KeySetup). Press Refresh after you change style or tool. The game\'s own stamina, cooldown and key bindings still apply.' })
+    ui.skills:AddButton({ Text = 'Refresh skills', Func = function() Options.GPOSkills:SetValues(C.skillNames()) end })
+end
+
+-- ================================================================
+--  BUILDER engine: helpers every farm and tool shares. No UI is made here.
+-- ================================================================
+-- Build-dependent values, all from the dump (placeId 7465136166, placeVersion 1662).
+local CFG = {
+    BUILD = { placeId = 7465136166, gameId = 648454481, placeVersion = 1662 },
+    -- ReplicatedStorage.Replication.Bosses: ObjectValue.Value = boss Humanoid (same filter as BossHPs L1135).
+    BOSS_FOLDER = { 'Replication', 'Bosses' },
+    -- Boss MODEL names are UNCONFIRMED: no boss was spawned in the dumps. Patterns are substrings
+    -- (case, apostrophes and spaces ignored). "Jozu" has no dump hits; "Juzo" is a Bounty Poster tool name.
+    BAAL_PATTERNS = { "Ba'al", 'Baal' },
+    JOZU_PATTERNS = { 'Jozu', 'Juzo', 'Diamondback' },
+    -- Factory quests "Help Warren" / "Help Admiral Jackson": TargetNPC "Scientist" / "Law" (QuestHandle, QuestTracker).
+    FACTORY_PATTERNS = { 'Scientist', 'Law' },
+    BOUNTY_BOSS_DEFAULT = 'Ghost Princess, Ryuma',
+    -- Skills with a direct callback on Backpack.SkillCallbacks.Skills.<STYLE> (Cyborg.lua). Every other skill is
+    -- used through its bound key. hold = how long the game's charge key is held, fallbackKey = its default key.
+    STYLE = 'Cyborg',
+    DIRECT = {
+        ['Machine Gun Blows'] = { cd = 20, hold = 0.06, method = 'MachineGunBlows' },
+        ['Laser Pulsar'] = { cd = 14, hold = 1.2, fallbackKey = 'R', method = 'LaserPulsar' },
+        ['Missle Shower'] = { cd = 19, hold = 1.2, fallbackKey = 'X', method = 'MissleShower' },
+        ['Self Repair'] = { cd = 25, hold = 1.5, fallbackKey = 'Z', method = 'SelfRepair' },
+    },
+    DEFAULT_SKILLS = { 'Machine Gun Blows', 'Laser Pulsar', 'Missle Shower', 'Self Repair' },
+    KEYS_GUI = 'Keys', -- PlayerGui.Keys.Frame.<skill>:GetAttribute('buttonKey') = "Enum.KeyCode.X" (KeySetup L274-L345)
+    FRUIT_REMOTE = 'FruitStorage', FRUIT_MARKER = 'FruitEater', -- Guis.Core.StoreFruit L51-L90
+    COMPASS = 'CompassGuider', MERCHANT_COMPASS = 'Traveling Merchant',
+    MERCHANT_REMOTE = 'TravelingMerchentRemote', -- the game's own spelling; InvokeServer('OpenShop')
+    HUB_URL = 'https://raw.githubusercontent.com/yahzuu/Yazu/main/main.lua',
+}
+
+local function buildEngine(C)
+    local Players, RunService, RS, LP = C.Players, C.RunService, C.RS, C.LocalPlayer
+    local Options, Toggles = C.Options, C.Toggles
+
+    C.CFG = CFG
+    C.status = 'idle'
+    C.conns, C.cleanups, C.hb = {}, {}, {}
+    C.jobs, C.exclusive, C.toggleIds = {}, {}, {}
+    C.world = { boss = nil } -- set by the server-note watcher (tools)
+
+    function C.setStatus(s) C.status = s end
+    function C.notify(msg) pcall(function() C.Library:Notify('[GPO] ' .. msg, 4) end) end
+    function C.onCleanup(fn) C.cleanups[#C.cleanups + 1] = fn end
+    function C.onHeartbeat(fn) C.hb[#C.hb + 1] = fn end
+
+    C.conns[#C.conns + 1] = RunService.Heartbeat:Connect(function(dt)
+        for _, fn in ipairs(C.hb) do pcall(fn, dt) end
+    end)
+
+    -- ---------- character ----------
+    function C.character() return LP.Character end
+    function C.root()
+        local c = LP.Character
+        return c and c:FindFirstChild('HumanoidRootPart')
+    end
+    function C.humanoid()
+        local c = LP.Character
+        return c and c:FindFirstChildOfClass('Humanoid')
+    end
+    function C.toPos(v) return { x = v.X, y = v.Y, z = v.Z } end
+    function C.toV3(p) return Vector3.new(p.x, p.y, p.z) end
+    function C.statsFolder() return RS:FindFirstChild('Stats' .. LP.Name) end
+    function C.stat(name)
+        local sf = C.statsFolder()
+        local s = sf and sf:FindFirstChild('Stats')
+        return s and s:FindFirstChild(name)
+    end
+    function C.rootOf(m) return m and (m:FindFirstChild('HumanoidRootPart') or m.PrimaryPart) end
+    function C.npcFolder() return workspace:FindFirstChild('NPCs') end
+    function C.events() return RS:FindFirstChild('Events') end
+    function C.remote(name)
+        local ev = C.events()
+        return ev and ev:FindFirstChild(name)
+    end
+
+    -- a hop owns the character while its BodyVelocity runs, so nothing may set the CFrame or zero the velocity
+    function C.placeAt(pos, lookAt)
+        if GPOMove.flying() then return true end
+        local hrp = C.root()
+        if not hrp or not Pure.validPos(pos) then return false end
+        local p = C.toV3(pos)
+        if lookAt and Pure.validPos(lookAt) and Pure.dist(pos, lookAt) > 1e-3 then
+            hrp.CFrame = CFrame.lookAt(p, C.toV3(lookAt))
+        else
+            hrp.CFrame = CFrame.new(p)
+        end
+        hrp.AssemblyLinearVelocity = Vector3.zero
+        hrp.AssemblyAngularVelocity = Vector3.zero
+        return true
+    end
+
+    -- walk or hop to goal. alive() ends it. lookAt (optional pos table) is what you face on the way.
+    function C.glideTo(goal, alive, timeout, lookAt)
+        local t0 = os.clock()
+        while alive() do
+            local hrp = C.root()
+            if not hrp then return false end
+            local dt = RunService.Heartbeat:Wait()
+            local nextPos, arrived = GPOSafe.step(C.toPos(hrp.Position), goal, optv('GPOSpeed', 44), dt)
+            if not C.placeAt(nextPos, lookAt or { x = goal.x, y = nextPos.y, z = goal.z }) then return false end
+            if arrived then return true end
+            if timeout and os.clock() - t0 > timeout then return false end
+        end
+        return false
+    end
+
+    -- ---------- remotes (five failures in a row switch every automation off) ----------
+    local remoteFailures = 0
+    function C.callRemote(kind, remote, ...)
+        local args = table.pack(...)
+        local ok, res = pcall(function()
+            if kind == 'invoke' then return remote:InvokeServer(table.unpack(args, 1, args.n)) end
+            return remote:FireServer(table.unpack(args, 1, args.n))
+        end)
+        if ok then remoteFailures = 0 return true, res end
+        remoteFailures = remoteFailures + 1
+        if remoteFailures >= 5 then
+            remoteFailures = 0
+            C.stopAll()
+            C.notify('Remote kept failing; all automation switched off.')
+        end
+        return false, res
+    end
+
+    -- ---------- weapon, aim ----------
+    function C.equipWeapon()
+        local hum, char = C.humanoid(), C.character()
+        if not hum or not char then return false end
+        if char:FindFirstChildWhichIsA('Tool') then return true end
+        local bp = LP:FindFirstChildOfClass('Backpack')
+        if not bp then return false end
+        local want = Options.GPOWeapon and Options.GPOWeapon.Value
+        local tool = want and want ~= '' and bp:FindFirstChild(want) or bp:FindFirstChildWhichIsA('Tool')
+        if tool then pcall(function() hum:EquipTool(tool) end) end
+        return char:FindFirstChildWhichIsA('Tool') ~= nil
+    end
+
+    function C.aimAt(p)
+        local cam = workspace.CurrentCamera
+        if not cam or not Pure.validPos(p) then return end
+        local v = C.toV3(p)
+        cam.CFrame = CFrame.lookAt(cam.CFrame.Position, v)
+        local sp, onScreen = cam:WorldToViewportPoint(v)
+        if onScreen then GPOInput.warp(sp.X, sp.Y) end
+    end
+    function C.setCursorWarp(v) GPOInput.cursorWarp = v end
+
+    -- ---------- mobs and bosses ----------
+    -- filter: nil = every living NPC, string = exact model name, table = name patterns
+    function C.liveMobs(filter)
+        local out, folder = {}, C.npcFolder()
+        if not folder then return out end
+        for _, d in ipairs(folder:GetDescendants()) do
+            if d:IsA('Humanoid') and d.Health > 0 then
+                local model = d.Parent
+                local r = model and model:IsA('Model') and C.rootOf(model)
+                local okName = filter == nil
+                    or (type(filter) == 'string' and model.Name == filter)
+                    or (type(filter) == 'table' and Pure.matchesAny(model.Name, filter))
+                if r and okName then
+                    out[#out + 1] = { model = model, hum = d, name = model.Name, pos = C.toPos(r.Position) }
+                end
             end
         end
-        table.sort(out, function(a, b) return a.LevelRequirement > b.LevelRequirement end)
         return out
     end
 
-    function Pure.findByQuestName(route, name)
-        if type(route) ~= 'table' then return nil end
-        for _, e in ipairs(route) do
-            if type(e) == 'table' and e.QuestName == name then return e end
+    function C.bossFolder()
+        local node = RS
+        for _, n in ipairs(CFG.BOSS_FOLDER) do node = node and node:FindFirstChild(n) end
+        return node
+    end
+
+    -- same filter as the visuals boss tracker (BossHPs L1135 in the game)
+    function C.liveBosses()
+        local out, npcs = {}, C.npcFolder()
+        local folder = C.bossFolder()
+        for _, ov in ipairs(folder and folder:GetChildren() or {}) do
+            local hum = ov:IsA('ObjectValue') and ov.Value
+            local model = hum and hum.Parent
+            if hum and model and model.Parent == npcs and hum:GetAttribute('notNPC') == nil
+                and model:GetAttribute('BossHPInactive') ~= true and hum.Health > 0 then
+                local r = C.rootOf(model)
+                if r then out[#out + 1] = { model = model, hum = hum, name = model.Name, pos = C.toPos(r.Position) } end
+            end
+        end
+        return out
+    end
+
+    function C.nearestOf(list)
+        local hrp = C.root()
+        if not hrp then return nil end
+        return (Pure.nearest(list, C.toPos(hrp.Position)))
+    end
+
+    function C.playerNearby(radius)
+        if not radius or radius <= 0 then return false end
+        local hrp = C.root()
+        if not hrp then return false end
+        for _, p in ipairs(Players:GetPlayers()) do
+            local c = p ~= LP and p.Character
+            local r = c and c:FindFirstChild('HumanoidRootPart')
+            if r and (r.Position - hrp.Position).Magnitude <= radius then return true end
+        end
+        return false
+    end
+
+    -- one pause rule for every farm. kind 'boss' may ignore players (crowded boss spots).
+    function C.pauseReason(kind)
+        local hum = C.humanoid()
+        if not hum or hum.Health <= 0 then return 'dead / no character' end
+        local f = Pure.healthFraction(hum.Health, hum.MaxHealth)
+        if f and f * 100 < optv('GPOMinHealth', 40) then return 'health below limit' end
+        if not (kind == 'boss' and tog('GPOBossIgnorePlayers', true)) and C.playerNearby(optv('GPOPlayerRadius', 45)) then
+            return 'player nearby'
         end
         return nil
     end
 
-    local function finite(n) return type(n) == 'number' and n == n and n > -1e9 and n < 1e9 end
-    function Pure.validPos(p)
-        return type(p) == 'table' and finite(p.x) and finite(p.y) and finite(p.z)
+    -- ---------- loop counter box ----------
+    local counter = { n = 0, label = 'Loops', gui = nil, text = nil }
+    local function counterParent()
+        if type(gethui) == 'function' then
+            local ok, h = pcall(gethui)
+            if ok and h then return h end
+        end
+        return game:GetService('CoreGui')
     end
-
-    function Pure.dist(a, b)
-        local dx, dy, dz = a.x - b.x, a.y - b.y, a.z - b.z
-        return math.sqrt(dx * dx + dy * dy + dz * dz)
+    local function refreshCounter()
+        if counter.text then counter.text.Text = Pure.counterText(counter.label, counter.n) end
     end
+    function C.showCounter(on)
+        if on and not counter.gui then
+            local gui = Instance.new('ScreenGui')
+            gui.Name = 'GALoopCounter'
+            gui.ResetOnSpawn = false
+            local t = Instance.new('TextLabel')
+            t.Size = UDim2.new(0, 190, 0, 30)
+            t.Position = UDim2.new(0.5, -95, 0, 8)
+            t.BackgroundColor3 = Color3.fromRGB(25, 20, 35)
+            t.BackgroundTransparency = 0.25
+            t.TextColor3 = Color3.fromRGB(255, 160, 220)
+            t.Font = Enum.Font.GothamBold
+            t.TextSize = 16
+            t.Parent = gui
+            gui.Parent = counterParent()
+            counter.gui, counter.text = gui, t
+            refreshCounter()
+        elseif not on and counter.gui then
+            pcall(function() counter.gui:Destroy() end)
+            counter.gui, counter.text = nil, nil
+        end
+    end
+    function C.bump(label)
+        counter.n = counter.n + 1
+        counter.label = label or counter.label
+        refreshCounter()
+    end
+    function C.resetCounter() counter.n = 0 refreshCounter() end
+    C.onCleanup(function() C.showCounter(false) end)
 
-    function Pure.nearest(items, from)
-        local best, bestD
-        for _, it in ipairs(items) do
-            if Pure.validPos(it.pos) then
-                local d = Pure.dist(it.pos, from)
-                if not bestD or d < bestD then best, bestD = it, d end
+    -- ---------- skills (any style) ----------
+    -- Names come from PlayerGui.Keys.Frame, which KeySetup fills for the equipped style / tool.
+    function C.skillNames()
+        local out, seen = {}, {}
+        local gui = LP:FindFirstChild('PlayerGui')
+        local keys = gui and gui:FindFirstChild(CFG.KEYS_GUI)
+        local frame = keys and keys:FindFirstChild('Frame')
+        for _, b in ipairs(frame and frame:GetChildren() or {}) do
+            if b:GetAttribute('buttonKey') ~= nil and not seen[b.Name] then
+                seen[b.Name] = true
+                out[#out + 1] = b.Name
             end
         end
-        return best, bestD
-    end
-
-    function Pure.approachPoint(target, from, standoff, height)
-        local dx, dz = from.x - target.x, from.z - target.z
-        local len = math.sqrt(dx * dx + dz * dz)
-        if len < 1e-3 then dx, dz, len = 0, 1, 1 end
-        return { x = target.x + dx / len * standoff, y = target.y + height, z = target.z + dz / len * standoff }
-    end
-
-    function Pure.stepToward(cur, goal, speed, dt)
-        local d = Pure.dist(cur, goal)
-        local maxStep = speed * dt
-        if d <= maxStep or d < 1e-6 then return { x = goal.x, y = goal.y, z = goal.z }, true end
-        local k = maxStep / d
-        return { x = cur.x + (goal.x - cur.x) * k, y = cur.y + (goal.y - cur.y) * k,
-            z = cur.z + (goal.z - cur.z) * k }, false
-    end
-
-    function Pure.splitPoints(points, names, weights)
-        local out, total = {}, 0
-        if type(points) ~= 'number' or points < 1 then return out end
-        for _, n in ipairs(names) do total = total + math.max(0, weights[n] or 0) end
-        if total <= 0 then return out end
-        local used = 0
-        for _, n in ipairs(names) do
-            local share = math.floor(points * math.max(0, weights[n] or 0) / total)
-            if share > 0 then out[n] = share; used = used + share end
+        table.sort(out)
+        if #out == 0 then
+            for _, n in ipairs(CFG.DEFAULT_SKILLS) do out[#out + 1] = n end -- Cyborg names, until the Keys GUI exists
         end
-        if used < points and names[1] then out[names[1]] = (out[names[1]] or 0) + (points - used) end
         return out
     end
 
-    function Pure.healthFraction(h, maxH)
-        if not finite(h) or not finite(maxH) or maxH <= 0 then return nil end
-        return math.max(0, math.min(1, h / maxH))
+    local SkillsModule
+    pcall(function() SkillsModule = require(RS.Modules.Skills) end)
+    local readyAt = {}
+
+    local function skillCooldown(name)
+        local ok, m = pcall(function() return SkillsModule and SkillsModule.GetM(name) end)
+        if ok and type(m) == 'table' and type(m.cd) == 'number' then return m.cd end
+        return CFG.DIRECT[name] and CFG.DIRECT[name].cd or 12
     end
-    -- <<< PURE
 
-    return function(State, Tabs, Services, Library)
-        local Players = Services.Players
-        local RunService = Services.RunService
-        local ReplicatedStorage = Services.ReplicatedStorage
-        local LocalPlayer = Services.LocalPlayer
-        local VirtualInputManager = game:GetService('VirtualInputManager')
-        local Options, Toggles = getgenv().Options, getgenv().Toggles
+    local function skillKey(name)
+        local gui = LP:FindFirstChild('PlayerGui')
+        gui = gui and gui:FindFirstChild(CFG.KEYS_GUI)
+        local frame = gui and gui:FindFirstChild('Frame')
+        local btn = frame and frame:FindFirstChild(name)
+        local key = btn and Pure.parseKeyAttr(btn:GetAttribute('buttonKey'))
+        return key or (CFG.DIRECT[name] and CFG.DIRECT[name].fallbackKey)
+    end
 
-        local GPO = {
-            BUILD = { placeId = 7465136166, gameId = 648454481, placeVersion = 1662 },
-            ITEM_QUEST_MOBS = { Necklace = true },
+    local function chosenSkills()
+        local out, pick = {}, Options.GPOSkills and Options.GPOSkills.Value
+        if type(pick) ~= 'table' then return out end
+        for _, n in ipairs(C.skillNames()) do
+            if pick[n] then out[#out + 1] = n end
+        end
+        return out
+    end
+
+    -- true when a skill was started. The game's own stamina / cooldown / canuse checks stay in charge.
+    function C.castNextSkill(targetPos)
+        if type(GG.canuse) == 'boolean' and GG.canuse == false then return false end
+        local now = os.clock()
+        local name = Pure.nextReady(chosenSkills(), readyAt, now)
+        if not name then return false end
+        if type(GG.StamCheck) == 'function' then
+            local ok, enough = pcall(GG.StamCheck, name)
+            if ok and enough == false then readyAt[name] = now + 0.5 return false end
+        end
+        if targetPos and tog('GPOAimLock', true) then C.aimAt(targetPos) end
+        local def = CFG.DIRECT[name]
+        -- Direct path: Backpack.SkillCallbacks.Skills.<style> is the live object the game builds for your style.
+        -- Charge skills end when Input:Fire(Key) runs (the game fires it on key release), so fire it after the hold.
+        local SC = GPOInput.backpackModule('SkillCallbacks')
+        local inst = SC and SC.Skills and SC.Skills[CFG.STYLE]
+        if def and inst and def.method and type(inst[def.method]) == 'function' then
+            readyAt[name] = now + skillCooldown(name) + 0.5
+            task.spawn(function() pcall(inst[def.method], inst, nil) end)
+            if def.fallbackKey and type(inst.FireInput) == 'function' then
+                task.delay(def.hold, function() pcall(inst.FireInput, inst, Enum.KeyCode[def.fallbackKey]) end)
+            end
+            return true
+        end
+        local key = skillKey(name)
+        if not key or not GPOInput.active() then
+            readyAt[name] = now + 5 -- no callbacks object and no usable key; retry later
+            return false
+        end
+        readyAt[name] = now + skillCooldown(name) + 0.5
+        GPOInput.key(key, def and def.hold or 0.06)
+        return true
+    end
+
+    -- ---------- one fight routine for every farm ----------
+    -- kind: 'mob' or 'boss' picks the position settings from General Settings > Place.
+    function C.fightOptions(kind, extra)
+        local boss = kind == 'boss'
+        local mode = optv('GPOAttack', 'M1 + Skills')
+        local o = {
+            kind = kind,
+            style = boss and optv('GPOBossStyle', 'Above') or optv('GPOMobStyle', 'Behind'),
+            dist = boss and optv('GPOBossDist', 14) or optv('GPOMobDist', 4),
+            height = boss and optv('GPOBossHeight', 10) or optv('GPOMobHeight', 1),
+            orbitSpeed = optv('GPOOrbitSpeed', 1.2),
+            m1 = mode ~= 'Skills', skills = mode ~= 'M1', m1Range = 14,
+            aim = tog('GPOAimLock', true),
         }
+        for k, v in pairs(extra or {}) do o[k] = v end
+        return o
+    end
 
-        local generation = 0
-        local status = 'idle'
-        local conns, espObjects = {}, {}
-        local remoteFailures = 0
-        local MAX_REMOTE_FAILURES = 5
-
-        local function notify(msg) pcall(function() Library:Notify('[GPO] ' .. msg, 4) end) end
-        local function setStatus(s) status = s end
-
-        local function statsFolder()
-            return ReplicatedStorage:FindFirstChild('Stats' .. LocalPlayer.Name)
+    -- target = { model, hum, name }. Returns true when the target died.
+    function C.fight(target, alive, o)
+        local fighting = true
+        local function on() return fighting and alive() end
+        local function tpos()
+            local r = C.rootOf(target.model)
+            return r and C.toPos(r.Position)
         end
-        local function stat(name)
-            local sf = statsFolder()
-            local s = sf and sf:FindFirstChild('Stats')
-            return s and s:FindFirstChild(name)
-        end
-        local function character() return LocalPlayer.Character end
-        local function root()
-            local c = character()
-            return c and c:FindFirstChild('HumanoidRootPart')
-        end
-        local function humanoid()
-            local c = character()
-            return c and c:FindFirstChildOfClass('Humanoid')
-        end
-        local function toPos(v) return { x = v.X, y = v.Y, z = v.Z } end
-        local function toV3(p) return Vector3.new(p.x, p.y, p.z) end
-
-        local function callRemote(kind, remote, ...)
-            local args = table.pack(...)
-            local ok, res = pcall(function()
-                if kind == 'invoke' then return remote:InvokeServer(table.unpack(args, 1, args.n)) end
-                return remote:FireServer(table.unpack(args, 1, args.n))
+        if o.m1 then
+            task.spawn(function()
+                while on() do
+                    local tp, hrp = tpos(), C.root()
+                    if tp and hrp and C.equipWeapon() and Pure.dist(tp, C.toPos(hrp.Position)) <= o.m1Range then
+                        if o.aim then C.aimAt(tp) end
+                        GPOInput.click()
+                    end
+                    task.wait(0.22 + math.random() * 0.1)
+                end
             end)
-            if ok then remoteFailures = 0 return true, res end
-            remoteFailures = remoteFailures + 1
-            if remoteFailures >= MAX_REMOTE_FAILURES then
-                generation = generation + 1
-                for _, id in ipairs({ 'GPOAutoLevel', 'GPOTargetFarm', 'GPOAutoStats' }) do
-                    if Toggles[id] then Toggles[id]:SetValue(false) end
+        end
+        if o.skills then
+            task.spawn(function()
+                while on() do
+                    local tp = tpos()
+                    if tp and C.equipWeapon() then C.castNextSkill(tp) end
+                    task.wait(0.25)
                 end
-                notify('Remote kept failing; all automation switched off.')
-            end
-            return false, res
-        end
-        local function events() return ReplicatedStorage:FindFirstChild('Events') end
-        local function remote(name)
-            local ev = events()
-            return ev and ev:FindFirstChild(name)
-        end
-
-        local function placeAt(pos, lookAt)
-            local hrp = root()
-            if not hrp or not Pure.validPos(pos) then return false end
-            hrp.CFrame = lookAt and CFrame.lookAt(toV3(pos), toV3(lookAt)) or CFrame.new(toV3(pos))
-            hrp.AssemblyLinearVelocity = Vector3.zero
-            hrp.AssemblyAngularVelocity = Vector3.zero
-            return true
-        end
-
-        local function travel(goal, lookAt, gen, timeout)
-            local t0 = os.clock()
-            while gen == generation do
-                local hrp = root()
-                if not hrp then return false end
-                local nextPos, arrived = GPOSafe.step(toPos(hrp.Position), goal, Options.GPOSpeed.Value,
-                    RunService.Heartbeat:Wait())
-                if not placeAt(nextPos, lookAt) then return false end
-                if arrived then return true end
-                if os.clock() - t0 > timeout then return false end
-            end
-            return false
-        end
-
-        local function equipWeapon()
-            local hum, char = humanoid(), character()
-            if not hum or not char then return false end
-            if char:FindFirstChildWhichIsA('Tool') then return true end
-            local bp = LocalPlayer:FindFirstChildOfClass('Backpack')
-            if not bp then return false end
-            local want = Options.GPOWeapon and Options.GPOWeapon.Value
-            local tool = want and want ~= '' and bp:FindFirstChild(want) or bp:FindFirstChildWhichIsA('Tool')
-            if tool then pcall(function() hum:EquipTool(tool) end) end
-            return char:FindFirstChildWhichIsA('Tool') ~= nil
-        end
-
-        local function click() GPOInput.click() end
-
-        local function livingMob(model)
-            if not model:IsA('Model') then return nil end
-            local hum = model:FindFirstChildOfClass('Humanoid')
-            local hrp = model:FindFirstChild('HumanoidRootPart') or model.PrimaryPart
-            if not hum or not hrp or hum.Health <= 0 then return nil end
-            return hum, hrp
-        end
-
-        local function collectMobs(nameFilter)
-            local out = {}
-            local folder = workspace:FindFirstChild('NPCs')
-            if not folder then return out end
-            for _, d in ipairs(folder:GetDescendants()) do
-                if d:IsA('Humanoid') then
-                    local model = d.Parent
-                    if model and (not nameFilter or model.Name == nameFilter) then
-                        local hum, hrp = livingMob(model)
-                        if hum then out[#out + 1] = { model = model, hum = hum, pos = toPos(hrp.Position) } end
-                    end
-                end
-            end
-            return out
-        end
-
-        local function playerNearby(radius)
-            if radius <= 0 then return false end
-            local hrp = root()
-            if not hrp then return false end
-            for _, p in ipairs(Players:GetPlayers()) do
-                local c = p ~= LocalPlayer and p.Character
-                local r = c and c:FindFirstChild('HumanoidRootPart')
-                if r and (r.Position - hrp.Position).Magnitude <= radius then return true end
-            end
-            return false
-        end
-
-        local function safetyPause()
-            local hum = humanoid()
-            if not hum or hum.Health <= 0 then return 'dead / no character' end
-            local f = Pure.healthFraction(hum.Health, hum.MaxHealth)
-            if f and f * 100 < Options.GPOMinHealth.Value then return 'health below limit' end
-            if playerNearby(Options.GPOPlayerRadius.Value) then return 'player nearby' end
-            return nil
-        end
-
-        local ABILITY_KEYS = { 'Z', 'X', 'C', 'V', 'B', 'F', 'G', 'R', 'T', 'Y', 'Q', 'E', 'One', 'Two', 'Three', 'Four' }
-        local function pressKey(name) GPOInput.key(name, 0.04 + math.random() * 0.03) end
-
-        local function aimAt(worldPos)
-            local cam = workspace.CurrentCamera
-            if not cam or not Pure.validPos(worldPos) then return end
-            local p = toV3(worldPos)
-            cam.CFrame = CFrame.lookAt(cam.CFrame.Position, p)
-            local v, onScreen = cam:WorldToViewportPoint(p)
-            if onScreen then GPOInput.warp(v.X, v.Y) end
-        end
-
-        local extended = {}
-        local function restoreHitboxes()
-            for part, o in pairs(extended) do
-                if part.Parent then
-                    pcall(function()
-                        part.Size, part.CanCollide, part.Transparency, part.Massless = o.size, o.canCollide, o.transparency, o.massless
-                    end)
-                end
-                extended[part] = nil
-            end
-        end
-        local function applyHitboxes(size)
-            for _, t in ipairs(collectMobs(nil)) do
-                local part = t.model:FindFirstChild('HumanoidRootPart')
-                if part and not extended[part] then
-                    extended[part] = { size = part.Size, canCollide = part.CanCollide,
-                        transparency = part.Transparency, massless = part.Massless }
-                end
-                if part and extended[part] then
-                    part.Size = Vector3.new(size, size, size)
-                    part.CanCollide = false
-                    part.Massless = true
-                    part.Transparency = 0.9
-                end
-            end
-            for part in pairs(extended) do
-                if not part.Parent then extended[part] = nil end
-            end
-        end
-
-        local function fightTarget(target, gen)
-            local lastClick, lastAbility = 0, 0
-            local keyIdx = 0
-            while gen == generation and target.model.Parent and target.hum.Health > 0 do
-                local reason = safetyPause()
-                if reason then setStatus('paused: ' .. reason) task.wait(0.5) return false end
-                local hrp = root()
-                local _, trp = livingMob(target.model)
-                if not hrp or not trp then return false end
-                local tpos = toPos(trp.Position)
-                local above = Options.GPOPosition.Value == 'Above'
-                local goal = Pure.approachPoint(tpos, toPos(hrp.Position),
-                    above and 0.5 or Options.GPOStandoff.Value, Options.GPOHeight.Value)
-                local nextPos = GPOSafe.step(toPos(hrp.Position), goal, Options.GPOSpeed.Value, RunService.Heartbeat:Wait())
-                placeAt(nextPos, tpos)
-                if Toggles.GPOAimLock.Value then aimAt(tpos) end
-                local inRange = Pure.dist(toPos(hrp.Position), goal) < 6
-                if equipWeapon() and inRange then
-                    if os.clock() - lastClick > 0.22 + math.random() * 0.12 then
-                        lastClick = os.clock()
-                        click()
-                    end
-                    local keys = {}
-                    for k, on in pairs(Options.GPOAbilityKeys.Value or {}) do if on then keys[#keys + 1] = k end end
-                    table.sort(keys)
-                    if Toggles.GPOAbilities.Value and #keys > 0
-                        and os.clock() - lastAbility > Options.GPOAbilityInterval.Value then
-                        lastAbility = os.clock()
-                        keyIdx = keyIdx % #keys + 1
-                        pressKey(keys[keyIdx])
-                    end
-                end
-            end
-            return true
-        end
-
-        local function loadRoutes()
-            local ok, mod = pcall(function()
-                local node = ReplicatedStorage
-                for _, n in ipairs({ 'Modules', 'Client', 'UIController', 'Guis', 'Core', 'QuestTracker', 'Recommended' }) do
-                    node = node:WaitForChild(n, 5)
-                    if not node then return nil end
-                end
-                return require(node)
             end)
-            if not ok or type(mod) ~= 'table' or type(mod.Routes) ~= 'table' then return nil end
-            return mod.Routes
         end
-        local function currentSea()
-            return ReplicatedStorage:FindFirstChild('2ndSea') == nil and 'FirstSea' or 'SecondSea'
+        local angle, killed = 0, false
+        while alive() do
+            if not target.model.Parent or target.hum.Health <= 0 then killed = true break end
+            local reason = C.pauseReason(o.kind)
+            if reason then C.setStatus('paused: ' .. reason) task.wait(0.5) break end
+            local hrp, tr = C.root(), C.rootOf(target.model)
+            if not hrp or not tr then break end
+            local dt = RunService.Heartbeat:Wait()
+            local tp = C.toPos(tr.Position)
+            angle = angle + o.orbitSpeed * dt
+            local look = tr.CFrame.LookVector
+            local goal = Pure.fightGoal(o.style, tp, { x = look.X, z = look.Z }, C.toPos(hrp.Position), o.dist, o.height, angle)
+            local nextPos = GPOSafe.step(C.toPos(hrp.Position), goal, optv('GPOSpeed', 44), dt)
+            C.placeAt(nextPos, { x = tp.x, y = nextPos.y, z = tp.z })
+            local pct = Pure.pct(target.hum.Health, target.hum.MaxHealth)
+            C.setStatus((o.label or 'fighting ') .. target.name .. (pct and (' ' .. pct .. '%') or ''))
         end
-        local function questNpcPosition(npcName, locations)
-            local folder = workspace:FindFirstChild('NPCs')
-            local m = folder and folder:FindFirstChild(npcName, true)
-            local part = m and (m:IsA('BasePart') and m or m:FindFirstChild('HumanoidRootPart') or m.PrimaryPart)
-            if part then return toPos(part.Position) end
-            local loc = type(locations) == 'table' and locations[npcName]
-            if typeof(loc) == 'CFrame' then return toPos(loc.Position) end
-            if typeof(loc) == 'Vector3' then return toPos(loc) end
-            return nil
-        end
+        fighting = false
+        return killed
+    end
 
-        local function autoLevel(gen)
-            local routes = loadRoutes()
-            if not routes then
-                notify('Quest route table not found (Recommended module). Auto Level stopped.')
-                Toggles.GPOAutoLevel:SetValue(false)
-                return
-            end
-            local questRemote = remote('Quest')
-            if not questRemote then
-                notify('Events.Quest not found. Auto Level stopped.')
-                Toggles.GPOAutoLevel:SetValue(false)
-                return
-            end
-            local okLoc, locations = callRemote('invoke', questRemote, { 'getQuestLocations' })
-            if not okLoc then locations = nil end
+    -- ---------- toggles, jobs, panic ----------
+    -- toggle that is tracked by Panic stop (and gets a keybind)
+    function C.T(group, id, text, default, tip)
+        local t = group:AddToggle(id, { Text = text, Default = default or false, Tooltip = tip })
+        C.toggleIds[#C.toggleIds + 1] = id
+        return t
+    end
 
-            while gen == generation do
-                local reason = safetyPause()
-                if reason then setStatus('paused: ' .. reason) task.wait(1)
+    -- A job runs body(alive) while its toggle is on. Movement-owning jobs are exclusive: starting one
+    -- switches the others off.
+    function C.job(id, body, exclusive)
+        C.jobs[id] = 0
+        if exclusive then C.exclusive[#C.exclusive + 1] = id end
+        Toggles[id]:OnChanged(function()
+            C.jobs[id] = C.jobs[id] + 1
+            local mine = C.jobs[id]
+            if Toggles[id].Value then
+                if exclusive then
+                    for _, other in ipairs(C.exclusive) do
+                        if other ~= id and Toggles[other] and Toggles[other].Value then Toggles[other]:SetValue(false) end
+                    end
+                end
+                task.spawn(function()
+                    body(function() return C.jobs[id] == mine and Toggles[id].Value end)
+                    if C.jobs[id] == mine then C.setStatus('idle') end
+                end)
+            end
+        end)
+    end
+
+    C.travelGen = 0
+    function C.stopAll()
+        C.travelGen = C.travelGen + 1
+        for _, id in ipairs(C.toggleIds) do
+            if Toggles[id] and Toggles[id].Value then Toggles[id]:SetValue(false) end
+        end
+        if Toggles.GPOHitbox and Toggles.GPOHitbox.Value then Toggles.GPOHitbox:SetValue(false) end
+        GPOInput.releaseAll()
+        C.setStatus('stopped')
+    end
+    function C.panicStop() C.stopAll() end
+
+    -- status label: what the farm says, plus what the mover is doing
+    local shown = ''
+    C.onHeartbeat(function(dt)
+        Guard.scale = Pure.scaleRecover(Guard.scale, dt)
+        local text = 'Status: ' .. C.status
+        if GPOMove.enabled() then text = text .. '\nMove: ' .. GPOMove.why .. ' (' .. GPOMove.count .. ' hops)' end
+        if Guard.scale < 0.99 then text = text .. string.format('\nSlowed to %d%% (%d server notes)', math.floor(Guard.scale * 100), Guard.alerts) end
+        if text ~= shown and C.statusLabel then
+            shown = text
+            C.statusLabel:SetText(text)
+        end
+    end)
+
+    local panicConn = C.UIS.InputBegan:Connect(function(input)
+        local k = Options.GAPanicKey and Options.GAPanicKey.Value
+        if type(k) == 'string' and k ~= 'None' and input.KeyCode.Name == k then C.panicStop() end
+    end)
+    C.conns[#C.conns + 1] = panicConn
+end
+
+-- ================================================================
+--  BUILDER farms: every automatic loop that fights or hunts. Position, attack mode, speed and safety
+--  come from General Settings and Combat, so a farm only owns what is about that farm.
+-- ================================================================
+local function buildFarms(C)
+    local RS, LP, Options, Toggles = C.RS, C.LocalPlayer, C.Options, C.Toggles
+    local CFG, ui = C.CFG, C.ui
+    local T, job, notify, setStatus = C.T, C.job, C.notify, C.setStatus
+    local ITEM_QUEST_MOBS = { Necklace = true } -- item quests, no mob to farm
+
+    local function mobFight(target, alive, label)
+        return C.fight(target, alive, C.fightOptions('mob', { label = label or 'fighting ' }))
+    end
+    local function bossFight(target, alive, label)
+        return C.fight(target, alive, C.fightOptions('boss', { label = label }))
+    end
+    local function compassValue(name)
+        local f = RS:FindFirstChild(CFG.COMPASS)
+        return f and name and f:FindFirstChild(name)
+    end
+
+    -- ---------- quest routes (Auto Level) ----------
+    local function loadRoutes()
+        local ok, mod = pcall(function()
+            local node = RS
+            for _, n in ipairs({ 'Modules', 'Client', 'UIController', 'Guis', 'Core', 'QuestTracker', 'Recommended' }) do
+                node = node:WaitForChild(n, 5)
+                if not node then return nil end
+            end
+            return require(node)
+        end)
+        if not ok or type(mod) ~= 'table' or type(mod.Routes) ~= 'table' then return nil end
+        return mod.Routes
+    end
+    local function currentSea()
+        return RS:FindFirstChild('2ndSea') == nil and 'FirstSea' or 'SecondSea'
+    end
+    local function questNpcPosition(npcName, locations)
+        local folder = C.npcFolder()
+        local m = folder and folder:FindFirstChild(npcName, true)
+        local part = m and (m:IsA('BasePart') and m or m:FindFirstChild('HumanoidRootPart') or m.PrimaryPart)
+        if part then return C.toPos(part.Position) end
+        local loc = type(locations) == 'table' and locations[npcName]
+        if typeof(loc) == 'CFrame' then return C.toPos(loc.Position) end
+        if typeof(loc) == 'Vector3' then return C.toPos(loc) end
+        return nil
+    end
+
+    -- ================================================================
+    --  MOBS tab
+    -- ================================================================
+    local M = ui.farmMobs
+    T(M, 'GPOAutoLevel', 'Auto Level', false, 'Quest route from QuestTracker.Recommended, walks to the quest NPC, takes the quest, fights its mob.')
+    M:AddButton({ Text = 'Print my level route', Func = function()
+        local routes = loadRoutes()
+        local lv = C.stat('Level')
+        if not routes or not lv then return notify('Route table or Level not found.') end
+        local sea = currentSea()
+        for _, e in ipairs(routes[sea] or {}) do
+            if type(e) == 'table' and type(e.LevelRequirement) == 'number' and lv.Value >= e.LevelRequirement
+                and (e.UntilLevel == nil or lv.Value < e.UntilLevel) then
+                print(string.format('[GPO] %s | %s -> %s | lvl %d..%s', sea, tostring(e.QuestName), tostring(e.MobName),
+                    e.LevelRequirement, tostring(e.UntilLevel)))
+            end
+        end
+    end })
+    M:AddDivider()
+    T(M, 'GPOTargetFarm', 'Target Farm')
+    M:AddInput('GPOTargetName', { Text = 'Target name', Default = '', Placeholder = 'exact model name' })
+    M:AddButton({ Text = 'Print nearby mob names', Func = function()
+        local seen = {}
+        for _, t in ipairs(C.liveMobs(nil)) do seen[t.model.Name] = (seen[t.model.Name] or 0) + 1 end
+        for n, c in pairs(seen) do print('[GPO] ' .. n .. ' x' .. c) end
+    end })
+    M:AddDivider()
+    T(M, 'GAAutoMob', 'Auto Mob (chase + fight)')
+    M:AddDropdown('GAMobPick', { Text = 'Mob', Values = { '(press Refresh)' }, Default = 1, AllowNull = true })
+    M:AddButton({ Text = 'Refresh mob list', Func = function()
+        local seen, names = {}, {}
+        for _, m in ipairs(C.liveMobs(nil)) do
+            if not seen[m.name] then seen[m.name] = true names[#names + 1] = m.name end
+        end
+        table.sort(names)
+        if #names == 0 then names = { '(none loaded)' } end
+        Options.GAMobPick:SetValues(names)
+    end })
+    M:AddDivider()
+    T(M, 'GAKillAuraMob', 'Kill Aura Mob (M1 anything near)')
+    M:AddSlider('GAAuraRange', { Text = 'Aura range', Default = 25, Min = 5, Max = 120, Rounding = 0 })
+    M:AddToggle('GATpBehind', { Text = 'TP behind target', Default = false })
+    M:AddSlider('GABehindDist', { Text = 'Behind distance', Default = 4, Min = 1, Max = 15, Rounding = 0 })
+    M:AddSlider('GARetreatDist', { Text = 'Retreat distance', Default = 12, Min = 4, Max = 40, Rounding = 0 })
+    M:AddDivider()
+    T(M, 'GAFactory', 'Factory farm (Scientist / Law)')
+    M:AddDivider()
+    T(M, 'GPOGunAura', 'Gun Aura (needs a gun equipped)', false,
+        'Fires Events.GunManager "fire" at the nearest mob. Argument layout copied from Modules.GunHandle.Fire. The server decides if it counts: not tested.')
+    M:AddSlider('GPOGunDelay', { Text = 'Shot delay (s)', Default = 0.8, Min = 0.3, Max = 3, Rounding = 1 })
+    M:AddSlider('GPOGunRange', { Text = 'Gun range', Default = 150, Min = 20, Max = 400, Rounding = 0 })
+    M:AddToggle('GPOGunReload', { Text = 'Auto reload', Default = true })
+
+    -- ---------- Auto Level ----------
+    job('GPOAutoLevel', function(alive)
+        local routes = loadRoutes()
+        if not routes then
+            notify('Quest route table not found (Recommended module). Auto Level stopped.')
+            Toggles.GPOAutoLevel:SetValue(false)
+            return
+        end
+        local questRemote = C.remote('Quest')
+        if not questRemote then
+            notify('Events.Quest not found. Auto Level stopped.')
+            Toggles.GPOAutoLevel:SetValue(false)
+            return
+        end
+        local okLoc, locations = C.callRemote('invoke', questRemote, { 'getQuestLocations' })
+        if not okLoc then locations = nil end
+
+        while alive() do
+            local reason = C.pauseReason('mob')
+            if reason then setStatus('paused: ' .. reason) task.wait(1)
+            else
+                local levelV, questV = C.stat('Level'), C.statsFolder() and C.statsFolder():FindFirstChild('Quest')
+                local current = questV and questV:FindFirstChild('CurrentQuest')
+                if not levelV or not current then
+                    setStatus('stats folder not ready') task.wait(1)
                 else
-                    local levelV, questV = stat('Level'), statsFolder() and statsFolder():FindFirstChild('Quest')
-                    local current = questV and questV:FindFirstChild('CurrentQuest')
-                    if not levelV or not current then
-                        setStatus('stats folder not ready') task.wait(1)
+                    local route = routes[currentSea()]
+                    local list = Pure.candidates(route, levelV.Value, ITEM_QUEST_MOBS)
+                    local entry = Pure.findByQuestName(route, current.Value) or list[1]
+                    if not entry then
+                        setStatus('no farmable quest for level ' .. tostring(levelV.Value)) task.wait(2)
                     else
-                        local route = routes[currentSea()]
-                        local list = Pure.candidates(route, levelV.Value, GPO.ITEM_QUEST_MOBS)
-                        local entry = Pure.findByQuestName(route, current.Value) or list[1]
-                        if not entry then
-                            setStatus('no farmable quest for level ' .. tostring(levelV.Value)) task.wait(2)
-                        else
-                            if current.Value == 'None' then
-                                setStatus('going to ' .. entry.NPC)
-                                local npcPos = questNpcPosition(entry.NPC, locations)
-                                if not npcPos then
-                                    setStatus('no position for ' .. entry.NPC) task.wait(2)
-                                else
-                                    local hrp0 = root()
-                                    local arrived = hrp0 and travel(Pure.approachPoint(npcPos, toPos(hrp0.Position), 4, 1), npcPos, gen, 60)
-                                    if gen == generation and arrived then
-                                        callRemote('invoke', questRemote, { 'takequest', entry.QuestName })
-                                        task.wait(0.8)
-                                    elseif gen == generation then
-                                        setStatus('could not reach ' .. entry.NPC) task.wait(2)
-                                    end
+                        if current.Value == 'None' then
+                            setStatus('going to ' .. entry.NPC)
+                            local npcPos = questNpcPosition(entry.NPC, locations)
+                            if not npcPos then
+                                setStatus('no position for ' .. entry.NPC) task.wait(2)
+                            else
+                                local hrp0 = C.root()
+                                local arrived = hrp0 and C.glideTo(Pure.approachPoint(npcPos, C.toPos(hrp0.Position), 4, 1), alive, 60, npcPos)
+                                if alive() and arrived then
+                                    C.callRemote('invoke', questRemote, { 'takequest', entry.QuestName })
+                                    task.wait(0.8)
+                                elseif alive() then
+                                    setStatus('could not reach ' .. entry.NPC) task.wait(2)
                                 end
                             end
-                            if gen == generation and current.Value ~= 'None' then
-                                local mobs = collectMobs(entry.MobName)
-                                local hrp = root()
-                                local target = hrp and Pure.nearest(mobs, toPos(hrp.Position))
-                                if target then
-                                    setStatus('fighting ' .. entry.MobName)
-                                    fightTarget(target, gen)
-                                else
-                                    setStatus('waiting for ' .. entry.MobName .. ' to stream in')
-                                    local npcPos = questNpcPosition(entry.NPC, locations)
-                                    if npcPos and hrp and Pure.dist(npcPos, toPos(hrp.Position)) > 40 then
-                                        travel(Pure.approachPoint(npcPos, toPos(hrp.Position), 6, 3), npcPos, gen, 60)
-                                    end
-                                    task.wait(1.5)
+                        end
+                        if alive() and current.Value ~= 'None' then
+                            local hrp = C.root()
+                            local target = hrp and Pure.nearest(C.liveMobs(entry.MobName), C.toPos(hrp.Position))
+                            if target then
+                                mobFight(target, alive, 'fighting ')
+                            else
+                                setStatus('waiting for ' .. entry.MobName .. ' to stream in')
+                                local npcPos = questNpcPosition(entry.NPC, locations)
+                                if npcPos and hrp and Pure.dist(npcPos, C.toPos(hrp.Position)) > 40 then
+                                    C.glideTo(Pure.approachPoint(npcPos, C.toPos(hrp.Position), 6, 3), alive, 60, npcPos)
                                 end
+                                task.wait(1.5)
                             end
                         end
                     end
                 end
             end
-            setStatus('idle')
         end
+    end, true)
 
-        local function targetFarm(gen)
-            while gen == generation do
-                local name = Options.GPOTargetName.Value
-                local reason = safetyPause()
-                if reason then setStatus('paused: ' .. reason) task.wait(1)
-                elseif not name or name == '' then setStatus('pick a target name') task.wait(1)
+    -- ---------- Target Farm ----------
+    job('GPOTargetFarm', function(alive)
+        while alive() do
+            local name = Options.GPOTargetName.Value
+            local reason = C.pauseReason('mob')
+            if reason then setStatus('paused: ' .. reason) task.wait(1)
+            elseif not name or name == '' then setStatus('pick a target name') task.wait(1)
+            else
+                local hrp = C.root()
+                local target = hrp and Pure.nearest(C.liveMobs(name), C.toPos(hrp.Position))
+                if target then
+                    mobFight(target, alive, 'fighting ')
                 else
-                    local hrp = root()
-                    local target = hrp and Pure.nearest(collectMobs(name), toPos(hrp.Position))
-                    if target then
-                        setStatus('fighting ' .. name)
-                        fightTarget(target, gen)
+                    setStatus('no living ' .. name .. ' found') task.wait(1.5)
+                end
+            end
+        end
+    end, true)
+
+    -- ---------- Auto Mob ----------
+    job('GAAutoMob', function(alive)
+        while alive() do
+            local pick = Options.GAMobPick.Value
+            if not pick or pick:sub(1, 1) == '(' then setStatus('pick a mob first') task.wait(1)
+            else
+                local target = C.nearestOf(C.liveMobs({ pick }))
+                if target then
+                    if mobFight(target, alive, 'Mob: ') then C.bump('Mobs') end
+                else
+                    setStatus('no live ' .. pick .. ' loaded') task.wait(1.5)
+                end
+            end
+        end
+    end, true)
+
+    -- ---------- Kill Aura (mobs) ----------
+    job('GAKillAuraMob', function(alive)
+        local retreat = false
+        while alive() do
+            local reason = C.pauseReason('mob')
+            local hrp = C.root()
+            if reason or not hrp then task.wait(0.5)
+            else
+                local inRange = {}
+                for _, m in ipairs(C.liveMobs(nil)) do
+                    if Pure.dist(m.pos, C.toPos(hrp.Position)) <= Options.GAAuraRange.Value then inRange[#inRange + 1] = m end
+                end
+                local target = C.nearestOf(inRange)
+                if target and C.equipWeapon() then
+                    local tr = C.rootOf(target.model)
+                    if tr then
+                        if Toggles.GATpBehind.Value then
+                            local look = { x = tr.CFrame.LookVector.X, z = tr.CFrame.LookVector.Z }
+                            local d = retreat and Options.GARetreatDist.Value or Options.GABehindDist.Value
+                            C.placeAt(Pure.attachPoint(C.toPos(tr.Position), look, 'Behind', d, 0), C.toPos(tr.Position))
+                            retreat = not retreat
+                        end
+                        C.aimAt(C.toPos(tr.Position))
+                        GPOInput.click()
+                        setStatus('aura: ' .. target.name)
+                    end
+                else
+                    setStatus('aura: nothing in range')
+                end
+                task.wait(0.22 + math.random() * 0.1)
+            end
+        end
+    end, true)
+
+    -- ---------- Factory ----------
+    job('GAFactory', function(alive)
+        while alive() do
+            local reason = C.pauseReason('mob')
+            if reason then setStatus('paused: ' .. reason) task.wait(1)
+            else
+                local target = C.nearestOf(C.liveMobs(CFG.FACTORY_PATTERNS))
+                if target then
+                    if mobFight(target, alive, 'Factory: ') then C.bump('Factory') end
+                else
+                    setStatus('no Scientist / Law loaded (enter the Factory when it opens)')
+                    task.wait(2)
+                end
+            end
+        end
+    end, true)
+
+    -- ---------- Gun Aura ----------
+    -- Modules.GunHandle.Fire sends Events.GunManager:FireServer("fire", { Gun, Position, Start, joe = "true" })
+    -- and Reload calls Events.GunManager.gunFunctions:InvokeServer("reload", { Gun }). The equipped gun is the
+    -- character child "<Name>Gun" that has a Hole part.
+    local function equippedGun(char)
+        for _, ch in ipairs(char and char:GetChildren() or {}) do
+            local n = ch.Name:match('^(.+)Gun$')
+            if n and ch:FindFirstChild('Hole') then return n, ch end
+        end
+        return nil
+    end
+    job('GPOGunAura', function(alive)
+        while alive() do
+            local char = C.character()
+            local gunName, gunModel = equippedGun(char)
+            local hrp = C.root()
+            local reason = C.pauseReason('mob')
+            if reason then setStatus('paused: ' .. reason) task.wait(1)
+            elseif not gunName or not hrp then setStatus('gun aura: equip a gun') task.wait(1)
+            else
+                local inRange = {}
+                for _, m in ipairs(C.liveMobs(nil)) do
+                    if Pure.dist(m.pos, C.toPos(hrp.Position)) <= Options.GPOGunRange.Value then inRange[#inRange + 1] = m end
+                end
+                local target = C.nearestOf(inRange)
+                local ev = C.remote('GunManager')
+                if target and ev then
+                    pcall(function()
+                        ev:FireServer('fire', { Gun = gunName, Position = C.toV3(target.pos), Start = gunModel.Hole.CFrame, joe = 'true' })
+                    end)
+                    setStatus('gun aura: ' .. target.name)
+                    task.wait(Options.GPOGunDelay.Value)
+                    if Toggles.GPOGunReload.Value and ev:FindFirstChild('gunFunctions') then
+                        pcall(function() ev.gunFunctions:InvokeServer('reload', { Gun = gunName }) end)
+                        task.wait(0.3)
+                    end
+                else
+                    setStatus('gun aura: nothing in range')
+                    task.wait(0.5)
+                end
+            end
+        end
+    end, false)
+
+    -- ================================================================
+    --  BOSSES tab
+    -- ================================================================
+    local B = ui.farmBoss
+    B:AddDropdown('GABossPick', { Text = 'Boss (Boss Loop)', Values = { '(press Scan)' }, Default = 1, AllowNull = true })
+    B:AddButton({ Text = 'Scan live bosses', Func = function()
+        local seen, names = {}, {}
+        for _, b in ipairs(C.liveBosses()) do
+            if not seen[b.name] then seen[b.name] = true names[#names + 1] = b.name end
+        end
+        table.sort(names)
+        if #names == 0 then names = { '(none loaded)' } end
+        Options.GABossPick:SetValues(names)
+        notify(#names .. ' boss name(s): ' .. table.concat(names, ', '))
+    end })
+    T(B, 'GABossLoop', 'Boss Loop (picked boss)')
+    B:AddInput('GAWaitSpot', { Text = 'Wait spot x,y,z', Default = '', Placeholder = '12,34,56' })
+    B:AddButton({ Text = 'Save my position as wait spot', Func = function()
+        local hrp = C.root()
+        if hrp then Options.GAWaitSpot:SetValue(string.format('%.1f,%.1f,%.1f', hrp.Position.X, hrp.Position.Y, hrp.Position.Z)) end
+    end })
+    B:AddDivider()
+    T(B, 'GAAutoBaal', "Auto Ba'al family")
+    B:AddInput('GABaalNames', { Text = "Ba'al name patterns", Default = table.concat(CFG.BAAL_PATTERNS, ', '),
+        Placeholder = "Ba'al, Baal", Tooltip = 'Substring match on the boss model name. Unconfirmed names: Scan first.' })
+    T(B, 'GAAutoJozu', 'Auto Jozu')
+    B:AddInput('GAJozuNames', { Text = 'Jozu name patterns', Default = table.concat(CFG.JOZU_PATTERNS, ', '), Placeholder = 'Jozu, Juzo, Diamondback' })
+    T(B, 'GARotation', 'Rotation Boss Farm')
+    B:AddInput('GARotationList', { Text = 'Rotation patterns', Default = "Ba'al, Juzo, Ryuma, Ghost Princess",
+        Placeholder = 'comma separated', Tooltip = 'Tries each pattern in order; the first live boss that matches is fought.' })
+    B:AddDivider()
+    T(B, 'GPOEventBoss', 'World boss from the server announcement', false,
+        'Reads Events.note ("<boss> has arrived at <island>!"), travels to that island (it must be in CompassGuider) and fights it. Boss model names are unconfirmed.')
+    T(B, 'GABounty', 'Auto Bounty')
+    B:AddInput('GABountyBosses', { Text = 'Bounty boss names', Default = CFG.BOUNTY_BOSS_DEFAULT, Placeholder = 'comma separated' })
+
+    local function waitSpot()
+        local x, y, z = tostring(Options.GAWaitSpot.Value or ''):match('^%s*(-?[%d%.]+)%s*,%s*(-?[%d%.]+)%s*,%s*(-?[%d%.]+)%s*$')
+        x, y, z = tonumber(x), tonumber(y), tonumber(z)
+        if x and y and z then return { x = x, y = y, z = z } end
+        return nil
+    end
+
+    local function bossLoop(alive, getPatterns, label, useWaitSpot)
+        while alive() do
+            local reason = C.pauseReason('boss')
+            if reason then setStatus('paused: ' .. reason) task.wait(1)
+            else
+                local patterns = getPatterns()
+                local matches = {}
+                for _, b in ipairs(C.liveBosses()) do
+                    if Pure.matchesAny(b.name, patterns) then matches[#matches + 1] = b end
+                end
+                local target = C.nearestOf(matches)
+                if target then
+                    if bossFight(target, alive, label .. ': ') then C.bump(label) end
+                else
+                    local spot = waitSpot()
+                    if spot and useWaitSpot then
+                        setStatus('waiting at spot for ' .. label)
+                        C.glideTo(spot, alive, 60)
                     else
-                        setStatus('no living ' .. name .. ' found') task.wait(1.5)
+                        setStatus('no live ' .. label .. ' (names unconfirmed: Scan live bosses)')
                     end
+                    task.wait(1.5)
                 end
             end
-            setStatus('idle')
-        end
-
-        local function statNamesFromUi()
-            local out = {}
-            pcall(function()
-                local main = LocalPlayer.PlayerGui:FindFirstChild('Statistics')
-                main = main and main:FindFirstChild('Main')
-                local list = main and main:FindFirstChild('Stats')
-                if list then
-                    for _, c in ipairs(list:GetChildren()) do
-                        if c:IsA('ImageLabel') then out[#out + 1] = c.Name end
-                    end
-                end
-            end)
-            table.sort(out)
-            return out
-        end
-
-        local function clearEsp()
-            for m, o in pairs(espObjects) do
-                for _, i in ipairs(o) do pcall(function() i:Destroy() end) end
-                espObjects[m] = nil
-            end
-        end
-
-        local function compassList()
-            local out, map = {}, {}
-            local f = ReplicatedStorage:FindFirstChild('CompassGuider')
-            if f then
-                for _, v in ipairs(f:GetChildren()) do
-                    if v:IsA('Vector3Value') then out[#out + 1] = v.Name map[v.Name] = v end
-                end
-            end
-            table.sort(out)
-            return out, map
-        end
-
-        local Tab = Tabs.GPO
-        local Farm = Tab:AddLeftGroupbox('Farm')
-        local Combat = Tab:AddLeftGroupbox('Combat')
-        local Utility = Tab:AddRightGroupbox('Utility')
-        local Settings = Tab:AddRightGroupbox('Settings')
-
-        Farm:AddToggle('GPOAutoLevel', { Text = 'Auto Level', Default = false })
-        Farm:AddToggle('GPOTargetFarm', { Text = 'Target Farm', Default = false })
-        Farm:AddInput('GPOTargetName', { Text = 'Target name', Default = '', Placeholder = 'exact model name' })
-        Farm:AddButton({ Text = 'Print nearby mob names', Func = function()
-            local seen = {}
-            for _, t in ipairs(collectMobs(nil)) do seen[t.model.Name] = (seen[t.model.Name] or 0) + 1 end
-            for n, c in pairs(seen) do print('[GPO] ' .. n .. ' x' .. c) end
-        end })
-        Farm:AddDropdown('GPOWeapon', { Text = 'Weapon', Values = {}, Default = nil, AllowNull = true })
-        Farm:AddButton({ Text = 'Refresh weapons', Func = function()
-            local names = {}
-            local bp = LocalPlayer:FindFirstChildOfClass('Backpack')
-            if bp then for _, t in ipairs(bp:GetChildren()) do if t:IsA('Tool') then names[#names + 1] = t.Name end end end
-            Options.GPOWeapon:SetValues(names)
-        end })
-        Farm:AddDropdown('GPOPosition', { Text = 'Position', Values = { 'Beside', 'Above' }, Default = 1 })
-
-        Combat:AddToggle('GPOAimLock', { Text = 'Aim at target', Default = false })
-        Combat:AddToggle('GPOAbilities', { Text = 'Use abilities', Default = false })
-        Combat:AddDropdown('GPOAbilityKeys', { Text = 'Ability keys', Values = ABILITY_KEYS, Multi = true, Default = {} })
-        Combat:AddSlider('GPOAbilityInterval', { Text = 'Ability interval (s)', Default = 0.8, Min = 0.2, Max = 5, Rounding = 1 })
-        Combat:AddToggle('GPOHitbox', { Text = 'Hitbox extender', Default = false })
-        Combat:AddSlider('GPOHitboxSize', { Text = 'Hitbox size', Default = 8, Min = 3, Max = 20, Rounding = 0 })
-
-        Utility:AddToggle('GPOMobEsp', { Text = 'Mob ESP', Default = false })
-        Utility:AddToggle('GPOAutoStats', { Text = 'Auto stats', Default = false })
-        Utility:AddDropdown('GPOStatPick', { Text = 'Stats to raise', Values = statNamesFromUi(), Multi = true, Default = {} })
-        Utility:AddButton({ Text = 'Refresh stats', Func = function() Options.GPOStatPick:SetValues(statNamesFromUi()) end })
-
-        local compassNames, compassMap = compassList()
-        Utility:AddDropdown('GPOCompass', { Text = 'Location', Values = compassNames, Default = nil, AllowNull = true })
-        Utility:AddButton({ Text = 'Go there', Func = function()
-            local v = compassMap[Options.GPOCompass.Value]
-            if not v then return notify('Pick a location first.') end
-            generation = generation + 1
-            local gen = generation
-            task.spawn(function()
-                setStatus('travelling to ' .. v.Name)
-                travel(toPos(v.Value), nil, gen, 120)
-                setStatus('idle')
-            end)
-        end })
-
-        local statusLabel = Settings:AddLabel('Status: idle', true)
-        Settings:AddSlider('GPOSpeed', { Text = 'Move speed', Default = 55, Min = 20, Max = 120, Rounding = 0 })
-        Settings:AddSlider('GPOStandoff', { Text = 'Distance', Default = 4, Min = 2, Max = 10, Rounding = 0 })
-        Settings:AddSlider('GPOHeight', { Text = 'Height', Default = 2, Min = 0, Max = 8, Rounding = 0 })
-        Settings:AddSlider('GPOMinHealth', { Text = 'Pause below HP %', Default = 40, Min = 5, Max = 90, Rounding = 0 })
-        Settings:AddSlider('GPOPlayerRadius', { Text = 'Pause if player within', Default = 45, Min = 0, Max = 150, Rounding = 0 })
-        Settings:AddButton({ Text = 'Panic stop', Func = function()
-            generation = generation + 1
-            for _, id in ipairs({ 'GPOAutoLevel', 'GPOTargetFarm', 'BG_AutoBuso', 'GPOAutoStats', 'GPOMobEsp', 'GPOHitbox', 'GPOAbilities', 'GPOAimLock' }) do
-                if Toggles[id] then Toggles[id]:SetValue(false) end
-            end
-            GPOInput.releaseAll()
-            setStatus('stopped')
-        end })
-
-        local farmActive = nil
-        local function startFarm(id, fn)
-            Toggles[id]:OnChanged(function()
-                if Toggles[id].Value then
-                    for _, other in ipairs({ 'GPOAutoLevel', 'GPOTargetFarm' }) do
-                        if other ~= id and Toggles[other].Value then Toggles[other]:SetValue(false) end
-                    end
-                    generation = generation + 1
-                    farmActive = id
-                    task.spawn(fn, generation)
-                elseif farmActive == id then
-                    generation = generation + 1
-                    farmActive = nil
-                    setStatus('idle')
-                end
-            end)
-        end
-        startFarm('GPOAutoLevel', autoLevel)
-        startFarm('GPOTargetFarm', targetFarm)
-
-        local sideGen = { GPOAutoStats = 0, GPOMobEsp = 0, GPOHitbox = 0 }
-        local function runSide(id, body)
-            Toggles[id]:OnChanged(function()
-                sideGen[id] = sideGen[id] + 1
-                local mine = sideGen[id]
-                if Toggles[id].Value then task.spawn(body, function() return sideGen[id] == mine end) end
-            end)
-        end
-        local function sideAutoStats(alive)
-            while alive() do
-                task.wait(1.5)
-                local points, statsRemote = stat('SkillPoints'), remote('stats')
-                local chosen, weights = {}, {}
-                for n, on in pairs(Options.GPOStatPick.Value or {}) do
-                    if on then chosen[#chosen + 1] = n weights[n] = 1 end
-                end
-                table.sort(chosen)
-                if points and statsRemote and points.Value > 0 and #chosen > 0 then
-                    for n, amt in pairs(Pure.splitPoints(points.Value, chosen, weights)) do
-                        if not alive() then break end
-                        callRemote('fire', statsRemote, n, nil, amt)
-                        task.wait(0.6)
-                    end
-                end
-            end
-        end
-        local function sideEsp(alive)
-            while alive() do
-                local seen, count = {}, 0
-                for _, t in ipairs(collectMobs(nil)) do
-                    if count >= 60 then break end
-                    count = count + 1
-                    seen[t.model] = true
-                    if not espObjects[t.model] then
-                        local hl = Instance.new('Highlight')
-                        hl.FillTransparency = 0.7
-                        hl.OutlineColor = Color3.fromRGB(255, 120, 200)
-                        hl.Adornee = t.model
-                        hl.Parent = t.model
-                        espObjects[t.model] = { hl }
-                    end
-                end
-                for m, o in pairs(espObjects) do
-                    if not seen[m] or not m.Parent then
-                        for _, i in ipairs(o) do pcall(function() i:Destroy() end) end
-                        espObjects[m] = nil
-                    end
-                end
-                task.wait(1)
-            end
-            clearEsp()
-        end
-        local function sideHitbox(alive)
-            while alive() do
-                applyHitboxes(Options.GPOHitboxSize.Value)
-                task.wait(0.5)
-            end
-            restoreHitboxes()
-        end
-        runSide('GPOHitbox', sideHitbox)
-        runSide('GPOAutoStats', sideAutoStats)
-        runSide('GPOMobEsp', sideEsp)
-
-        local shown = ''
-        conns[#conns + 1] = RunService.Heartbeat:Connect(function()
-            if status ~= shown then
-                shown = status
-                statusLabel:SetText('Status: ' .. status)
-            end
-        end)
-        Library:OnUnload(function()
-            generation = generation + 1
-            for k in pairs(sideGen) do sideGen[k] = sideGen[k] + 1 end
-            for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
-            clearEsp()
-            restoreHitboxes()
-        end)
-
-        if game.PlaceId ~= GPO.BUILD.placeId then
-            notify('PlaceId differs from the dumped build (' .. GPO.BUILD.placeId .. '). Paths unverified here.')
         end
     end
 
-end)()
+    job('GAAutoBaal', function(alive)
+        bossLoop(alive, function() return Pure.splitList(Options.GABaalNames.Value) end, "Ba'al")
+    end, true)
+    job('GAAutoJozu', function(alive)
+        bossLoop(alive, function() return Pure.splitList(Options.GAJozuNames.Value) end, 'Jozu')
+    end, true)
+    job('GABossLoop', function(alive)
+        bossLoop(alive, function()
+            local v = Options.GABossPick.Value
+            return (v and v:sub(1, 1) ~= '(') and { v } or {}
+        end, 'Boss Loop', true)
+    end, true)
 
-local GPO_PART_PLUS = (function()
+    job('GARotation', function(alive)
+        local idx = 0
+        while alive() do
+            local list = Pure.splitList(Options.GARotationList.Value)
+            if #list == 0 then setStatus('rotation list is empty') task.wait(1)
+            else
+                idx = Pure.nextIndex(idx, #list)
+                local target
+                for step = 0, #list - 1 do
+                    local pat = list[((idx - 1 + step) % #list) + 1]
+                    local matches = {}
+                    for _, b in ipairs(C.liveBosses()) do
+                        if Pure.matchesAny(b.name, { pat }) then matches[#matches + 1] = b end
+                    end
+                    target = C.nearestOf(matches)
+                    if target then idx = ((idx - 1 + step) % #list) + 1 break end
+                end
+                if target then
+                    if bossFight(target, alive, 'Rotation: ') then C.bump('Rotation') end
+                else
+                    setStatus('rotation: none of the listed bosses is live')
+                    task.wait(2)
+                end
+            end
+        end
+    end, true)
+
+    -- World boss: the server announces "<boss> has arrived at <island>!" through Events.note (Record session:
+    -- "Hawk Eyes has arrived at Umi Island!"). The tools builder stores it in C.world.boss.
+    job('GPOEventBoss', function(alive)
+        while alive() do
+            local w = C.world.boss
+            if w and os.clock() - w.at > 1800 then C.world.boss = nil w = nil end
+            local reason = C.pauseReason('boss')
+            if reason then setStatus('paused: ' .. reason) task.wait(1)
+            elseif not w then setStatus('waiting for a world boss announcement') task.wait(1)
+            else
+                local pat = { w.name }
+                local matches = {}
+                for _, b in ipairs(C.liveBosses()) do
+                    if Pure.matchesAny(b.name, pat) then matches[#matches + 1] = b end
+                end
+                if #matches == 0 then matches = C.liveMobs(pat) end -- not listed under Replication.Bosses
+                local target = C.nearestOf(matches)
+                if target then
+                    if bossFight(target, alive, w.name .. ': ') then C.bump(w.name) end
+                else
+                    local v = compassValue(w.island)
+                    if v then
+                        setStatus('going to ' .. w.island .. ' for ' .. w.name)
+                        C.glideTo(Pure.arrivalPoint(C.toPos(v.Value), 8), alive, 120)
+                        setStatus(w.name .. ' not loaded yet at ' .. w.island)
+                        task.wait(2)
+                    else
+                        setStatus(w.island .. ' is not in CompassGuider: travel there yourself')
+                        task.wait(2)
+                    end
+                end
+            end
+        end
+    end, true)
+
+    -- ---------- bounty ----------
+    job('GABounty', function(alive)
+        while alive() do
+            local reason = C.pauseReason('boss')
+            if reason then setStatus('paused: ' .. reason) task.wait(1)
+            else
+                local list = {}
+                local bc = workspace:FindFirstChild('BountyCharacters')
+                for _, m in ipairs(bc and bc:GetChildren() or {}) do
+                    local h, r = m:FindFirstChildOfClass('Humanoid'), C.rootOf(m)
+                    if h and r and h.Health > 0 and m ~= C.character() then
+                        list[#list + 1] = { model = m, hum = h, name = m.Name, pos = C.toPos(r.Position) }
+                    end
+                end
+                local named = Pure.splitList(Options.GABountyBosses.Value)
+                for _, b in ipairs(C.liveBosses()) do
+                    if Pure.matchesAny(b.name, named) then list[#list + 1] = b end
+                end
+                local target = C.nearestOf(list)
+                if target then
+                    if bossFight(target, alive, 'Bounty: ') then C.bump('Bounty') end
+                else
+                    setStatus('bounty: no target loaded (BountyCharacters empty, no named boss live)')
+                    task.wait(2)
+                end
+            end
+        end
+    end, true)
+
     -- ================================================================
-    --  Yazu | features/gpo_plus.lua
-    --  Grand Piece Online add-on (goes on the GPO tab from features/gpo.lua): PlaceId 7465136166, GameId 648454481,
-    --  dump PlaceVersion 1662. Every path, attribute and remote below comes
-    --  from that dump. Unknowns are marked UNCONFIRMED.
-    --  Info, alerts, visuals and quality of life only. No movement, no
-    --  farming, no combat changes, and nothing here ever touches the mouse.
+    --  WORLD tab
     -- ================================================================
+    local W = ui.farmWorld
+    T(W, 'GAMerchant', 'Hunt the Traveling Merchant', false, 'Follows its CompassGuider point.')
+    W:AddToggle('GAMerchantShop', { Text = 'Open shop on arrival', Default = false })
+    T(W, 'GAStoreFruit', 'Auto Store Fruits')
+    T(W, 'GARejoin', 'Rejoin after timer')
+    W:AddSlider('GARejoinHours', { Text = 'Hours', Default = 1, Min = 1, Max = 12, Rounding = 0 })
+    W:AddToggle('GARejoinReload', { Text = 'Reload hub after rejoin', Default = true })
 
-    -- >>> PURE  (no Roblox globals; tests/gpo_plus_test.luau)
-    local Pure = {}
-
-    -- islands = { { name=, pos={x,y,z}, size={x,y,z} } } from workspace.Islands
-    -- attributes islandPosition / islandSize. Returns the smallest island box
-    -- that holds p, or else the nearest island centre and its distance.
-    function Pure.islandAt(islands, p)
-        local inside, insideVol, near, nearD
-        for _, isl in ipairs(islands or {}) do
-            local c, s = isl.pos, isl.size
-            if c and s then
-                local dx, dy, dz = math.abs(p.x - c.x), math.abs(p.y - c.y), math.abs(p.z - c.z)
-                if dx <= s.x / 2 and dy <= s.y / 2 + 150 and dz <= s.z / 2 then
-                    local vol = s.x * s.y * s.z
-                    if not insideVol or vol < insideVol then inside, insideVol = isl.name, vol end
+    job('GAMerchant', function(alive)
+        local opened = false
+        while alive() do
+            local v = compassValue(CFG.MERCHANT_COMPASS)
+            if not v then
+                setStatus('merchant: CompassGuider entry missing') task.wait(2)
+            else
+                local hrp = C.root()
+                local mp = C.toPos(v.Value)
+                if hrp and Pure.dist(C.toPos(hrp.Position), mp) > 18 then
+                    opened = false
+                    setStatus('chasing Traveling Merchant')
+                    C.glideTo(Pure.arrivalPoint(mp, 4), alive, 12)
+                else
+                    setStatus('at the merchant')
+                    if Toggles.GAMerchantShop.Value and not opened then
+                        local r = C.remote(CFG.MERCHANT_REMOTE)
+                        if r then pcall(function() r:InvokeServer('OpenShop') end) opened = true end
+                    end
+                    task.wait(1)
                 end
-                local d = math.sqrt(dx * dx + dz * dz)
-                if not nearD or d < nearD then near, nearD = isl.name, d end
             end
         end
-        if inside then return inside, 0 end
-        return near, nearD
-    end
+    end, true)
 
-    function Pure.where(islands, p)
-        local name, d = Pure.islandAt(islands, p)
-        if not name then return 'open sea' end
-        if d == 0 then return name end
-        if d < 2500 then return 'near ' .. name end
-        return 'open sea'
-    end
+    -- Events.FruitStorage:InvokeServer(true) with a Tool that has a "FruitEater" child (Guis.Core.StoreFruit L51-L90)
+    job('GAStoreFruit', function(alive)
+        while alive() do
+            task.wait(1.5)
+            local char, hum = C.character(), C.humanoid()
+            local remote = C.remote(CFG.FRUIT_REMOTE)
+            if char and hum and hum.Health > 0 and remote then
+                local fruit
+                local bp = LP:FindFirstChildOfClass('Backpack')
+                for _, c in ipairs({ char, bp }) do
+                    for _, t in ipairs(c and c:GetChildren() or {}) do
+                        if t:IsA('Tool') and t:FindFirstChild(CFG.FRUIT_MARKER) then fruit = t break end
+                    end
+                    if fruit then break end
+                end
+                if fruit then
+                    if fruit.Parent ~= char then pcall(function() hum:EquipTool(fruit) end) task.wait(0.4) end
+                    local marker = fruit:FindFirstChild(CFG.FRUIT_MARKER)
+                    local busy = marker and marker:FindFirstChild('Busy')
+                    if fruit.Parent == char and not (busy and busy.Value == true) then
+                        setStatus('storing ' .. fruit.Name)
+                        pcall(function() remote:InvokeServer(true) end)
+                        task.wait(1)
+                    end
+                end
+            end
+        end
+    end, false)
 
-    function Pure.fmtNum(n)
-        n = tonumber(n) or 0
-        local a = math.abs(n)
-        if a >= 1e9 then return string.format('%.2fB', n / 1e9) end
-        if a >= 1e6 then return string.format('%.2fM', n / 1e6) end
-        if a >= 1e4 then return string.format('%.1fK', n / 1e3) end
-        return tostring(math.floor(n + 0.5))
-    end
+    job('GARejoin', function(alive)
+        local started = os.clock()
+        while alive() do
+            task.wait(5)
+            if Pure.rejoinDue(started, os.clock(), Options.GARejoinHours.Value) then
+                if Toggles.GARejoinReload.Value and type(queue_on_teleport) == 'function' then
+                    pcall(queue_on_teleport, "loadstring(game:HttpGet('" .. CFG.HUB_URL .. "'))()")
+                end
+                setStatus('rejoining')
+                pcall(function() game:GetService('TeleportService'):Teleport(game.PlaceId, LP) end)
+                return
+            end
+        end
+    end, false)
+end
 
-    -- "1,234,567", "$1.2M", "Bounty: 50K" -> number (nil when none)
-    function Pure.parseBounty(text)
-        if type(text) == 'number' then return text end
-        if type(text) ~= 'string' then return nil end
-        local s = text:gsub(',', '')
-        local num, suf = s:match('(%d+%.?%d*)%s*([KkMmBb]?)')
-        num = tonumber(num)
-        if not num then return nil end
-        local mult = ({ k = 1e3, m = 1e6, b = 1e9 })[suf:lower()] or 1
-        return math.floor(num * mult + 0.5)
-    end
+-- ================================================================
+--  BUILDER tools: stats, hitbox, mob ESP, auto skills, travel, ship, server notes
+-- ================================================================
+local function buildTools(C)
+    local RS, LP, Options, Toggles, ui = C.RS, C.LocalPlayer, C.Options, C.Toggles, C.ui
+    local CFG = C.CFG
+    local T, job, notify, setStatus = C.T, C.job, C.notify, C.setStatus
 
-    function Pure.fmtSec(s)
-        s = math.max(0, math.floor(tonumber(s) or 0))
-        if s >= 3600 then return string.format('%dh%02dm', s // 3600, (s % 3600) // 60) end
-        if s >= 60 then return string.format('%dm%02ds', s // 60, s % 60) end
-        return s .. 's'
+    -- ---------- Combat > Attack: hitbox extender ----------
+    -- The game's hit test runs on the client (Modules.Hitbox over _G.getTargets) and then calls
+    -- Events.CombatRegister:InvokeServer({'damage', ...}). This grows each mob's HumanoidRootPart on YOUR client only.
+    -- Unknown: whether the server re-checks distance. Server scripts are not in the dump: test with a small size.
+    local extended = {}
+    local function restoreHitboxes()
+        for part, o in pairs(extended) do
+            if part.Parent then
+                pcall(function()
+                    part.Size, part.CanCollide, part.Transparency, part.Massless = o.size, o.canCollide, o.transparency, o.massless
+                end)
+            end
+            extended[part] = nil
+        end
     end
-
-    -- Mirrors Backpack.InputCallbacks.Buso.PC_Activate:
-    -- needs a Tool out, BusoMastery > 0, BusoBar >= 10% of max, not already on,
-    -- the game's own 2 s gate, and _G.canuse when we can read it.
-    -- s = { tool, active, mastery, bar, maxBar, now, last, cooldown, canuse }
-    function Pure.shouldBuso(s)
-        if s.active then return false, 'already on' end
-        if not s.tool then return false, 'no tool out' end
-        if (tonumber(s.mastery) or 0) <= 0 then return false, 'no buso mastery' end
-        local maxBar = tonumber(s.maxBar) or 0
-        if maxBar <= 0 or (tonumber(s.bar) or 0) < maxBar * 0.1 then return false, 'bar under 10%' end
-        if s.canuse == false then return false, 'game says busy' end
-        if s.last and s.now - s.last < math.max(2.1, s.cooldown or 0) then return false, 'cooldown' end
-        return true, 'ready'
+    local function applyHitboxes(size)
+        for _, t in ipairs(C.liveMobs(nil)) do
+            local part = t.model:FindFirstChild('HumanoidRootPart')
+            if part and not extended[part] then
+                extended[part] = { size = part.Size, canCollide = part.CanCollide,
+                    transparency = part.Transparency, massless = part.Massless }
+            end
+            if part and extended[part] then
+                part.Size = Vector3.new(size, size, size)
+                part.CanCollide = false
+                part.Massless = true
+                part.Transparency = 0.9
+            end
+        end
+        for part in pairs(extended) do
+            if not part.Parent then extended[part] = nil end
+        end
     end
+    T(ui.attack, 'GPOHitbox', 'Hitbox extender', false, 'Riskiest feature: test with a small size first.')
+    ui.attack:AddSlider('GPOHitboxSize', { Text = 'Hitbox size', Default = 8, Min = 3, Max = 20, Rounding = 0 })
+    job('GPOHitbox', function(alive)
+        while alive() do
+            applyHitboxes(optv('GPOHitboxSize', 8))
+            task.wait(0.5)
+        end
+        restoreHitboxes()
+    end, false)
+    C.onCleanup(restoreHitboxes)
 
-    -- before/after = { [key] = name }. Returns sorted name lists.
-    function Pure.diff(before, after)
-        local added, removed = {}, {}
-        for k, n in pairs(after) do if before[k] == nil then added[#added + 1] = n end end
-        for k, n in pairs(before) do if after[k] == nil then removed[#removed + 1] = n end end
-        table.sort(added); table.sort(removed)
-        return added, removed
-    end
+    -- ---------- Combat > Skills: standalone auto skills ----------
+    ui.skills:AddDivider()
+    T(ui.skills, 'GAAutoSkills', 'Auto Skills (loop, no farm)')
+    ui.skills:AddSlider('GASkillRange', { Text = 'Target range', Default = 120, Min = 20, Max = 400, Rounding = 0 })
+    job('GAAutoSkills', function(alive)
+        while alive() do
+            local hrp = C.root()
+            if hrp and not C.pauseReason('boss') and C.equipWeapon() then
+                local near = {}
+                for _, m in ipairs(C.liveMobs(nil)) do
+                    if Pure.dist(m.pos, C.toPos(hrp.Position)) <= Options.GASkillRange.Value then near[#near + 1] = m end
+                end
+                local t = C.nearestOf(near)
+                C.castNextSkill(t and t.pos or nil)
+            end
+            task.wait(0.3)
+        end
+    end, false)
 
-    -- rows = { { name=, hp=, max=, dist=, where= } } -> sorted lines, nearest first
-    function Pure.bossLines(rows)
-        table.sort(rows, function(a, b)
-            local da, db = a.dist or math.huge, b.dist or math.huge
-            if da ~= db then return da < db end
-            return a.name < b.name
-        end)
+    -- ---------- Combat > Misc: auto stats ----------
+    -- Events.stats:FireServer(statName, nil, amount) while Stats.SkillPoints > 0
+    local function statNamesFromUi()
         local out = {}
-        for i, r in ipairs(rows) do
-            local pct = (r.max and r.max > 0) and math.floor(100 * (r.hp or 0) / r.max + 0.5) or nil
-            out[i] = string.format('%s  %s  %s%s', r.name, pct and (pct .. '%') or '?',
-                r.where or '?', r.dist and string.format('  %dm', math.floor(r.dist)) or '')
-        end
+        pcall(function()
+            local main = LP.PlayerGui:FindFirstChild('Statistics')
+            main = main and main:FindFirstChild('Main')
+            local list = main and main:FindFirstChild('Stats')
+            if list then
+                for _, c in ipairs(list:GetChildren()) do
+                    if c:IsA('ImageLabel') then out[#out + 1] = c.Name end
+                end
+            end
+        end)
+        table.sort(out)
         return out
     end
-
-    -- "Juzo the Diamondback's Bounty Poster" -> "Juzo the Diamondback"
-    function Pure.posterTarget(toolName)
-        if type(toolName) ~= 'string' then return nil end
-        return toolName:match("^(.-)'s Bounty Poster$")
-    end
-
-    -- Pick who gets the limited Highlights (Roblox caps them near 31).
-    -- items = { { key=, dist=, prio= } }, higher prio first, then nearest.
-    function Pure.pickHighlights(items, cap)
-        table.sort(items, function(a, b)
-            if (a.prio or 0) ~= (b.prio or 0) then return (a.prio or 0) > (b.prio or 0) end
-            return (a.dist or math.huge) < (b.dist or math.huge)
-        end)
-        local keep = {}
-        for i = 1, math.min(cap, #items) do keep[items[i].key] = true end
-        return keep
-    end
-
-    function Pure.smallServers(list, currentJobId, maxPlayers, limit)
-        local ok = {}
-        for _, s in ipairs(list or {}) do
-            if type(s) == 'table' and s.id ~= currentJobId and type(s.playing) == 'number'
-                and type(s.maxPlayers) == 'number' and s.playing < s.maxPlayers
-                and (maxPlayers == nil or s.playing <= maxPlayers) then
-                ok[#ok + 1] = s
+    T(ui.misc, 'GPOAutoStats', 'Auto stats')
+    ui.misc:AddDropdown('GPOStatPick', { Text = 'Stats to raise', Values = statNamesFromUi(), Multi = true, Default = {} })
+    ui.misc:AddButton({ Text = 'Refresh stats', Func = function() Options.GPOStatPick:SetValues(statNamesFromUi()) end })
+    job('GPOAutoStats', function(alive)
+        while alive() do
+            task.wait(1.5)
+            local points, statsRemote = C.stat('SkillPoints'), C.remote('stats')
+            local chosen, weights = {}, {}
+            for n, on in pairs(Options.GPOStatPick.Value or {}) do
+                if on then chosen[#chosen + 1] = n weights[n] = 1 end
+            end
+            table.sort(chosen)
+            if points and statsRemote and points.Value > 0 and #chosen > 0 then
+                for n, amt in pairs(Pure.splitPoints(points.Value, chosen, weights)) do
+                    if not alive() then break end
+                    C.callRemote('fire', statsRemote, n, nil, amt)
+                    task.wait(0.6)
+                end
             end
         end
-        table.sort(ok, function(a, b)
-            if a.playing ~= b.playing then return a.playing < b.playing end
-            return (tonumber(a.ping) or 9999) < (tonumber(b.ping) or 9999)
-        end)
-        while limit and #ok > limit do table.remove(ok) end
-        return ok
+    end, false)
+
+    -- ---------- Visuals > ESP: highlight every mob ----------
+    local espObjects = {}
+    local function clearEsp()
+        for m, o in pairs(espObjects) do
+            for _, i in ipairs(o) do pcall(function() i:Destroy() end) end
+            espObjects[m] = nil
+        end
     end
-    -- <<< PURE
+    T(ui.esp, 'GPOMobEsp', 'Mob ESP (every mob)')
+    job('GPOMobEsp', function(alive)
+        while alive() do
+            local seen, count = {}, 0
+            for _, t in ipairs(C.liveMobs(nil)) do
+                if count >= 60 then break end
+                count = count + 1
+                seen[t.model] = true
+                if not espObjects[t.model] then
+                    local hl = Instance.new('Highlight')
+                    hl.FillTransparency = 0.7
+                    hl.OutlineColor = Color3.fromRGB(255, 120, 200)
+                    hl.Adornee = t.model
+                    hl.Parent = t.model
+                    espObjects[t.model] = { hl }
+                end
+            end
+            for m, o in pairs(espObjects) do
+                if not seen[m] or not m.Parent then
+                    for _, i in ipairs(o) do pcall(function() i:Destroy() end) end
+                    espObjects[m] = nil
+                end
+            end
+            task.wait(1)
+        end
+        clearEsp()
+    end, false)
+    C.onCleanup(clearEsp)
 
-    return function(State, Tabs, Services, Library)
+    -- ---------- Go > Travel ----------
+    local compassNames = {}
+    do
+        local f = RS:FindFirstChild(CFG.COMPASS)
+        for _, v in ipairs(f and f:GetChildren() or {}) do
+            if v:IsA('Vector3Value') then compassNames[#compassNames + 1] = v.Name end
+        end
+        table.sort(compassNames)
+    end
+    ui.travel:AddDropdown('GAIsland', { Text = 'Location', Values = compassNames, Default = nil, AllowNull = true,
+        Tooltip = 'ReplicatedStorage.CompassGuider (20 Vector3Values: islands, Traveling Merchant, Impel Base ...).' })
+    ui.travel:AddSlider('GAIslandLift', { Text = 'Arrive height above point', Default = 8, Min = 2, Max = 16, Rounding = 0 })
+    ui.travel:AddButton({ Text = 'Travel', Func = function()
+        local f = RS:FindFirstChild(CFG.COMPASS)
+        local v = f and Options.GAIsland.Value and f:FindFirstChild(Options.GAIsland.Value)
+        if not v then return notify('Pick a location first.') end
+        C.travelGen = C.travelGen + 1
+        local mine = C.travelGen
+        task.spawn(function()
+            setStatus('travelling to ' .. v.Name)
+            local ok = C.glideTo(Pure.arrivalPoint(C.toPos(v.Value), Options.GAIslandLift.Value),
+                function() return C.travelGen == mine end, 300)
+            setStatus(ok and ('arrived at ' .. v.Name) or 'travel stopped')
+        end)
+    end })
+    ui.travel:AddButton({ Text = 'Cancel travel', Func = function() C.travelGen = C.travelGen + 1 setStatus('travel cancelled') end })
 
-    -- Adds onto your GPO tab (features/gpo.lua) when it exists, else its own tab.
-    local onGpoTab = Tabs.GPO ~= nil
-    local Tab = Tabs.GPO or Tabs.BossGame
-    if not Tab then return end
+    -- ---------- World > Events: ship and announcements ----------
+    -- Record session: Events.ShipEvents.Spawn:InvokeServer("true") spawns the ship ("Caravel successfully spawned!"),
+    -- or despawns it when it is out ("Despawned Caravel!"). Events.Tools:InvokeServer("equip" | "unequip", "Caravel").
+    ui.ship:AddInput('GPOShipName', { Text = 'Ship name', Default = 'Caravel', Placeholder = 'Caravel' })
+    ui.ship:AddButton({ Text = 'Spawn / despawn ship', Func = function()
+        local r = C.events() and C.events():FindFirstChild('ShipEvents')
+        r = r and r:FindFirstChild('Spawn')
+        if not r then return notify('Events.ShipEvents.Spawn not found.') end
+        task.spawn(function() C.callRemote('invoke', r, 'true') end)
+    end })
+    ui.ship:AddButton({ Text = 'Equip ship tool', Func = function()
+        local r = C.remote('Tools')
+        if r then task.spawn(function() C.callRemote('invoke', r, 'equip', Options.GPOShipName.Value) end) end
+    end })
+    ui.ship:AddButton({ Text = 'Unequip ship tool', Func = function()
+        local r = C.remote('Tools')
+        if r then task.spawn(function() C.callRemote('invoke', r, 'unequip', Options.GPOShipName.Value) end) end
+    end })
+    ui.ship:AddDivider()
+    ui.ship:AddToggle('BG_WorldAlert', { Text = 'Announce world events', Default = true,
+        Tooltip = 'Boss arrivals and defeats, fruit drops, lava, Soul King (texts from Events.note).' })
+
+    -- ---------- Events.note watcher ----------
+    -- Server texts seen in the Record sessions:
+    --   "TP Check: 126 your Threshold: 97"  (88 / 85 a few seconds later)
+    --   "Hawk Eyes has arrived at Umi Island!" / "... has been defeated!"
+    --   "YOU GOT A DEVIL FRUIT DROP, CHECK YOUR BACKPACK!", "!!! LAVA HAS STARTED RISING !!!", "THE SOUL KING PERFORMS ..."
+    local noteRemote = C.remote('note')
+    if noteRemote then
+        C.conns[#C.conns + 1] = noteRemote.OnClientEvent:Connect(function(text)
+            local kind, a, b = Pure.parseNote(text)
+            if not kind then return end
+            local alertOn = tog('BG_WorldAlert', true)
+            if kind == 'tpcheck' or kind == 'axis' or kind == 'flight' or kind == 'noclip' then
+                Guard.alerts = Guard.alerts + 1
+                Guard.last = Pure.stripTags(text)
+                if tog('BG_AlertWatch', true) then
+                    Guard.scale = Pure.scaleAfterAlert(Guard.scale)
+                    Guard.noHopUntil = os.clock() + 4
+                    notify('Server check: ' .. Guard.last .. '. Slowing to ' .. math.floor(Guard.scale * 100) .. '%.')
+                end
+            elseif kind == 'arrived' then
+                if not Pure.norm(a):find('merchant', 1, true) then C.world.boss = { name = a, island = b, at = os.clock() } end
+                if alertOn then notify(a .. ' has arrived at ' .. b) end
+            elseif kind == 'defeated' then
+                if C.world.boss and Pure.norm(C.world.boss.name) == Pure.norm(a) then C.world.boss = nil end
+                if alertOn then notify(a .. ' was defeated') end
+            elseif kind == 'fruitdrop' then
+                if alertOn then notify('Devil fruit drop: check your backpack') end
+            elseif kind == 'lava' then
+                if alertOn then notify('Lava is rising') end
+            elseif kind == 'soulking' then
+                if alertOn then notify('The Soul King is performing') end
+            end
+        end)
+    end
+end
+
+-- ================================================================
+--  BUILDER visuals: ESP, boss tracker, island names, streamer mode, Auto Buso, performance, servers
+--  Info and quality of life only. Every path, attribute and remote below comes from the dump.
+--  Unknowns are marked UNCONFIRMED. Nothing here touches the mouse.
+-- ================================================================
+local function buildVisuals(C)
+    local Library, Services = C.Library, C.Services
+    local Options, Toggles = C.Options, C.Toggles
 
     local RunService  = Services.RunService
     local Players     = Services.Players
@@ -1668,9 +2881,11 @@ local GPO_PART_PLUS = (function()
     end)
 
     -- ================================================================
-    --  UI
+
     -- ================================================================
-    local EspG = Tab:AddLeftGroupbox('ESP')
+    --  UI (the groups come from the layout builder)
+    -- ================================================================
+    local EspG = C.ui.esp
     EspG:AddToggle('BG_BossEsp', { Text = 'Boss ESP', Default = false })
     EspG:AddToggle('BG_PlayerEsp', { Text = 'Player ESP', Default = false })
     EspG:AddToggle('BG_BountyEsp', { Text = 'Bounty Targets', Default = false })
@@ -1681,7 +2896,7 @@ local GPO_PART_PLUS = (function()
     EspG:AddSlider('BG_EspMinRange', { Text = 'Min Range', Default = 0, Min = 0, Max = 50, Rounding = 0, Tooltip = 'Hide players closer than this.' })
     EspG:AddToggle('BG_IslandEsp', { Text = 'Island Names', Default = false })
 
-    local BossG = Tab:AddLeftGroupbox('Boss Tracker')
+    local BossG = C.ui.bossTrack
     BossG:AddToggle('BG_BossPanel', { Text = 'Boss List', Default = false })
     BossG:AddToggle('BG_BossAlert', { Text = 'Spawn Alerts', Default = false })
     BossG:AddToggle('BG_BossSound', { Text = 'Alert Sound', Default = true })
@@ -1696,18 +2911,20 @@ local GPO_PART_PLUS = (function()
     end })
     if not BossFolder then BossG:AddLabel('!! Replication.Bosses not found: boss features idle', true) end
 
-    local MeG = Tab:AddRightGroupbox(onGpoTab and 'Streamer' or 'Me')
-    if not onGpoTab then -- gpo.lua already has Auto Buso in Utility
-        MeG:AddToggle('BG_AutoBuso', { Text = 'Auto Buso Haki', Default = false })
-        MeG:AddSlider('BG_BusoCooldown', { Text = 'Retry Every (s)', Default = 3, Min = 2, Max = 15, Rounding = 1 })
-        if not HakiRemote then MeG:AddLabel('!! Events.Haki not found: auto Buso off', true) end
-        MeG:AddDivider()
-    end
+    local MeG = C.ui.streamer
     MeG:AddToggle('BG_Streamer', { Text = 'Streamer Mode', Default = false })
     MeG:AddToggle('BG_StreamerOnlyMe', { Text = 'Only My Tag', Default = false })
     MeG:AddToggle('BG_StreamerList', { Text = 'Hide Player List', Default = true })
 
-    local PerfG = Tab:AddRightGroupbox('Performance')
+    -- Auto Buso (Combat > Misc): same checks as the game's J key
+    local MiscG = C.ui.misc
+    MiscG:AddDivider()
+    MiscG:AddToggle('BG_AutoBuso', { Text = 'Auto Buso Haki', Default = false })
+    MiscG:AddSlider('BG_BusoCooldown', { Text = 'Retry Every (s)', Default = 3, Min = 2, Max = 15, Rounding = 1 })
+    if not HakiRemote then MiscG:AddLabel('!! Events.Haki not found: auto Buso off', true) end
+    C.toggleIds[#C.toggleIds + 1] = 'BG_AutoBuso'
+
+    local PerfG = C.ui.perf
     PerfG:AddButton({ Text = 'Low GFX', Func = lowGfx })
     PerfG:AddToggle('BG_Fov', { Text = 'FOV Changer', Default = false })
     PerfG:AddSlider('BG_FovValue', { Text = 'FOV', Default = 90, Min = 30, Max = 120, Rounding = 0 })
@@ -1716,7 +2933,7 @@ local GPO_PART_PLUS = (function()
         Callback = function() if on('BG_FpsUnlock') then applyFpsCap() end end })
     PerfG:AddToggle('BG_AntiAfk', { Text = 'Anti-AFK', Default = false, Callback = applyAntiAfk })
 
-    local SrvG = Tab:AddRightGroupbox('Servers')
+    local SrvG = C.ui.servers
     SrvG:AddSlider('BG_ServerMax', { Text = 'Max Players', Default = 5, Min = 0, Max = 30, Rounding = 0 })
     SrvG:AddSlider('BG_ServerPages', { Text = 'Pages To Scan', Default = 3, Min = 1, Max = 10, Rounding = 0 })
     SrvG:AddButton({ Text = 'Join Smallest Server', Func = function() findServers(true) end })
@@ -1739,1144 +2956,209 @@ local GPO_PART_PLUS = (function()
             pcall(function() t:AddKeyPicker(id .. 'Key', { Default = 'None', SyncToggleState = true, Mode = 'Toggle', Text = t.Text or id }) end)
         end
     end
+end
 
-    end -- return function
+-- ================================================================
+--  BUILDER movement: anti-stun, jump tricks, speed, fly, water walk, sprint
+-- ================================================================
+local function buildMovement(C)
+    local UIS, Options, Toggles, ui = C.UIS, C.Options, C.Toggles, C.ui
+    local G = ui.moveTools
 
-end)()
+    local T = function(id, text, default, tip) return C.T(G, id, text, default, tip) end
+    T('GAAntiStun', 'Anti-Stun')
+    T('GAInfJump', 'Infinite Jump')
+    T('GAFakeGeppo', 'Air dash on jump (client only)', false,
+        'Local velocity only, no remote. For the server-accepted version use Fly with Geppo hops, or the Mover in General Settings.')
+    G:AddSlider('GAGeppoPower', { Text = 'Air dash power', Default = 60, Min = 20, Max = 150, Rounding = 0 })
+    T('GASpeedHack', 'Speed Hack (client only)')
+    G:AddSlider('GASpeedBoost', { Text = 'Speed Boost', Default = 30, Min = 15, Max = 100, Rounding = 0 })
+    T('GAFly', 'Fly')
+    G:AddDropdown('GAFlyMode', { Text = 'Fly mode', Values = { 'Geppo hops', 'Velocity' }, Default = 1,
+        Tooltip = 'Geppo hops: W A S D and Space / Ctrl choose the direction, each hop goes through the game\'s Geppo skill remote. Velocity: sets the character velocity every frame (what the server flagged before).' })
+    G:AddSlider('GAFlySpeed', { Text = 'Velocity fly speed', Default = 70, Min = 10, Max = 250, Rounding = 0 })
+    G:AddToggle('GAFlySafe', { Text = 'Apply the limits to Velocity fly', Default = false })
+    T('GAJesus', 'Water walk (Jesus)')
 
-local GPO_PART_AUTO = (function()
-    -- ================================================================
-    --  Yazu | features/gpo_auto.lua   (Grand Piece Online, goes on the GPO tab)
-    --  Loaded AFTER features/gpo.lua (it reuses Options.GPOWeapon / GPOMinHealth when present).
-    --  Source of every path / remote below: universal dump, placeId 7465136166,
-    --  gameId 648454481, placeVersion 1662, Potassium v2.7.0. Each runtime block says
-    --  which dump script it comes from. Things the dump does not contain are listed in
-    --  GATES (bottom of the tab) and do nothing. Nothing here has been run in the game.
-    -- ================================================================
+    local function character() return C.character() end
 
-    -- >>> PURE  (no Roblox globals; tests/gpo_auto_test.py)
-    local Pure = {}
-
-    local function finite(n) return type(n) == 'number' and n == n and n > -1e9 and n < 1e9 end
-
-    function Pure.validPos(p)
-        return type(p) == 'table' and finite(p.x) and finite(p.y) and finite(p.z)
-    end
-
-    function Pure.dist(a, b)
-        local dx, dy, dz = a.x - b.x, a.y - b.y, a.z - b.z
-        return math.sqrt(dx * dx + dy * dy + dz * dz)
-    end
-
-    -- lowercase, drop apostrophes (straight and curly), spaces, underscores, dots
-    function Pure.norm(s)
-        if type(s) ~= 'string' then return '' end
-        s = s:lower():gsub("\226\128\152", ''):gsub("\226\128\153", ''):gsub("[%s_%.'`]", '')
-        return s
-    end
-
-    -- patterns: array of strings; true when the normalised name contains any normalised pattern
-    function Pure.matchesAny(name, patterns)
-        local n = Pure.norm(name)
-        if n == '' or type(patterns) ~= 'table' then return false end
-        for _, p in ipairs(patterns) do
-            local q = Pure.norm(p)
-            if q ~= '' and n:find(q, 1, true) then return true end
-        end
-        return false
-    end
-
-    function Pure.splitList(text)
-        local out = {}
-        if type(text) ~= 'string' then return out end
-        for piece in text:gmatch('[^,;\n]+') do
-            local t = piece:match('^%s*(.-)%s*$')
-            if t ~= '' then out[#out + 1] = t end
-        end
-        return out
-    end
-
-    -- "Enum.KeyCode.R" (the buttonKey attribute KeySetup writes) -> "R"
-    function Pure.parseKeyAttr(attr)
-        if type(attr) ~= 'string' then return nil end
-        return attr:match('^Enum%.KeyCode%.(%w+)$')
-    end
-
-    function Pure.stepToward(cur, goal, speed, dt)
-        local d = Pure.dist(cur, goal)
-        local maxStep = speed * dt
-        if d <= maxStep or d < 1e-6 then return { x = goal.x, y = goal.y, z = goal.z }, true end
-        local k = maxStep / d
-        return { x = cur.x + (goal.x - cur.x) * k, y = cur.y + (goal.y - cur.y) * k,
-            z = cur.z + (goal.z - cur.z) * k }, false
-    end
-
-    function Pure.hoverPoint(target, height)
-        return { x = target.x, y = target.y + height, z = target.z }
-    end
-
-    -- circle in the horizontal plane around target, y up, angle in radians
-    function Pure.orbitPoint(target, radius, angle, height)
-        return { x = target.x + math.cos(angle) * radius, y = target.y + height, z = target.z + math.sin(angle) * radius }
-    end
-
-    -- unit vector in the XZ plane (look = {x=, z=}); falls back to +Z when degenerate
-    function Pure.horizontalUnit(look)
-        local x, z = look and look.x or 0, look and look.z or 1
-        local len = math.sqrt(x * x + z * z)
-        if len < 1e-4 then return { x = 0, z = 1 } end
-        return { x = x / len, z = z / len }
-    end
-
-    -- Roblox right vector for a look vector with y up is (-lz, 0, lx)
-    function Pure.attachPoint(target, look, side, dist, hip)
-        local u = Pure.horizontalUnit(look)
-        local dx, dz = 0, 0
-        if side == 'Front' then dx, dz = u.x, u.z
-        elseif side == 'Left' then dx, dz = u.z, -u.x
-        elseif side == 'Right' then dx, dz = -u.z, u.x
-        else dx, dz = -u.x, -u.z end -- 'Behind' (default)
-        return { x = target.x + dx * dist, y = target.y + hip, z = target.z + dz * dist }
-    end
-
-    function Pure.nearest(items, from)
-        local best, bestD
-        for _, it in ipairs(items) do
-            if Pure.validPos(it.pos) then
-                local d = Pure.dist(it.pos, from)
-                if not bestD or d < bestD then best, bestD = it, d end
+    -- Anti-Stun: Modules.HumanoidChecks.inspect treats any ObjectValue child of the character (except playerOwner or
+    -- one with attribute NoStun) as "stunned"; _G.allowJumpWhileStunned lets Movements jump through it.
+    -- Client-side only: whether the SERVER also stuns is unconfirmed.
+    local function antiStunTick()
+        local char = character()
+        if not char then return end
+        GG.allowJumpWhileStunned = true
+        for _, c in ipairs(char:GetChildren()) do
+            if c:IsA('ObjectValue') and c.Name ~= 'playerOwner' and c:GetAttribute('NoStun') == nil then
+                pcall(function() c:Destroy() end)
             end
         end
-        return best, bestD
     end
 
-    -- first skill in order whose ready-time has passed (readyAt[name] = os.clock value)
-    function Pure.nextReady(order, readyAt, now)
-        for _, name in ipairs(order) do
-            if (readyAt[name] or 0) <= now then return name end
-        end
-        return nil
-    end
-
-    function Pure.rejoinDue(startedAt, now, hours)
-        if type(hours) ~= 'number' or hours <= 0 then return false end
-        return now - startedAt >= hours * 3600
-    end
-
-    function Pure.counterText(label, n)
-        return string.format('%s: %d', label or 'Loops', math.floor(n or 0))
-    end
-
-    function Pure.pct(h, maxH)
-        if not finite(h) or not finite(maxH) or maxH <= 0 then return nil end
-        return math.floor(math.max(0, math.min(1, h / maxH)) * 100 + 0.5)
-    end
-
-    function Pure.nextIndex(i, n)
-        if n < 1 then return 0 end
-        return (i % n) + 1
-    end
-
-    -- arrive above a compass point
-    function Pure.arrivalPoint(p, lift) return { x = p.x, y = p.y + lift, z = p.z } end
-    -- <<< PURE
-
-    return function(State, Tabs, Services, Library)
-        local Players = Services.Players
-        local RunService = Services.RunService
-        local ReplicatedStorage = Services.ReplicatedStorage
-        local UserInputService = Services.UserInputService
-        local LocalPlayer = Services.LocalPlayer
-        local VirtualInputManager = game:GetService('VirtualInputManager')
-        local TeleportService = game:GetService('TeleportService')
-        local Options, Toggles = getgenv().Options, getgenv().Toggles
-
-        if not Tabs.GPO then return end
-
-        -- ============================================================
-        --  CONFIG: every build-dependent value, with where it came from.
-        --  kind: runtime path / attribute / remote name (not a memory address).
-        -- ============================================================
-        local CFG = {
-            BUILD = { placeId = 7465136166, gameId = 648454481, placeVersion = 1662 },
-            -- ReplicatedStorage.Replication.Bosses: ObjectValue.Value = boss Humanoid (gpo_plus.lua L177, dump tree).
-            BOSS_FOLDER = { 'Replication', 'Bosses' },
-            -- Boss MODEL names are UNCONFIRMED: the dump had no boss spawned. Defaults are substring
-            -- patterns (case, apostrophes, spaces ignored). "Jozu" has no dump hits; "Juzo" appears
-            -- in the dump as a Bounty Poster tool name, so both are tried.
-            BAAL_PATTERNS = { "Ba'al", 'Baal' },
-            JOZU_PATTERNS = { 'Jozu', 'Juzo', 'Diamondback' },
-            -- Factory quests "Help Warren" / "Help Admiral Jackson": TargetNPC "Scientist" / "Law"
-            -- (Scripts.Handles.QuestHandle L597-L608, QuestTracker L735-L765).
-            FACTORY_PATTERNS = { 'Scientist', 'Law' },
-            -- workspace.BountyCharacters: hunted characters (gpo_plus.lua L183). Boss names UNCONFIRMED.
-            BOUNTY_BOSS_DEFAULT = 'Ghost Princess, Ryuma',
-            -- Cyborg skills: names, cooldowns and charge keys from SkillCallbacks.FistStyles.Cyborg
-            -- and Modules.Skills (live Skills.GetM(name).cd is preferred when the module requires).
-            -- fallbackKey is the Enum.KeyCode the callback passes to ChargeSkill, used only when the
-            -- Keys GUI has no button for the skill.
-            SKILLS = {
-                ['Machine Gun Blows'] = { cd = 20, hold = 0.06, method = 'MachineGunBlows' },
-                ['Laser Pulsar'] = { cd = 14, hold = 1.2, fallbackKey = 'R', method = 'LaserPulsar' },
-                ['Missle Shower'] = { cd = 19, hold = 1.2, fallbackKey = 'X', method = 'MissleShower' },
-                ['Self Repair'] = { cd = 25, hold = 1.5, fallbackKey = 'Z', method = 'SelfRepair' },
-            },
-            STYLE = 'Cyborg', -- key in SkillCallbacks.Skills (module name under ReplicatedStorage.SkillCallbacks.FistStyles)
-            SKILL_ORDER = { 'Machine Gun Blows', 'Laser Pulsar', 'Missle Shower', 'Self Repair' },
-            -- PlayerGui.Keys.Frame.<skill>:GetAttribute('buttonKey') = "Enum.KeyCode.X" (ClientMain.KeySetup L274)
-            KEYS_GUI = 'Keys',
-            -- Events.FruitStorage:InvokeServer(true) with a Tool that has a "FruitEater" child (Guis.Core.StoreFruit L51-L90)
-            FRUIT_REMOTE = 'FruitStorage',
-            FRUIT_MARKER = 'FruitEater',
-            -- ReplicatedStorage.CompassGuider Vector3Values (tree dump, 20 entries incl. Traveling Merchant, Colosseum of Arc)
-            COMPASS = 'CompassGuider',
-            MERCHANT_COMPASS = 'Traveling Merchant',
-            MERCHANT_REMOTE = 'TravelingMerchentRemote', -- game's own spelling; InvokeServer('OpenShop')
-            -- own queue_on_teleport reload: same repo the hub's main.lua loads from
-            HUB_URL = 'https://raw.githubusercontent.com/yahzuu/Yazu/main/main.lua',
-        }
-
-        local status = 'idle'
-        local conns = {}
-        local created = {} -- toggle ids this file made (for keybinds)
-
-        local function notify(msg) pcall(function() Library:Notify('[GPO+] ' .. msg, 4) end) end
-        local function setStatus(s) status = s end
-        local function toPos(v) return { x = v.X, y = v.Y, z = v.Z } end
-        local function toV3(p) return Vector3.new(p.x, p.y, p.z) end
-
-        -- ============================================================
-        --  character / world helpers
-        -- ============================================================
-        local function character() return LocalPlayer.Character end
-        local function root()
-            local c = character()
-            return c and c:FindFirstChild('HumanoidRootPart')
-        end
-        local function humanoid()
-            local c = character()
-            return c and c:FindFirstChildOfClass('Humanoid')
-        end
-        local function rootOf(m) return m and (m:FindFirstChild('HumanoidRootPart') or m.PrimaryPart) end
-        local function npcFolder() return workspace:FindFirstChild('NPCs') end
-
-        local function placeAt(pos, lookAt)
-            local hrp = root()
-            if not hrp or not Pure.validPos(pos) then return false end
-            local p = toV3(pos)
-            hrp.CFrame = (lookAt and Pure.validPos(lookAt)) and CFrame.lookAt(p, toV3(lookAt)) or CFrame.new(p)
-            hrp.AssemblyLinearVelocity = Vector3.zero
-            hrp.AssemblyAngularVelocity = Vector3.zero
-            return true
-        end
-
-        local function glideTo(goal, alive, speed, timeout)
-            local t0 = os.clock()
-            while alive() do
-                local hrp = root()
-                if not hrp then return false end
-                local dt = RunService.Heartbeat:Wait()
-                local nextPos, arrived = GPOSafe.step(toPos(hrp.Position), goal, speed, dt)
-                if not placeAt(nextPos, { x = goal.x, y = nextPos.y, z = goal.z }) then return false end
-                if arrived then return true end
-                if timeout and os.clock() - t0 > timeout then return false end
-            end
-            return false
-        end
-
-        local function pauseReason()
-            local hum = humanoid()
-            if not hum or hum.Health <= 0 then return 'dead / no character' end
-            local minHp = Options.GPOMinHealth and Options.GPOMinHealth.Value or 0
-            if hum.MaxHealth > 0 and hum.Health / hum.MaxHealth * 100 < minHp then return 'health below limit' end
-            return nil
-        end
-
-        local function equipWeapon()
-            local hum, char = humanoid(), character()
-            if not hum or not char then return false end
-            if char:FindFirstChildWhichIsA('Tool') then return true end
-            local bp = LocalPlayer:FindFirstChildOfClass('Backpack')
-            if not bp then return false end
-            local want = Options.GPOWeapon and Options.GPOWeapon.Value
-            local tool = want and want ~= '' and bp:FindFirstChild(want) or bp:FindFirstChildWhichIsA('Tool')
-            if tool then pcall(function() hum:EquipTool(tool) end) end
-            return char:FindFirstChildWhichIsA('Tool') ~= nil
-        end
-
-        local function click() GPOInput.click() end
-
-        local function aimAt(p)
+    local lastDash = 0
+    C.conns[#C.conns + 1] = UIS.JumpRequest:Connect(function()
+        local hum, hrp = C.humanoid(), C.root()
+        if not hum or not hrp or hum.Health <= 0 then return end
+        local airborne = hum.FloorMaterial == Enum.Material.Air
+        if Toggles.GAInfJump.Value and airborne then
+            hum:ChangeState(Enum.HumanoidStateType.Jumping)
+        elseif Toggles.GAFakeGeppo.Value and airborne and os.clock() - lastDash > 0.45 then
+            lastDash = os.clock()
             local cam = workspace.CurrentCamera
-            if not cam or not Pure.validPos(p) then return end
-            local v = toV3(p)
-            cam.CFrame = CFrame.lookAt(cam.CFrame.Position, v)
-            local sp, onScreen = cam:WorldToViewportPoint(v)
-            if onScreen then GPOInput.warp(sp.X, sp.Y) end
+            local dir = hum.MoveDirection.Magnitude > 0.1 and hum.MoveDirection or (cam and cam.CFrame.LookVector * Vector3.new(1, 0, 1)) or Vector3.zero
+            local p = Options.GAGeppoPower.Value
+            local vy = GPOSafe.on() and math.min(p * 0.9, GPOSafe.maxVy()) or p * 0.9
+            hrp.AssemblyLinearVelocity = Vector3.new(dir.X * p, vy, dir.Z * p)
         end
+    end)
 
-        local function pressKey(name, hold) return GPOInput.key(name, hold) end
-
-        -- ============================================================
-        --  bosses and mobs
-        -- ============================================================
-        local function bossFolder()
-            local node = ReplicatedStorage
-            for _, n in ipairs(CFG.BOSS_FOLDER) do
-                node = node and node:FindFirstChild(n)
-            end
-            return node
+    -- Water walk. The sea is not Terrain water: SwimClientV2 puts you in the water when HumanoidRootPart.Y + 1 <
+    -- _G.getWavePosition(position). So an invisible platform sits exactly at the wave height under you and you are
+    -- lifted to standing height (bounded vertical speed). Unconfirmed in game.
+    local jesusPart
+    local function jesusOff()
+        if jesusPart then pcall(function() jesusPart:Destroy() end) jesusPart = nil end
+    end
+    local function jesusTick(dt)
+        local hrp, hum = C.root(), C.humanoid()
+        if not hrp or not hum then return end
+        local pos = C.toPos(hrp.Position)
+        local wave = GPOSafe.wave(pos)
+        if not wave then return jesusOff() end
+        local floorY, kind = GPOSafe.floorY(pos)
+        if kind == 'ground' and floorY and floorY >= wave - 1.5 then return jesusOff() end -- on an island or ship
+        local stand = hum.HipHeight + hrp.Size.Y / 2
+        if pos.y > wave + stand + 8 then return jesusOff() end -- high in the air
+        if not jesusPart then
+            jesusPart = Instance.new('Part')
+            jesusPart.Name = 'GAWaterWalk'
+            jesusPart.Size = Vector3.new(18, 1, 18)
+            jesusPart.Anchored = true
+            jesusPart.Transparency = 1
+            jesusPart.Parent = workspace
         end
-
-        -- same filter as gpo_plus.lua liveBosses (BossHPs L1135 in the game)
-        local function liveBosses()
-            local out, npcs = {}, npcFolder()
-            local folder = bossFolder()
-            for _, ov in ipairs(folder and folder:GetChildren() or {}) do
-                local hum = ov:IsA('ObjectValue') and ov.Value
-                local model = hum and hum.Parent
-                if hum and model and model.Parent == npcs and hum:GetAttribute('notNPC') == nil
-                    and model:GetAttribute('BossHPInactive') ~= true and hum.Health > 0 then
-                    local r = rootOf(model)
-                    if r then out[#out + 1] = { model = model, hum = hum, name = model.Name, pos = toPos(r.Position) } end
-                end
-            end
-            return out
-        end
-
-        local function liveMobs(patterns)
-            local out, folder = {}, npcFolder()
-            if not folder then return out end
-            for _, d in ipairs(folder:GetDescendants()) do
-                if d:IsA('Humanoid') and d.Health > 0 then
-                    local model = d.Parent
-                    local r = model and rootOf(model)
-                    if r and (not patterns or Pure.matchesAny(model.Name, patterns)) then
-                        out[#out + 1] = { model = model, hum = d, name = model.Name, pos = toPos(r.Position) }
-                    end
-                end
-            end
-            return out
-        end
-
-        local function nearestOf(list)
-            local hrp = root()
-            if not hrp then return nil end
-            return (Pure.nearest(list, toPos(hrp.Position)))
-        end
-
-        -- ============================================================
-        --  loop counter (on-screen)
-        -- ============================================================
-        local counter = { n = 0, label = 'Loops', gui = nil, text = nil }
-        local function counterParent()
-            if type(gethui) == 'function' then
-                local ok, h = pcall(gethui)
-                if ok and h then return h end
-            end
-            return game:GetService('CoreGui')
-        end
-        local function refreshCounter()
-            if counter.text then counter.text.Text = Pure.counterText(counter.label, counter.n) end
-        end
-        local function showCounter(on)
-            if on and not counter.gui then
-                local gui = Instance.new('ScreenGui')
-                gui.Name = 'GALoopCounter'
-                gui.ResetOnSpawn = false
-                local t = Instance.new('TextLabel')
-                t.Size = UDim2.new(0, 190, 0, 30)
-                t.Position = UDim2.new(0.5, -95, 0, 8)
-                t.BackgroundColor3 = Color3.fromRGB(25, 20, 35)
-                t.BackgroundTransparency = 0.25
-                t.TextColor3 = Color3.fromRGB(255, 160, 220)
-                t.Font = Enum.Font.GothamBold
-                t.TextSize = 16
-                t.Parent = gui
-                gui.Parent = counterParent()
-                counter.gui, counter.text = gui, t
-                refreshCounter()
-            elseif not on and counter.gui then
-                pcall(function() counter.gui:Destroy() end)
-                counter.gui, counter.text = nil, nil
-            end
-        end
-        local function bump(label)
-            counter.n = counter.n + 1
-            counter.label = label or counter.label
-            refreshCounter()
-        end
-
-        -- ============================================================
-        --  skills (Cyborg): presses the game's own bound key, so cooldown / stamina checks stay the game's
-        -- ============================================================
-        local SkillsModule
-        pcall(function() SkillsModule = require(ReplicatedStorage.Modules.Skills) end)
-
-        local function skillCooldown(name)
-            local ok, m = pcall(function() return SkillsModule and SkillsModule.GetM(name) end)
-            if ok and type(m) == 'table' and type(m.cd) == 'number' then return m.cd end
-            return CFG.SKILLS[name] and CFG.SKILLS[name].cd or 15
-        end
-
-        local function skillKey(name)
-            local gui = LocalPlayer:FindFirstChild('PlayerGui')
-            gui = gui and gui:FindFirstChild(CFG.KEYS_GUI)
-            local frame = gui and gui:FindFirstChild('Frame')
-            local btn = frame and frame:FindFirstChild(name)
-            local key = btn and Pure.parseKeyAttr(btn:GetAttribute('buttonKey'))
-            return key or (CFG.SKILLS[name] and CFG.SKILLS[name].fallbackKey)
-        end
-
-        local readyAt = {}
-        local function chosenSkills()
-            local out = {}
-            for _, n in ipairs(CFG.SKILL_ORDER) do
-                if Options.GASkillPick and Options.GASkillPick.Value and Options.GASkillPick.Value[n] then out[#out + 1] = n end
-            end
-            return out
-        end
-
-        -- returns true when a key was pressed
-        local function castNextSkill(targetPos)
-            if type(GG.canuse) == 'boolean' and GG.canuse == false then return false end
-            local order = chosenSkills()
-            local now = os.clock()
-            local name = Pure.nextReady(order, readyAt, now)
-            if not name then return false end
-            if type(GG.StamCheck) == 'function' then
-                local ok, enough = pcall(GG.StamCheck, name)
-                if ok and enough == false then return false end
-            end
-            if targetPos then aimAt(targetPos) end
-            -- Direct path (no input needed): Backpack.SkillCallbacks.Skills.Cyborg is the live callbacks object the game
-            -- builds for your style; Cyborg.lua defines :LaserPulsar / :MissleShower / ... on it. Charge skills end when
-            -- Input:Fire(Key) runs (the game fires it on key release), so we fire it after the hold time.
-            local SC = GPOInput.backpackModule('SkillCallbacks')
-            local inst = SC and SC.Skills and SC.Skills[CFG.STYLE]
-            local def = CFG.SKILLS[name]
-            if inst and def.method and type(inst[def.method]) == 'function' then
-                readyAt[name] = now + skillCooldown(name) + 0.5
-                task.spawn(function() pcall(inst[def.method], inst, nil) end)
-                if def.fallbackKey and type(inst.FireInput) == 'function' then
-                    task.delay(def.hold, function() pcall(inst.FireInput, inst, Enum.KeyCode[def.fallbackKey]) end)
-                end
-                return true
-            end
-            local key = skillKey(name)
-            if not key or not GPOInput.active() then
-                readyAt[name] = now + 5 -- no callbacks object and no usable key; retry later
-                return false
-            end
-            readyAt[name] = now + skillCooldown(name) + 0.5
-            pressKey(key, def.hold)
-            return true
-        end
-
-        -- ============================================================
-        --  generic fight (hover / orbit / attach), shared by every farm
-        -- ============================================================
-        local function fightModel(target, alive, o)
-            local fighting = true
-            local function on() return fighting and alive() end
-            local function tpos()
-                local r = rootOf(target.model)
-                return r and toPos(r.Position)
-            end
-            if o.m1 then
-                task.spawn(function()
-                    while on() do
-                        local tp = tpos()
-                        local hrp = root()
-                        if tp and hrp and equipWeapon() and Pure.dist(tp, toPos(hrp.Position)) <= o.m1Range then
-                            if o.aim then aimAt(tp) end
-                            click()
-                        end
-                        task.wait(0.22 + math.random() * 0.1)
-                    end
-                end)
-            end
-            if o.skills then
-                task.spawn(function()
-                    while on() do
-                        local tp = tpos()
-                        if tp and equipWeapon() then castNextSkill(tp) end
-                        task.wait(0.25)
-                    end
-                end)
-            end
-            local angle = 0
-            local killed = false
-            while alive() do
-                if not target.model.Parent or target.hum.Health <= 0 then killed = true break end
-                local reason = pauseReason()
-                if reason then setStatus('paused: ' .. reason) task.wait(0.5) break end
-                local hrp, tr = root(), rootOf(target.model)
-                if not hrp or not tr then break end
-                local dt = RunService.Heartbeat:Wait()
-                local tp = toPos(tr.Position)
-                local goal
-                if o.mode == 'orbit' then
-                    angle = angle + o.orbitSpeed * dt
-                    goal = Pure.orbitPoint(tp, o.radius, angle, o.height)
-                elseif o.mode == 'attach' then
-                    goal = Pure.attachPoint(tp, { x = tr.CFrame.LookVector.X, z = tr.CFrame.LookVector.Z }, o.side, o.distance, o.hip)
-                else
-                    goal = Pure.hoverPoint(tp, o.height)
-                end
-                local nextPos = GPOSafe.step(toPos(hrp.Position), goal, o.speed, dt)
-                placeAt(nextPos, { x = tp.x, y = nextPos.y, z = tp.z })
-                local pct = Pure.pct(target.hum.Health, target.hum.MaxHealth)
-                setStatus((o.label or 'fighting ') .. target.name .. (pct and (' ' .. pct .. '%') or ''))
-            end
-            fighting = false
-            return killed
-        end
-
-        local function fightOptions(extra)
-            local o = {
-                speed = Options.GASpeed.Value,
-                height = Options.GAHoverHeight.Value,
-                radius = Options.GAOrbitRadius.Value,
-                orbitSpeed = Options.GAOrbitSpeed.Value,
-                mode = 'hover',
-                m1 = Options.GAAttack.Value == 'M1' or Options.GAAttack.Value == 'M1 + Skills',
-                skills = Options.GAAttack.Value == 'Skills' or Options.GAAttack.Value == 'M1 + Skills',
-                m1Range = 14,
-                aim = true,
-            }
-            for k, v in pairs(extra or {}) do o[k] = v end
-            return o
-        end
-
-        -- ============================================================
-        --  UI
-        -- ============================================================
-        local Tab = Tabs.GPO
-        local Boss = Tab:AddLeftGroupbox('Bosses')
-        local Farm = Tab:AddLeftGroupbox('Farms')
-        local Skill = Tab:AddLeftGroupbox('Auto Skills')
-        local Travel = Tab:AddRightGroupbox('Travel')
-        local Move = Tab:AddRightGroupbox('Movement')
-        local Cfg = Tab:AddRightGroupbox('Farm Settings')
-        local Gates = Tab:AddRightGroupbox('Missing data')
-
-        local function T(group, id, text, default)
-            local t = group:AddToggle(id, { Text = text, Default = default or false })
-            created[#created + 1] = id
-            return t
-        end
-
-        -- settings first (read by the farms)
-        Cfg:AddToggle('GASafeMove', { Text = 'Safe movement (stay under the alert limits)', Default = true,
-            Tooltip = 'Caps vertical speed and height above floor and never steps into terrain. Observed trigger points: 17 studs/s up, 16.7 above floor.' })
-        Cfg:AddSlider('GAMaxSpeed', { Text = 'Max move speed (studs/s)', Default = 44, Min = 20, Max = 120, Rounding = 0,
-            Tooltip = 'Observed alert: TP Check 80 / 70 against a threshold of 48.' })
-        Cfg:AddToggle('GAFlySafe', { Text = 'Apply the limits to Fly too', Default = false })
-        Cfg:AddSlider('GAMaxVy', { Text = 'Max vertical speed', Default = 14, Min = 5, Max = 17, Rounding = 0 })
-        Cfg:AddSlider('GAMaxHeight', { Text = 'Max height above floor', Default = 12, Min = 3, Max = 16, Rounding = 0 })
-        Cfg:AddToggle('GAMoveCursor', { Text = 'Move cursor to target (can lock the mouse)', Default = false,
-            Callback = function(v) GPOInput.cursorWarp = v end })
-        Cfg:AddLabel('Panic key'):AddKeyPicker('GAPanicKey', { Default = 'RightControl', NoUI = true, Mode = 'Hold', Text = 'Panic key' })
-        Cfg:AddDropdown('GAAttack', { Text = 'Attack mode', Values = { 'M1', 'Skills', 'M1 + Skills' }, Default = 3 })
-        Cfg:AddSlider('GASpeed', { Text = 'Move speed', Default = 80, Min = 20, Max = 160, Rounding = 0 })
-        Cfg:AddSlider('GAHoverHeight', { Text = 'Hover height', Default = 10, Min = 2, Max = 60, Rounding = 0,
-            Tooltip = 'M1 only reaches about 14 studs; use Skills above that.' })
-        Cfg:AddSlider('GAOrbitRadius', { Text = 'Orbit radius', Default = 14, Min = 4, Max = 60, Rounding = 0 })
-        Cfg:AddSlider('GAOrbitSpeed', { Text = 'Orbit speed (rad/s)', Default = 1.2, Min = 0.2, Max = 6, Rounding = 1 })
-        Cfg:AddToggle('GALoopCounter', { Text = 'Loop counter box', Default = true, Callback = function(v) showCounter(v) end })
-        Cfg:AddButton({ Text = 'Reset counter', Func = function() counter.n = 0 refreshCounter() end })
-        local statusLabel = Cfg:AddLabel('Status: idle', true)
-
-        -- Auto skills
-        Skill:AddDropdown('GASkillPick', { Text = 'Cyborg skills', Values = CFG.SKILL_ORDER, Multi = true,
-            Default = { ['Laser Pulsar'] = true, ['Missle Shower'] = true } })
-        T(Skill, 'GAAutoSkills', 'Auto Skills (loop)')
-        Skill:AddToggle('GASkillAim', { Text = 'Aim camera at nearest target', Default = true })
-        Skill:AddSlider('GASkillRange', { Text = 'Target range', Default = 120, Min = 20, Max = 400, Rounding = 0 })
-
-        -- Bosses
-        local bossNames = { '(press Scan)' }
-        Boss:AddDropdown('GABossPick', { Text = 'Boss (Boss Loop)', Values = bossNames, Default = 1, AllowNull = true })
-        Boss:AddButton({ Text = 'Scan live bosses', Func = function()
-            local seen, names = {}, {}
-            for _, b in ipairs(liveBosses()) do
-                if not seen[b.name] then seen[b.name] = true names[#names + 1] = b.name end
-            end
-            table.sort(names)
-            if #names == 0 then names = { '(none loaded)' } end
-            Options.GABossPick:SetValues(names)
-            notify(#names .. ' boss name(s): ' .. table.concat(names, ', '))
-        end })
-        T(Boss, 'GAAutoBaal', "Auto Ba'al family (hover)")
-        Boss:AddDropdown('GABaalMode', { Text = "Ba'al movement", Values = { 'Hover above', 'Air Orbit' }, Default = 1 })
-        Boss:AddInput('GABaalNames', { Text = "Ba'al name patterns", Default = table.concat(CFG.BAAL_PATTERNS, ', '),
-            Placeholder = "Ba'al, Baal", Tooltip = 'Substring match on the boss model name. Unconfirmed names: Scan first.' })
-        T(Boss, 'GAAutoJozu', 'Auto Jozu')
-        Boss:AddInput('GAJozuNames', { Text = 'Jozu name patterns', Default = table.concat(CFG.JOZU_PATTERNS, ', '), Placeholder = 'Jozu, Juzo, Diamondback' })
-        T(Boss, 'GABossLoop', 'Boss Loop (picked boss)')
-        Boss:AddInput('GAWaitSpot', { Text = 'Wait spot x,y,z', Default = '', Placeholder = '12,34,56' })
-        Boss:AddButton({ Text = 'Save my position as wait spot', Func = function()
-            local hrp = root()
-            if hrp then Options.GAWaitSpot:SetValue(string.format('%.1f,%.1f,%.1f', hrp.Position.X, hrp.Position.Y, hrp.Position.Z)) end
-        end })
-        T(Boss, 'GARotation', 'Rotation Boss Farm')
-        Boss:AddInput('GARotationList', { Text = 'Rotation patterns', Default = "Ba'al, Juzo, Ryuma, Ghost Princess",
-            Placeholder = 'comma separated', Tooltip = 'Tries each pattern in order; the first live boss that matches is fought.' })
-
-        -- Farms
-        T(Farm, 'GAFactory', 'Factory Autofarm (Scientist / Law)')
-        T(Farm, 'GABounty', 'Auto Bounty')
-        Farm:AddInput('GABountyBosses', { Text = 'Bounty boss names', Default = CFG.BOUNTY_BOSS_DEFAULT, Placeholder = 'comma separated' })
-        T(Farm, 'GAMerchant', 'Auto Hunt Merchant')
-        Farm:AddToggle('GAMerchantShop', { Text = 'Open shop on arrival', Default = false })
-        T(Farm, 'GAStoreFruit', 'Auto Store Fruits')
-        local mobNames = { '(press Refresh)' }
-        Farm:AddDropdown('GAMobPick', { Text = 'Auto Mob NPC', Values = mobNames, Default = 1, AllowNull = true })
-        Farm:AddButton({ Text = 'Refresh NPC list', Func = function()
-            local seen, names = {}, {}
-            for _, m in ipairs(liveMobs(nil)) do
-                if not seen[m.name] then seen[m.name] = true names[#names + 1] = m.name end
-            end
-            table.sort(names)
-            if #names == 0 then names = { '(none loaded)' } end
-            Options.GAMobPick:SetValues(names)
-        end })
-        T(Farm, 'GAAutoMob', 'Auto Mob (chase + attach)')
-        Farm:AddDropdown('GAAttachSide', { Text = 'Attach side', Values = { 'Behind', 'Front', 'Left', 'Right' }, Default = 1 })
-        Farm:AddSlider('GAAttachDist', { Text = 'Distance', Default = 4, Min = 1, Max = 20, Rounding = 0 })
-        Farm:AddSlider('GAAttachHip', { Text = 'Hip height', Default = 0, Min = -3, Max = 15, Rounding = 0 })
-        Farm:AddSlider('GAChaseSpeed', { Text = 'Chase speed', Default = 70, Min = 20, Max = 200, Rounding = 0 })
-        T(Farm, 'GAKillAuraMob', 'Kill Aura Mob')
-        Farm:AddSlider('GAAuraRange', { Text = 'Aura range', Default = 25, Min = 5, Max = 120, Rounding = 0 })
-        Farm:AddToggle('GATpBehind', { Text = 'TP Behind target', Default = false })
-        Farm:AddSlider('GABehindDist', { Text = 'Behind distance', Default = 4, Min = 1, Max = 15, Rounding = 0 })
-        Farm:AddSlider('GARetreatDist', { Text = 'Retreat distance', Default = 12, Min = 4, Max = 40, Rounding = 0 })
-        Farm:AddButton({ Text = 'Print my level route', Func = function()
-            local ok, mod = pcall(function()
-                local node = ReplicatedStorage
-                for _, n in ipairs({ 'Modules', 'Client', 'UIController', 'Guis', 'Core', 'QuestTracker', 'Recommended' }) do
-                    node = node:WaitForChild(n, 5)
-                end
-                return require(node)
-            end)
-            local sf = ReplicatedStorage:FindFirstChild('Stats' .. LocalPlayer.Name)
-            local lv = sf and sf:FindFirstChild('Stats') and sf.Stats:FindFirstChild('Level')
-            if not ok or type(mod) ~= 'table' or not mod.Routes or not lv then return notify('Route table or Level not found.') end
-            local sea = ReplicatedStorage:FindFirstChild('2ndSea') == nil and 'FirstSea' or 'SecondSea'
-            for _, e in ipairs(mod.Routes[sea] or {}) do
-                if type(e) == 'table' and type(e.LevelRequirement) == 'number' and lv.Value >= e.LevelRequirement
-                    and (e.UntilLevel == nil or lv.Value < e.UntilLevel) then
-                    print(string.format('[GPO+] %s | %s -> %s | lvl %d..%s', sea, tostring(e.QuestName), tostring(e.MobName),
-                        e.LevelRequirement, tostring(e.UntilLevel)))
-                end
-            end
-        end })
-
-        -- Travel
-        local compassNames = {}
-        do
-            local f = ReplicatedStorage:FindFirstChild(CFG.COMPASS)
-            for _, v in ipairs(f and f:GetChildren() or {}) do
-                if v:IsA('Vector3Value') and v.Name ~= CFG.MERCHANT_COMPASS then compassNames[#compassNames + 1] = v.Name end
-            end
-            table.sort(compassNames)
-        end
-        Travel:AddDropdown('GAIsland', { Text = 'Island', Values = compassNames, Default = nil, AllowNull = true })
-        Travel:AddSlider('GAIslandLift', { Text = 'Arrive height above point', Default = 8, Min = 2, Max = 16, Rounding = 0 })
-        Travel:AddSlider('GAIslandSpeed', { Text = 'Travel speed', Default = 120, Min = 20, Max = 300, Rounding = 0 })
-        local travelGen = 0
-        Travel:AddButton({ Text = 'Travel to island', Func = function()
-            local f = ReplicatedStorage:FindFirstChild(CFG.COMPASS)
-            local v = f and Options.GAIsland.Value and f:FindFirstChild(Options.GAIsland.Value)
-            if not v then return notify('Pick an island first.') end
-            travelGen = travelGen + 1
-            local mine = travelGen
-            task.spawn(function()
-                setStatus('travelling to ' .. v.Name)
-                local ok = glideTo(Pure.arrivalPoint(toPos(v.Value), Options.GAIslandLift.Value),
-                    function() return travelGen == mine end, Options.GAIslandSpeed.Value, 300)
-                setStatus(ok and ('arrived at ' .. v.Name) or 'travel stopped')
-            end)
-        end })
-        Travel:AddButton({ Text = 'Cancel travel', Func = function() travelGen = travelGen + 1 setStatus('travel cancelled') end })
-        T(Travel, 'GARejoin', 'Rejoin after timer')
-        Travel:AddSlider('GARejoinHours', { Text = 'Hours (1 = one hour)', Default = 1, Min = 1, Max = 12, Rounding = 0 })
-        Travel:AddToggle('GARejoinReload', { Text = 'Reload hub after rejoin', Default = true })
-
-        -- Missing data (visible gates)
-        for _, text in ipairs({
-            "Auto Kraken (Shocker mode): no Kraken boss, shock remote or Shocker data in the dump. Needs a remote-spy log while you do it.",
-            'Auto Candy / Auto Buy / Buy All: only Inventory.Halloween26Candy exists in the dump. No collect or shop remote.',
-            'Kill Aura (gun) with Shot Delay / Auto Reload / Prediction: Events.GunManager argument layout is not in the dump.',
-            'Sea Events: Mega Farm, BuyBaleia, Shark: zero hits in the dump.',
-            'Stack Mega ACC Anchor / ACC Kill: needs the sea-event remotes above plus ship control.',
-            'Boat speed / movement: ship physics are server-side (ShipEvents, shipSit); no client value to adjust.',
-            'No Stun Dash: Dash only checks _G.check.inspect; covered by Anti-Stun below, not separately.',
-        }) do Gates:AddLabel(text, true) end
-
-        -- Movement
-        T(Move, 'GAAntiStun', 'Anti-Stun')
-        T(Move, 'GAInfJump', 'Infinite Jump')
-        T(Move, 'GAFakeGeppo', 'Fake Geppo (air dash on jump)')
-        Move:AddSlider('GAGeppoPower', { Text = 'Geppo power', Default = 60, Min = 20, Max = 150, Rounding = 0 })
-        T(Move, 'GASpeedHack', 'Speed Hack')
-        Move:AddSlider('GASpeedBoost', { Text = 'Speed Boost', Default = 30, Min = 15, Max = 100, Rounding = 0 })
-        T(Move, 'GAFly', 'Fly')
-        Move:AddSlider('GAFlySpeed', { Text = 'Fly speed', Default = 70, Min = 10, Max = 250, Rounding = 0 })
-        T(Move, 'GAJesus', 'Jesus Mode (walk on water)')
-
-        -- ============================================================
-        --  job runner
-        -- ============================================================
-        local jobs = {}
-        -- movement-owning farms: only one at a time (also switches off gpo.lua's own farms)
-        local EXCLUSIVE = { 'GAAutoBaal', 'GAAutoJozu', 'GABossLoop', 'GARotation', 'GAFactory', 'GABounty',
-            'GAMerchant', 'GAAutoMob', 'GAKillAuraMob', 'GPOAutoLevel', 'GPOTargetFarm' }
-
-        local function job(id, body, exclusive)
-            jobs[id] = 0
-            Toggles[id]:OnChanged(function()
-                jobs[id] = jobs[id] + 1
-                local mine = jobs[id]
-                if Toggles[id].Value then
-                    if exclusive then
-                        for _, other in ipairs(EXCLUSIVE) do
-                            if other ~= id and Toggles[other] and Toggles[other].Value then Toggles[other]:SetValue(false) end
-                        end
-                    end
-                    task.spawn(function()
-                        body(function() return jobs[id] == mine and Toggles[id].Value end)
-                        if jobs[id] == mine then setStatus('idle') end
-                    end)
-                end
-            end)
-        end
-
-        local function waitSpot()
-            local x, y, z = tostring(Options.GAWaitSpot.Value or ''):match('^%s*(-?[%d%.]+)%s*,%s*(-?[%d%.]+)%s*,%s*(-?[%d%.]+)%s*$')
-            x, y, z = tonumber(x), tonumber(y), tonumber(z)
-            if x and y and z then return { x = x, y = y, z = z } end
-            return nil
-        end
-
-        -- ---------- bosses ----------
-        local function bossLoop(alive, getPatterns, label, mode)
-            while alive() do
-                local reason = pauseReason()
-                if reason then setStatus('paused: ' .. reason) task.wait(1)
-                else
-                    local patterns = getPatterns()
-                    local matches = {}
-                    for _, b in ipairs(liveBosses()) do
-                        if Pure.matchesAny(b.name, patterns) then matches[#matches + 1] = b end
-                    end
-                    local target = nearestOf(matches)
-                    if target then
-                        local o = fightOptions({ mode = mode and mode() or 'hover', label = label .. ': ' })
-                        if fightModel(target, alive, o) then bump(label) end
-                    else
-                        local spot = waitSpot()
-                        if spot and Toggles.GABossLoop.Value then
-                            setStatus('waiting at spot for ' .. label)
-                            glideTo(spot, alive, Options.GASpeed.Value, 60)
-                        else
-                            setStatus('no live ' .. label .. ' (names unconfirmed: Scan live bosses)')
-                        end
-                        task.wait(1.5)
-                    end
-                end
-            end
-        end
-
-        job('GAAutoBaal', function(alive)
-            bossLoop(alive, function() return Pure.splitList(Options.GABaalNames.Value) end, "Ba'al",
-                function() return Options.GABaalMode.Value == 'Air Orbit' and 'orbit' or 'hover' end)
-        end, true)
-        job('GAAutoJozu', function(alive)
-            bossLoop(alive, function() return Pure.splitList(Options.GAJozuNames.Value) end, 'Jozu')
-        end, true)
-        job('GABossLoop', function(alive)
-            bossLoop(alive, function()
-                local v = Options.GABossPick.Value
-                return (v and v:sub(1, 1) ~= '(') and { v } or {}
-            end, 'Boss Loop')
-        end, true)
-        job('GARotation', function(alive)
-            local idx = 0
-            while alive() do
-                local list = Pure.splitList(Options.GARotationList.Value)
-                if #list == 0 then setStatus('rotation list is empty') task.wait(1)
-                else
-                    idx = Pure.nextIndex(idx, #list)
-                    local target
-                    for step = 0, #list - 1 do
-                        local pat = list[((idx - 1 + step) % #list) + 1]
-                        local matches = {}
-                        for _, b in ipairs(liveBosses()) do
-                            if Pure.matchesAny(b.name, { pat }) then matches[#matches + 1] = b end
-                        end
-                        target = nearestOf(matches)
-                        if target then idx = ((idx - 1 + step) % #list) + 1 break end
-                    end
-                    if target then
-                        if fightModel(target, alive, fightOptions({ label = 'Rotation: ' })) then bump('Rotation') end
-                    else
-                        setStatus('rotation: none of the listed bosses is live')
-                        task.wait(2)
-                    end
-                end
-            end
-        end, true)
-
-        -- ---------- factory ----------
-        job('GAFactory', function(alive)
-            while alive() do
-                local reason = pauseReason()
-                if reason then setStatus('paused: ' .. reason) task.wait(1)
-                else
-                    local target = nearestOf(liveMobs(CFG.FACTORY_PATTERNS))
-                    if target then
-                        -- melee farm: beside the target, M1 only
-                        local o = fightOptions({ mode = 'attach', side = 'Behind', distance = 3, hip = 1, m1 = true, skills = false,
-                            m1Range = 10, label = 'Factory: ' })
-                        if fightModel(target, alive, o) then bump('Factory') end
-                    else
-                        setStatus('no Scientist / Law loaded (enter the Factory when it opens)')
-                        task.wait(2)
-                    end
-                end
-            end
-        end, true)
-
-        -- ---------- bounty ----------
-        job('GABounty', function(alive)
-            while alive() do
-                local reason = pauseReason()
-                if reason then setStatus('paused: ' .. reason) task.wait(1)
-                else
-                    local list = {}
-                    local bc = workspace:FindFirstChild('BountyCharacters')
-                    for _, m in ipairs(bc and bc:GetChildren() or {}) do
-                        local h, r = m:FindFirstChildOfClass('Humanoid'), rootOf(m)
-                        if h and r and h.Health > 0 and m ~= character() then
-                            list[#list + 1] = { model = m, hum = h, name = m.Name, pos = toPos(r.Position) }
-                        end
-                    end
-                    local named = Pure.splitList(Options.GABountyBosses.Value)
-                    for _, b in ipairs(liveBosses()) do
-                        if Pure.matchesAny(b.name, named) then list[#list + 1] = b end
-                    end
-                    local target = nearestOf(list)
-                    if target then
-                        local o = fightOptions({ label = 'Bounty: ' })
-                        if fightModel(target, alive, o) then bump('Bounty') end
-                    else
-                        setStatus('bounty: no target loaded (BountyCharacters empty, no named boss live)')
-                        task.wait(2)
-                    end
-                end
-            end
-        end, true)
-
-        -- ---------- merchant ----------
-        job('GAMerchant', function(alive)
-            local opened = false
-            while alive() do
-                local f = ReplicatedStorage:FindFirstChild(CFG.COMPASS)
-                local v = f and f:FindFirstChild(CFG.MERCHANT_COMPASS)
-                if not v then
-                    setStatus('merchant: CompassGuider entry missing') task.wait(2)
-                else
-                    local hrp = root()
-                    local mp = toPos(v.Value)
-                    if hrp and Pure.dist(toPos(hrp.Position), mp) > 18 then
-                        opened = false
-                        setStatus('chasing Traveling Merchant')
-                        glideTo(Pure.arrivalPoint(mp, 4), function() return alive() end, Options.GASpeed.Value, 12)
-                    else
-                        setStatus('at the merchant')
-                        if Toggles.GAMerchantShop.Value and not opened then
-                            local ev = ReplicatedStorage:FindFirstChild('Events')
-                            local r = ev and ev:FindFirstChild(CFG.MERCHANT_REMOTE)
-                            if r then pcall(function() r:InvokeServer('OpenShop') end) opened = true end
-                        end
-                        task.wait(1)
-                    end
-                end
-            end
-        end, true)
-
-        -- ---------- auto mob ----------
-        job('GAAutoMob', function(alive)
-            while alive() do
-                local pick = Options.GAMobPick.Value
-                if not pick or pick:sub(1, 1) == '(' then setStatus('pick an NPC first') task.wait(1)
-                else
-                    local target = nearestOf(liveMobs({ pick }))
-                    if target then
-                        local o = fightOptions({ mode = 'attach', side = Options.GAAttachSide.Value, distance = Options.GAAttachDist.Value,
-                            hip = Options.GAAttachHip.Value, speed = Options.GAChaseSpeed.Value, m1 = true,
-                            skills = Options.GAAttack.Value ~= 'M1', m1Range = 14, label = 'Mob: ' })
-                        if fightModel(target, alive, o) then bump('Mobs') end
-                    else
-                        setStatus('no live ' .. pick .. ' loaded') task.wait(1.5)
-                    end
-                end
-            end
-        end, true)
-
-        -- ---------- kill aura (mobs) ----------
-        job('GAKillAuraMob', function(alive)
-            local retreat = false
-            while alive() do
-                local reason = pauseReason()
-                local hrp = root()
-                if reason or not hrp then task.wait(0.5)
-                else
-                    local inRange = {}
-                    for _, m in ipairs(liveMobs(nil)) do
-                        if Pure.dist(m.pos, toPos(hrp.Position)) <= Options.GAAuraRange.Value then inRange[#inRange + 1] = m end
-                    end
-                    local target = nearestOf(inRange)
-                    if target and equipWeapon() then
-                        local tr = rootOf(target.model)
-                        if tr then
-                            if Toggles.GATpBehind.Value then
-                                local look = { x = tr.CFrame.LookVector.X, z = tr.CFrame.LookVector.Z }
-                                local d = retreat and Options.GARetreatDist.Value or Options.GABehindDist.Value
-                                placeAt(Pure.attachPoint(toPos(tr.Position), look, 'Behind', d, 0), toPos(tr.Position))
-                                retreat = not retreat
-                            end
-                            aimAt(toPos(tr.Position))
-                            click()
-                            setStatus('aura: ' .. target.name)
-                        end
-                    else
-                        setStatus('aura: nothing in range')
-                    end
-                    task.wait(0.22 + math.random() * 0.1)
-                end
-            end
-        end, true)
-
-        -- ---------- auto skills (standalone loop) ----------
-        job('GAAutoSkills', function(alive)
-            while alive() do
-                local hrp = root()
-                if hrp and not pauseReason() and equipWeapon() then
-                    local near = {}
-                    for _, m in ipairs(liveMobs(nil)) do
-                        if Pure.dist(m.pos, toPos(hrp.Position)) <= Options.GASkillRange.Value then near[#near + 1] = m end
-                    end
-                    local t = nearestOf(near)
-                    castNextSkill(Toggles.GASkillAim.Value and t and t.pos or nil)
-                end
-                task.wait(0.3)
-            end
-        end, false)
-
-        -- ---------- auto store fruits ----------
-        job('GAStoreFruit', function(alive)
-            while alive() do
-                task.wait(1.5)
-                local char, hum = character(), humanoid()
-                local ev = ReplicatedStorage:FindFirstChild('Events')
-                local remote = ev and ev:FindFirstChild(CFG.FRUIT_REMOTE)
-                if char and hum and hum.Health > 0 and remote then
-                    local fruit = nil
-                    local bp = LocalPlayer:FindFirstChildOfClass('Backpack')
-                    for _, c in ipairs({ char, bp }) do
-                        for _, t in ipairs(c and c:GetChildren() or {}) do
-                            if t:IsA('Tool') and t:FindFirstChild(CFG.FRUIT_MARKER) then fruit = t break end
-                        end
-                        if fruit then break end
-                    end
-                    if fruit then
-                        if fruit.Parent ~= char then pcall(function() hum:EquipTool(fruit) end) task.wait(0.4) end
-                        local marker = fruit:FindFirstChild(CFG.FRUIT_MARKER)
-                        local busy = marker and marker:FindFirstChild('Busy')
-                        if fruit.Parent == char and not (busy and busy.Value == true) then
-                            setStatus('storing ' .. fruit.Name)
-                            pcall(function() remote:InvokeServer(true) end)
-                            task.wait(1)
-                        end
-                    end
-                end
-            end
-        end, false)
-
-        -- ---------- rejoin timer ----------
-        job('GARejoin', function(alive)
-            local started = os.clock()
-            while alive() do
-                task.wait(5)
-                if Pure.rejoinDue(started, os.clock(), Options.GARejoinHours.Value) then
-                    if Toggles.GARejoinReload.Value and type(queue_on_teleport) == 'function' then
-                        pcall(queue_on_teleport, "loadstring(game:HttpGet('" .. CFG.HUB_URL .. "'))()")
-                    end
-                    setStatus('rejoining')
-                    pcall(function() TeleportService:Teleport(game.PlaceId, LocalPlayer) end)
-                    return
-                end
-            end
-        end, false)
-
-        -- ============================================================
-        --  movement toggles
-        -- ============================================================
-        -- Anti-Stun: Modules.HumanoidChecks.inspect treats any ObjectValue child of the character
-        -- (except playerOwner or one with attribute NoStun) as "stunned"; _G.allowJumpWhileStunned
-        -- lets Movements jump through it. Client-side only: whether the SERVER also stuns is unconfirmed.
-        local function antiStunTick()
-            local char = character()
-            if not char then return end
-            GG.allowJumpWhileStunned = true
-            for _, c in ipairs(char:GetChildren()) do
-                if c:IsA('ObjectValue') and c.Name ~= 'playerOwner' and c:GetAttribute('NoStun') == nil then
-                    pcall(function() c:Destroy() end)
-                end
-            end
-        end
-
-        local lastGeppo = 0
-        conns[#conns + 1] = UserInputService.JumpRequest:Connect(function()
-            local hum, hrp = humanoid(), root()
-            if not hum or not hrp or hum.Health <= 0 then return end
-            local airborne = hum.FloorMaterial == Enum.Material.Air
-            if Toggles.GAInfJump.Value and airborne then
-                hum:ChangeState(Enum.HumanoidStateType.Jumping)
-            elseif Toggles.GAFakeGeppo.Value and airborne and os.clock() - lastGeppo > 0.45 then
-                lastGeppo = os.clock()
-                local cam = workspace.CurrentCamera
-                local dir = hum.MoveDirection.Magnitude > 0.1 and hum.MoveDirection or (cam and cam.CFrame.LookVector * Vector3.new(1, 0, 1)) or Vector3.zero
-                local p = Options.GAGeppoPower.Value
-                local vy = GPOSafe.on() and math.min(p * 0.9, GPOSafe.maxVy()) or p * 0.9
-                hrp.AssemblyLinearVelocity = Vector3.new(dir.X * p, vy, dir.Z * p)
-            end
-        end)
-
-        -- Jesus Mode. The sea is not Terrain water: SwimClientV2 puts you in the water when
-        -- HumanoidRootPart.Y + 1 < _G.getWavePosition(position). So: put an invisible platform exactly at the
-        -- wave height under you and lift you to standing height (bounded vertical speed). Unconfirmed in game.
-        local jesusPart
-        local function jesusOff()
-            if jesusPart then pcall(function() jesusPart:Destroy() end) jesusPart = nil end
-        end
-        local function jesusTick(dt)
-            local hrp, hum = root(), humanoid()
-            if not hrp or not hum then return end
-            local pos = toPos(hrp.Position)
-            local wave = GPOSafe.wave(pos)
-            if not wave then return jesusOff() end
-            local floorY, kind = GPOSafe.floorY(pos)
-            if kind == 'ground' and floorY and floorY >= wave - 1.5 then return jesusOff() end -- on an island or ship
-            local stand = hum.HipHeight + hrp.Size.Y / 2
-            if pos.y > wave + stand + 8 then return jesusOff() end -- high in the air
-            if not jesusPart then
-                jesusPart = Instance.new('Part')
-                jesusPart.Name = 'GAWaterWalk'
-                jesusPart.Size = Vector3.new(18, 1, 18)
-                jesusPart.Anchored = true
-                jesusPart.Transparency = 1
-                jesusPart.Parent = workspace
-            end
-            jesusPart.CanCollide = true
-            jesusPart.CFrame = CFrame.new(pos.x, wave - 0.5, pos.z)
-            local w = SharedPure.waterStand(wave, pos.y, stand)
-            if w.swimming or w.lift > 0.3 then
-                local step = math.min(w.lift, (GPOSafe.on() and GPOSafe.maxVy() or 40) * dt)
-                hrp.CFrame = hrp.CFrame + Vector3.new(0, step, 0)
-                local v = hrp.AssemblyLinearVelocity
-                hrp.AssemblyLinearVelocity = Vector3.new(v.X, 0, v.Z)
-            end
-        end
-
-        local function flyTick(dt)
-            local hrp, hum = root(), humanoid()
-            local cam = workspace.CurrentCamera
-            if not hrp or not hum or not cam then return end
-            local d = Vector3.zero
-            local function down(k) return UserInputService:IsKeyDown(k) end
-            if down(Enum.KeyCode.W) then d = d + cam.CFrame.LookVector end
-            if down(Enum.KeyCode.S) then d = d - cam.CFrame.LookVector end
-            if down(Enum.KeyCode.D) then d = d + cam.CFrame.RightVector end
-            if down(Enum.KeyCode.A) then d = d - cam.CFrame.RightVector end
-            if down(Enum.KeyCode.Space) then d = d + Vector3.yAxis end
-            if down(Enum.KeyCode.LeftControl) then d = d - Vector3.yAxis end
-            local v = d.Magnitude > 0 and d.Unit * Options.GAFlySpeed.Value or Vector3.zero
-            if GPOSafe.on() and Toggles.GAFlySafe.Value then
-                local vy = math.clamp(v.Y, -GPOSafe.maxVy() * 2.5, GPOSafe.maxVy())
-                local floorY = GPOSafe.floorY({ x = hrp.Position.X, y = hrp.Position.Y, z = hrp.Position.Z })
-                if floorY and hrp.Position.Y > floorY + GPOSafe.maxHeight() and vy > 0 then vy = 0 end
-                v = Vector3.new(v.X, vy, v.Z)
-            end
-            hrp.AssemblyLinearVelocity = v
-        end
-
-        local shownStatus = ''
-        conns[#conns + 1] = RunService.Heartbeat:Connect(function(dt)
-            if Toggles.GAAntiStun.Value then antiStunTick() end
-            if Toggles.GASpeedHack.Value and not Toggles.GAFly.Value then
-                local hrp, hum = root(), humanoid()
-                if hrp and hum and hum.MoveDirection.Magnitude > 0.1 then
-                    hrp.CFrame = hrp.CFrame + hum.MoveDirection * (Options.GASpeedBoost.Value * dt)
-                end
-            end
-            if Toggles.GAFly.Value then flyTick(dt) end
-            if Toggles.GAJesus.Value then jesusTick(dt) else jesusOff() end
-            if status ~= shownStatus then
-                shownStatus = status
-                statusLabel:SetText('Status: ' .. status)
-            end
-        end)
-
-        -- panic: every GA toggle off, all glides cancelled, every synthetic key / mouse button released
-        local function panicStop()
-            travelGen = travelGen + 1
-            for _, id in ipairs(created) do
-                if Toggles[id] and Toggles[id].Value then Toggles[id]:SetValue(false) end
-            end
-            GPOInput.releaseAll()
-            setStatus('stopped')
-        end
-        Cfg:AddButton({ Text = 'GPO+ panic stop', Func = panicStop })
-        conns[#conns + 1] = UserInputService.InputBegan:Connect(function(input)
-            local k = Options.GAPanicKey and Options.GAPanicKey.Value
-            if type(k) == 'string' and k ~= 'None' and input.KeyCode.Name == k then panicStop() end
-        end)
-
-        -- keybind on every toggle made here (Linoria / Obsidian API, same as gpo_plus.lua)
-        for _, id in ipairs(created) do
-            local t = Toggles[id]
-            if t and type(t.AddKeyPicker) == 'function' then
-                pcall(function() t:AddKeyPicker(id .. 'Key', { Default = 'None', SyncToggleState = true, Mode = 'Toggle', Text = t.Text or id }) end)
-            end
-        end
-
-        showCounter(Toggles.GALoopCounter.Value)
-
-        Library:OnUnload(function()
-            travelGen = travelGen + 1
-            for k in pairs(jobs) do jobs[k] = jobs[k] + 1 end
-            for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
-            showCounter(false)
-            jesusOff()
-            GPOInput.releaseAll()
-        end)
-
-        if game.PlaceId ~= CFG.BUILD.placeId then
-            notify('PlaceId differs from the dumped build (' .. CFG.BUILD.placeId .. '). Paths unverified here.')
+        jesusPart.CanCollide = true
+        jesusPart.CFrame = CFrame.new(pos.x, wave - 0.5, pos.z)
+        local w = Pure.waterStand(wave, pos.y, stand)
+        if w.swimming or w.lift > 0.3 then
+            local step = math.min(w.lift, (GPOSafe.on() and GPOSafe.maxVy() or 40) * dt)
+            hrp.CFrame = hrp.CFrame + Vector3.new(0, step, 0)
+            local v = hrp.AssemblyLinearVelocity
+            hrp.AssemblyLinearVelocity = Vector3.new(v.X, 0, v.Z)
         end
     end
 
-end)()
+    local function flyInput()
+        local cam = workspace.CurrentCamera
+        if not cam then return Vector3.zero end
+        local d = Vector3.zero
+        local function down(k) return UIS:IsKeyDown(k) end
+        if down(Enum.KeyCode.W) then d = d + cam.CFrame.LookVector end
+        if down(Enum.KeyCode.S) then d = d - cam.CFrame.LookVector end
+        if down(Enum.KeyCode.D) then d = d + cam.CFrame.RightVector end
+        if down(Enum.KeyCode.A) then d = d - cam.CFrame.RightVector end
+        if down(Enum.KeyCode.Space) then d = d + Vector3.yAxis end
+        if down(Enum.KeyCode.LeftControl) then d = d - Vector3.yAxis end
+        return d
+    end
+
+    local function flyTick(dt)
+        local hrp, hum = C.root(), C.humanoid()
+        if not hrp or not hum then return end
+        local d = flyInput()
+        if Options.GAFlyMode.Value == 'Geppo hops' then
+            if d.Magnitude > 0 then GPOMove.hopDir(d.Unit) end
+            if not GPOMove.flying() then hrp.AssemblyLinearVelocity = Vector3.zero end -- hover between hops
+            return
+        end
+        local v = d.Magnitude > 0 and d.Unit * Options.GAFlySpeed.Value or Vector3.zero
+        if GPOSafe.on() and Toggles.GAFlySafe.Value then
+            local vy = math.clamp(v.Y, -GPOSafe.maxVy() * 2.5, GPOSafe.maxVy())
+            local floorY = GPOSafe.floorY({ x = hrp.Position.X, y = hrp.Position.Y, z = hrp.Position.Z })
+            if floorY and hrp.Position.Y > floorY + GPOSafe.maxHeight() and vy > 0 then vy = 0 end
+            v = Vector3.new(v.X, vy, v.Z)
+        end
+        hrp.AssemblyLinearVelocity = v
+    end
+
+    C.onHeartbeat(function(dt)
+        if Toggles.GAAntiStun.Value then antiStunTick() end
+        if Toggles.GASpeedHack.Value and not Toggles.GAFly.Value then
+            local hrp, hum = C.root(), C.humanoid()
+            if hrp and hum and hum.MoveDirection.Magnitude > 0.1 then
+                hrp.CFrame = hrp.CFrame + hum.MoveDirection * (Options.GASpeedBoost.Value * dt)
+            end
+        end
+        if Toggles.GAFly.Value then flyTick(dt) end
+        if Toggles.GAJesus.Value then jesusTick(dt) else jesusOff() end
+    end)
+
+    -- Sprint through the game's own Run callback (General Settings > Move)
+    Toggles.GPOSprint:OnChanged(function()
+        if not GPOMove.setSprint(Toggles.GPOSprint.Value) and Toggles.GPOSprint.Value then
+            C.notify('Run callback not found (Backpack.InputCallbacks.Callbacks.Run).')
+        end
+    end)
+
+    C.onCleanup(function()
+        jesusOff()
+        GPOMove.setSprint(false)
+    end)
+end
+
+-- ================================================================
+--  ENTRY: build everything. Each builder is wrapped so one failing cannot stop the others.
+-- ================================================================
+local GATES = {
+    'Auto Kraken (Shocker mode): no Kraken boss, shock remote or Shocker data in the dump. Needs a remote-spy log while you do it.',
+    'Auto Candy / Auto Buy / Buy All: only Inventory.Halloween26Candy exists in the dump. The merchant buy call in the Record looks like TravelingMerchentRemote:InvokeServer(<item>, <number>, <uuid>), but the number and uuid come from the shop UI, which is not in the dump.',
+    'Gun Aura prediction: no bullet speed per gun in the dump (only the fire / reload argument layout).',
+    'Sea Events: Mega Farm, BuyBaleia, Shark: zero hits in the dump.',
+    'Stack Mega ACC Anchor / ACC Kill: needs the sea-event remotes above plus ship control.',
+    'Boat speed / movement: ship physics are server-side (ShipEvents, shipSit); no client value to adjust.',
+    'No Stun Dash: Dash only checks _G.check.inspect; covered by Anti-Stun, not separately.',
+}
 
 return function(State, Tabs, Services, Library)
+    if not Tabs.GPO then return end
+    local C = {
+        State = State, Tabs = Tabs, Services = Services, Library = Library,
+        Players = Services.Players, RunService = Services.RunService, RS = Services.ReplicatedStorage,
+        UIS = Services.UserInputService, LocalPlayer = Services.LocalPlayer,
+        Options = getgenv().Options, Toggles = getgenv().Toggles, ui = {},
+    }
+
+    local ok, err = pcall(buildEngine, C)
+    if not ok then warn('[GPO] engine failed, nothing else can run: ' .. tostring(err)) return end
     for _, part in ipairs({
-        { 'base', GPO_PART_BASE }, { 'plus', GPO_PART_PLUS }, { 'auto', GPO_PART_AUTO },
+        { 'layout', buildLayout }, { 'farms', buildFarms }, { 'tools', buildTools },
+        { 'visuals', buildVisuals }, { 'movement', buildMovement },
     }) do
-        local ok, err = pcall(part[2], State, Tabs, Services, Library)
-        if not ok then warn('[GPO] part ' .. part[1] .. ' failed: ' .. tostring(err)) end
+        local okPart, errPart = pcall(part[2], C)
+        if not okPart then warn('[GPO] ' .. part[1] .. ' failed: ' .. tostring(errPart)) end
+    end
+
+    -- a keybind on every farm / tool toggle (press to flip it). The BG_ toggles got theirs in the visuals builder.
+    for _, id in ipairs(C.toggleIds) do
+        local t = C.Toggles[id]
+        if t and id:sub(1, 3) ~= 'BG_' and type(t.AddKeyPicker) == 'function' then
+            pcall(function() t:AddKeyPicker(id .. 'Key', { Default = 'None', SyncToggleState = true, Mode = 'Toggle', Text = t.Text or id }) end)
+        end
+    end
+
+    if C.ui.gates then for _, text in ipairs(GATES) do C.ui.gates:AddLabel(text, true) end end
+    C.showCounter(tog('GALoopCounter', true))
+
+    Library:OnUnload(function()
+        C.travelGen = C.travelGen + 1
+        for k in pairs(C.jobs) do C.jobs[k] = C.jobs[k] + 1 end
+        for _, c in ipairs(C.conns) do pcall(function() c:Disconnect() end) end
+        for i = #C.cleanups, 1, -1 do pcall(C.cleanups[i]) end
+        GPOInput.releaseAll()
+    end)
+
+    if game.PlaceId ~= CFG.BUILD.placeId then
+        C.notify('PlaceId differs from the dumped build (' .. CFG.BUILD.placeId .. '). Paths unverified here.')
     end
 end
