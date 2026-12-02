@@ -4122,6 +4122,32 @@ local function buildRaid(C)
         return part and part:IsA('BasePart') and C.toPos(part.Position) or nil
     end
     raid.coreStand, raid.coreAim = nil, nil
+    -- Saved points survive a rejoin or re-execute: they are written to GPO_raid_points.json in the executor workspace.
+    local POINTS_FILE = 'GPO_raid_points.json'
+    local POINT_KEYS = { 'door', 'arena', 'coreStand', 'coreAim' }
+    function raid.savePoints()
+        if type(writefile) ~= 'function' then return false end
+        local data = {}
+        for _, k in ipairs(POINT_KEYS) do
+            local pt = raid[k]
+            if pt then data[k] = { x = pt.x, y = pt.y, z = pt.z } end
+        end
+        local ok = pcall(function() writefile(POINTS_FILE, game:GetService('HttpService'):JSONEncode(data)) end)
+        if not ok then C.log('raid points: could not write ' .. POINTS_FILE) end
+        return ok
+    end
+    function raid.loadPoints()
+        if type(readfile) ~= 'function' or type(isfile) ~= 'function' then return end
+        local okF, exists = pcall(isfile, POINTS_FILE)
+        if not okF or not exists then return end
+        local ok, data = pcall(function() return game:GetService('HttpService'):JSONDecode(readfile(POINTS_FILE)) end)
+        if not ok or type(data) ~= 'table' then C.log('raid points: ' .. POINTS_FILE .. ' unreadable') return end
+        for _, k in ipairs(POINT_KEYS) do
+            local pt = data[k]
+            if type(pt) == 'table' and Pure.validPos(pt) then raid[k] = { x = pt.x, y = pt.y, z = pt.z } end
+        end
+        C.log('raid points: loaded from ' .. POINTS_FILE)
+    end
     function raid.doorPoint() return raid.door or factoryPoint('FactoryEntrence') end
     function raid.arenaPoint() return raid.arena or factoryPoint('BossSpawn') end
 
@@ -4152,6 +4178,7 @@ local function buildRaid(C)
         return true
     end
 
+    raid.loadPoints()
     g:AddDivider()
     g:AddLabel('Raid safety (Law raid)')
     g:AddToggle('GPORaidGuard', { Text = 'Raid survival', Default = false,
@@ -4162,19 +4189,19 @@ local function buildRaid(C)
         Tooltip = 'After a respawn: walks the map (pathfinding) to the door, then the arena, and farms resume. Points you saved win; otherwise Factory.FactoryEntrence and Factory.BossSpawn are used. Noclip only if there is no path.' })
     g:AddButton({ Text = 'Save door point here', Func = function()
         local hrp = C.root()
-        if hrp then raid.door = C.toPos(hrp.Position) C.notify(string.format('Door point saved: %.0f %.0f %.0f', raid.door.x, raid.door.y, raid.door.z)) C.log('raid door saved') end
+        if hrp then raid.door = C.toPos(hrp.Position) raid.savePoints() C.notify(string.format('Door point saved: %.0f %.0f %.0f', raid.door.x, raid.door.y, raid.door.z)) C.log('raid door saved') end
     end })
     g:AddButton({ Text = 'Save arena point here', Func = function()
         local hrp = C.root()
-        if hrp then raid.arena = C.toPos(hrp.Position) C.notify(string.format('Arena point saved: %.0f %.0f %.0f', raid.arena.x, raid.arena.y, raid.arena.z)) C.log('raid arena saved') end
+        if hrp then raid.arena = C.toPos(hrp.Position) raid.savePoints() C.notify(string.format('Arena point saved: %.0f %.0f %.0f', raid.arena.x, raid.arena.y, raid.arena.z)) C.log('raid arena saved') end
     end })
     g:AddButton({ Text = 'Save core STAND point here', Func = function()
         local hrp = C.root()
-        if hrp then raid.coreStand = C.toPos(hrp.Position) C.notify(string.format('Core stand point saved: %.0f %.0f %.0f', raid.coreStand.x, raid.coreStand.y, raid.coreStand.z)) C.log('raid core stand saved') end
+        if hrp then raid.coreStand = C.toPos(hrp.Position) raid.savePoints() C.notify(string.format('Core stand point saved: %.0f %.0f %.0f', raid.coreStand.x, raid.coreStand.y, raid.coreStand.z)) C.log('raid core stand saved') end
     end })
     g:AddButton({ Text = 'Save core AIM point (my position)', Func = function()
         local hrp = C.root()
-        if hrp then raid.coreAim = C.toPos(hrp.Position) C.notify(string.format('Core aim point saved: %.0f %.0f %.0f', raid.coreAim.x, raid.coreAim.y, raid.coreAim.z)) C.log('raid core aim saved (position)') end
+        if hrp then raid.coreAim = C.toPos(hrp.Position) raid.savePoints() C.notify(string.format('Core aim point saved: %.0f %.0f %.0f', raid.coreAim.x, raid.coreAim.y, raid.coreAim.z)) C.log('raid core aim saved (position)') end
     end })
     g:AddButton({ Text = 'Save core AIM point (cursor, in 5 s)', Func = function()
         C.notify('Put the cursor on the Slime Core now. Saving in 5 s.')
@@ -4182,6 +4209,7 @@ local function buildRaid(C)
             local hit = LP:GetMouse().Hit
             if hit then
                 raid.coreAim = C.toPos(hit.Position)
+                raid.savePoints()
                 C.notify(string.format('Core aim point saved: %.0f %.0f %.0f', raid.coreAim.x, raid.coreAim.y, raid.coreAim.z))
                 C.log('raid core aim saved (cursor)')
             end
