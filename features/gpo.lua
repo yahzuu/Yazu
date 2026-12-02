@@ -1103,6 +1103,8 @@ local function buildLayout(C)
     ui.gSafe:AddToggle('GAMoveCursor', { Text = 'Move cursor to target (can lock the mouse)', Default = false,
         Callback = function(v) C.setCursorWarp(v) end })
     ui.gSafe:AddLabel('Panic key'):AddKeyPicker('GAPanicKey', { Default = 'RightControl', NoUI = true, Mode = 'Hold', Text = 'Panic key' })
+    ui.gSafe:AddToggle('GPOAntiAFK', { Text = 'Anti-AFK (no 20 min idle kick)', Default = true,
+        Tooltip = 'Answers Roblox\'s idle event with a virtual click, so a long farm is not kicked for inactivity.' })
     ui.gSafe:AddToggle('GALoopCounter', { Text = 'Loop counter box', Default = true, Callback = function(v) C.showCounter(v) end })
     ui.gSafe:AddButton({ Text = 'Reset counter', Func = function() C.resetCounter() end })
 
@@ -1111,6 +1113,7 @@ local function buildLayout(C)
     ui.status:AddButton({ Text = 'Panic stop', Func = function() C.panicStop() end })
     ui.status:AddToggle('GPOLog', { Text = 'Record debug log', Default = true,
         Tooltip = 'Keeps the last 500 lines: skill casts, holds and releases, M1 state changes, server notes, mover trials.' })
+    ui.status:AddButton({ Text = 'Log combat snapshot', Tooltip = 'Writes stamina, canuse, M1 readiness, stun / block flags and leftover overrides into the log. Press it while the attack is stuck.', Func = function() if C.snapshot then C.log('snapshot: ' .. C.snapshot()) C.notify('Snapshot added to the log.') end end })
     ui.status:AddButton({ Text = 'Copy log', Func = function() C.copyLog() end })
     ui.status:AddButton({ Text = 'Save log to file', Func = function() C.saveLog() end })
     ui.status:AddButton({ Text = 'Clear log', Func = function() C.clearLog() end })
@@ -1124,7 +1127,8 @@ local function buildLayout(C)
         Options.GPOWeapon:SetValues(names)
     end })
     ui.attack:AddDropdown('GPOAttack', { Text = 'Attack mode', Values = { 'M1', 'Skills', 'M1 + Skills' }, Default = 3 })
-    ui.attack:AddToggle('GPOAimLock', { Text = 'Aim camera at target', Default = true })
+    ui.attack:AddToggle('GPOAimLock', { Text = 'Aim camera at target', Default = false,
+        Tooltip = 'Off by default. On: your camera is turned to the target every swing. Skills and the laser aim without it.' })
 
     -- ---------- Combat > Skills ----------
     ui.skills:AddDropdown('GPOSkills', { Text = 'Skills to use', Values = C.skillNames(), Multi = true, Default = { ['Laser Pulsar'] = true, ['Missle Shower'] = true },
@@ -1661,10 +1665,16 @@ local function buildEngine(C)
         if def and def.cdFromRelease then
             -- the hold ends the moment stamina hits 0 (game EndFunction), so wait for the bar to refill first
             local v, mx = GPOMove.stamina()
-            if v and mx and v / mx < 0.5 then
+            if v and mx and v / mx >= 0.3 then C.stamWaitSince = nil end
+            if v and mx and v / mx < 0.3 then
+                C.stamWaitSince = C.stamWaitSince or now
                 readyAt[name] = now + 1
-                C.stamWaitUntil = now + 1 -- no other skill may spend the stamina Missile Shower is waiting for
-                C.log(string.format('%s waits for stamina: %.0f / %.0f', name, v, mx))
+                -- other skills yield to it for at most 6 s, so a bar that stays low can never lock every skill out
+                if now - C.stamWaitSince < 6 then C.stamWaitUntil = now + 1 end
+                if now - (C.stamWaitLogged or 0) > 4 then
+                    C.stamWaitLogged = now
+                    C.log(string.format('%s waits for stamina: %.0f / %.0f', name, v, mx))
+                end
                 return false
             end
         end
@@ -2030,6 +2040,82 @@ local function buildEngine(C)
     function C.panicStop() C.stopAll() end
 
     -- status label: what the farm says, plus what the mover is doing
+    do
+        local okIdle, conn = pcall(function()
+            return LP.Idled:Connect(function()
+                if not C.Toggles.GPOAntiAFK or not C.Toggles.GPOAntiAFK.Value then return end
+                pcall(function()
+                    local VU = game:GetService('VirtualUser')
+                    VU:CaptureController()
+                    VU:ClickButton2(Vector2.new(0, 0))
+                end)
+                C.log('anti-AFK: answered the idle event')
+            end)
+        end)
+        if okIdle and conn then C.conns[#C.conns + 1] = conn end
+    end
+
+    -- Combat snapshot: everything that can make the game refuse M1 or a skill, in one log line.
+    local RESTRICT = { Stun = 1, Stunned = 1, Blocking = 1, Cuffed = 1, Ragdoll = 1, Ragdolled = 1, Knocked = 1, Frozen = 1, Slowed = 1, Exhausted = 1, PB = 1, Cooldown = 1 }
+    function C.snapshot()
+        local parts = {}
+        local char, hum = C.character(), C.humanoid()
+        local v, mx = GPOMove.stamina()
+        parts[#parts + 1] = string.format('stamina=%s/%s%s', v and math.floor(v) or '?', mx and math.floor(mx) or '?', GPOMove.stamLocked and ' (fires paused)' or '')
+        parts[#parts + 1] = 'canuse=' .. tostring(GG.canuse)
+        local IC = GPOInput.backpackModule('InputCallbacks')
+        local U = IC and IC.Utils
+        if U and type(U.canAutoM1) == 'function' then local ok, r = pcall(U.canAutoM1) parts[#parts + 1] = 'canAutoM1=' .. tostring(ok and r or 'err') end
+        if U and type(U.holdingValidMelee) == 'function' then local ok, r = pcall(U.holdingValidMelee) parts[#parts + 1] = 'validMelee=' .. tostring(ok and r or 'err') end
+        if hum then
+            parts[#parts + 1] = string.format('state=%s ws=%.0f plat=%s sit=%s', tostring(hum:GetState()), hum.WalkSpeed, tostring(hum.PlatformStand), tostring(hum.Sit))
+        end
+        if char then
+            local tool = char:FindFirstChildWhichIsA('Tool')
+            parts[#parts + 1] = 'tool=' .. (tool and tool.Name or 'none')
+            local flags = {}
+            for _, ch in ipairs(char:GetChildren()) do
+                if RESTRICT[ch.Name] then flags[#flags + 1] = ch.Name end
+            end
+            for k in pairs(char:GetAttributes()) do flags[#flags + 1] = '@' .. k end
+            if #flags > 0 then parts[#parts + 1] = 'flags=' .. table.concat(flags, ',') end
+        end
+        local SC = GPOInput.backpackModule('SkillCallbacks')
+        local inst = SC and SC.Skills and SC.Skills[CFG.STYLE]
+        if inst then
+            local leaks = {}
+            for _, nm in ipairs({ '_PCDefault', '_ControllerDefault', 'GetMouseCFrame', 'FireInput' }) do
+                if rawget(inst, nm) ~= nil then leaks[#leaks + 1] = nm end
+            end
+            if #leaks > 0 then parts[#parts + 1] = 'overrides=' .. table.concat(leaks, ',') end
+        end
+        parts[#parts + 1] = string.format('busy=%.1fs fires=%d', math.max(0, C.skillBusyUntil - os.clock()), GPOMove.pulses)
+        return table.concat(parts, ' | ')
+    end
+    -- Our rawset overrides on the Cyborg skill object (no-op key poll, mouse aim, FireInput) are only meant to live while
+    -- a hold runs. If a cast never returned they would block your own skills; clear any that outlive the hold.
+    local nextSnap, nextDog = 0, 0
+    C.onHeartbeat(function()
+        local now = os.clock()
+        if now >= nextDog and now > C.skillBusyUntil + 2 then
+            nextDog = now + 2
+            local SC = GPOInput.backpackModule('SkillCallbacks')
+            local inst = SC and SC.Skills and SC.Skills[CFG.STYLE]
+            if inst then
+                for _, nm in ipairs({ '_PCDefault', '_ControllerDefault', 'GetMouseCFrame', 'FireInput' }) do
+                    if rawget(inst, nm) ~= nil then
+                        pcall(rawset, inst, nm, nil)
+                        C.log('cleared a leftover override: ' .. nm)
+                    end
+                end
+            end
+        end
+        if now >= nextSnap and now - C.inFight < 1 then
+            nextSnap = now + 4
+            C.log('combat: ' .. C.snapshot())
+        end
+    end)
+
     -- Zipline guard. The game's Modules["GPO Zipline"] (dump) checks every 0.07 s while we are jumping or falling: a rail
     -- part of workspace.ZipLines within 5 studs of the root, _G.canuse, no Blocking, no flyMode attribute, stamina >= 8%.
     -- It reads u2._validate / u2._detectZiplinePart through the module table, so while a farm or travel is moving us we
