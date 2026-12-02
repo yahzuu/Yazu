@@ -1125,7 +1125,7 @@ local CFG = {
         -- Cyborg.lua MissleShower: 0.4 s windup, Events.Skill:InvokeServer("Missle Shower", mouseCF), a 0.55 s lift
         -- (BodyVelocity "geppo", up 60), then a hold on X (up to 10 s) while AimStream.send(..., mouseCF.Position)
         -- every 0.09 s. lift = seconds from the call until the hold starts; holdOption = the slider that sets the hold.
-        ['Missle Shower'] = { cd = 19, hold = 8, lift = 1.1, holdOption = 'GPOMissileHold', fallbackKey = 'X', method = 'MissleShower' },
+        ['Missle Shower'] = { cd = 19, hold = 8, lift = 1.1, cdFromRelease = true, holdOption = 'GPOMissileHold', fallbackKey = 'X', method = 'MissleShower' },
         ['Self Repair'] = { cd = 25, hold = 1.5, fallbackKey = 'Z', method = 'SelfRepair' },
     },
     DEFAULT_SKILLS = { 'Machine Gun Blows', 'Laser Pulsar', 'Missle Shower', 'Self Repair' },
@@ -1547,7 +1547,7 @@ local function buildEngine(C)
             if def.fallbackKey then C.skillBusyUntil = now + total + 1.5 end
             local fn = targetFn or (targetPos and function() return targetPos end) or nil
             local release = fn and aimOverride(inst, fn, def.face) or function() end
-            local finished, started = false, os.clock()
+            local finished, started, releasedAt = false, os.clock(), nil
             local keyCode = def.fallbackKey and Enum.KeyCode[def.fallbackKey] or nil
             local polled = {}
             if keyCode then
@@ -1592,8 +1592,16 @@ local function buildEngine(C)
                 local ok, err = pcall(inst[def.method], inst, nil) -- returns when the skill is over
                 finished = true
                 restoreKeyPoll(inst, polled)
-                -- the game's call returns when its cooldown is over; refused calls return at once
-                readyAt[name] = os.clock() + ((os.clock() - started) < 1 and 3 or 0.2)
+                -- A refused call (server cooldown still running) returns within a second. Missile Shower's server cooldown
+                -- counted from the end of the hold in the log (success 27.4 s after the previous cast = 9 s hold + 19 s).
+                local took = os.clock() - started
+                if took < 1 then
+                    readyAt[name] = os.clock() + 5
+                elseif def.cdFromRelease then
+                    readyAt[name] = math.max(os.clock() + 0.2, (releasedAt or os.clock()) + skillCooldown(name) + 0.5)
+                else
+                    readyAt[name] = os.clock() + 0.2
+                end
                 C.skillBusyUntil = math.min(C.skillBusyUntil, os.clock() + 0.3)
                 pcall(rawset, inst, 'FireInput', nil)
                 if instant and instantWas == true then pcall(function() instant.Value = true end) end
@@ -1626,6 +1634,7 @@ local function buildEngine(C)
                     end
                     C.log(string.format('%s: releasing %s after %.2fs (finished=%s)', name, def.fallbackKey, os.clock() - t0, tostring(finished)))
                     ours = true
+                    releasedAt = os.clock()
                     pcall(inst.FireInput, inst, Enum.KeyCode[def.fallbackKey])
                     ours = false
                     task.wait(0.4)
@@ -1667,6 +1676,7 @@ local function buildEngine(C)
             if def.fallbackKey and tog('GPOSkillHover', true) then
                 task.spawn(function()
                     task.wait(def.lift or 0)
+                    if finished then return end -- refused by the server: nothing to hold
                     local hrp0 = C.root()
                     local y0 = hrp0 and hrp0.Position.Y
                     C.log(y0 and string.format('skill hover: holding Y=%.1f', y0) or 'skill hover: no character')
@@ -1679,6 +1689,18 @@ local function buildEngine(C)
                                 hrp.CFrame = hrp.CFrame + Vector3.new(0, y0 - hrp.Position.Y, 0)
                             end
                         end
+                        RunService.Heartbeat:Wait()
+                    end
+                    -- the game ends its platform-stand when the skill ends: come down at a steady pace to 8 above the
+                    -- floor instead of falling the whole way (no fight placing us)
+                    local t1 = os.clock()
+                    while y0 and os.clock() - t1 < 4 and os.clock() - C.inFight > 0.25 do
+                        local hrp = C.root()
+                        if not hrp then break end
+                        local fl = GPOSafe.floorY(C.toPos(hrp.Position))
+                        if not fl or hrp.Position.Y - fl <= 8 then break end
+                        local v = hrp.AssemblyLinearVelocity
+                        hrp.AssemblyLinearVelocity = Vector3.new(v.X, -30, v.Z)
                         RunService.Heartbeat:Wait()
                     end
                 end)
