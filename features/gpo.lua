@@ -1274,6 +1274,16 @@ local function buildEngine(C)
         local want = Options.GPOWeapon and Options.GPOWeapon.Value
         local held = char:FindFirstChildWhichIsA('Tool')
         local bp = LP:FindFirstChildOfClass('Backpack')
+        -- Cyborg skills check for a character child named after the style (the style tool in hand). With no weapon chosen,
+        -- hold that one, so skills and M1 work from the same tool.
+        if (not want or want == '') and bp and not char:FindFirstChild(CFG.STYLE) and os.clock() >= weaponTry then
+            local st = bp:FindFirstChild(CFG.STYLE)
+            if st and st:IsA('Tool') then
+                weaponTry = os.clock() + 0.6
+                pcall(function() hum:EquipTool(st) end)
+                return true
+            end
+        end
         if held then
             if not needMelee or (want and want ~= '') then return true end
             local IC = GPOInput.backpackModule('InputCallbacks')
@@ -1525,6 +1535,31 @@ local function buildEngine(C)
     end
     C.inFight = 0 -- os.clock() of the last fight frame; skills keep the character up only when no fight is placing it
 
+    -- Log finding: every refused Missile Shower and every Laser Pulsar that fired with no charge had
+    -- marker "Cyborg" MISSING (no character child named Cyborg); every good cast had it. The skills' EndFunction
+    -- ends at once without it (Character:FindFirstChild(script.Name) == nil), and the server refused Missile Shower.
+    -- So the Cyborg style tool has to be in hand before a direct skill starts.
+    function C.ensureStyleTool()
+        local char, hum = C.character(), C.humanoid()
+        if not char or not hum then return false, 'no character' end
+        if char:FindFirstChild(CFG.STYLE) then return true end
+        local bp = LP:FindFirstChildOfClass('Backpack')
+        local tool = bp and bp:FindFirstChild(CFG.STYLE)
+        if not tool then
+            for _, t in ipairs(bp and bp:GetChildren() or {}) do
+                if t:IsA('Tool') and t.Name:lower():find(CFG.STYLE:lower(), 1, true) then tool = t break end
+            end
+        end
+        if not tool then return false, 'no tool named ' .. CFG.STYLE .. ' in the backpack (is the style tool unequipped elsewhere?)' end
+        C.log('equipping the ' .. tool.Name .. ' tool (the skills need it in hand)')
+        pcall(function() hum:EquipTool(tool) end)
+        for _ = 1, 8 do
+            task.wait(0.05)
+            if char:FindFirstChild(CFG.STYLE) then return true end
+        end
+        return false, 'equipping ' .. tool.Name .. ' did not put it in the character'
+    end
+
     -- Starts one skill by name. true when it was started. targetFn (optional) returns the live target position.
     local function startSkill(name, targetPos, targetFn)
         local now = os.clock()
@@ -1539,6 +1574,12 @@ local function buildEngine(C)
         local SC = GPOInput.backpackModule('SkillCallbacks')
         local inst = SC and SC.Skills and SC.Skills[CFG.STYLE]
         if def and inst and def.method and type(inst[def.method]) == 'function' then
+            local okTool, whyTool = C.ensureStyleTool()
+            if not okTool then
+                C.log('cast of ' .. name .. ' skipped: ' .. tostring(whyTool))
+                readyAt[name] = os.clock() + 2
+                return false
+            end
             local hold = def.holdOption and optv(def.holdOption, def.hold) or def.hold
             local total = (def.lift or 0) + (def.windup or 0) + hold
             readyAt[name] = now + 60 -- until the game's own call returns (it waits out the cooldown); set again below
@@ -3680,7 +3721,9 @@ end
 
 -- ================================================================
 --  BUILDER raid: survive the Law raid (and anything else with rising lava)
---  Nothing here comes from the dumps (the raid is not in them). What it uses is generic:
+--  Dump facts (Universal_7465136166_1796188449): Workspace.Islands["Rose Kingdom"].Factory holds Lava (a MeshPart with a
+--  TouchInterest), BossSpawn, FactoryEntrence, factoryArea, FrontDoor, NPCSpawns. The Slime Core itself is not in the
+--  dump (it only exists during the raid), so its name is a setting. The rest is generic:
 --    * low-HP retreat: rise to 13 above the floor (>15 trips Flight Strike) and Self Repair until healed
 --    * lava: parts whose own or parent name contains "lava" set a floor the movement never goes under
 --      (the part names are an ASSUMPTION; the log prints the surface height it found so you can check it)
@@ -3692,6 +3735,47 @@ local function buildRaid(C)
     local raid = { door = nil, arena = nil, returning = false, retreating = false, retreatY = nil, lavaNote = -1e9 }
     C.raid = raid
 
+    -- exact paths from the dump (the whole tree is streamed, so each one can be nil until you are close)
+    local function factoryModel()
+        local isl = workspace:FindFirstChild('Islands')
+        local rk = isl and isl:FindFirstChild('Rose Kingdom')
+        return rk and rk:FindFirstChild('Factory')
+    end
+    local function factoryPoint(name)
+        local f = factoryModel()
+        local part = f and f:FindFirstChild(name)
+        return part and part:IsA('BasePart') and C.toPos(part.Position) or nil
+    end
+    function raid.doorPoint() return raid.door or factoryPoint('FactoryEntrence') end
+    function raid.arenaPoint() return raid.arena or factoryPoint('BossSpawn') end
+
+    -- walk the real map: PathfindingService waypoints (through doors that are open), flown 3 studs above the ground.
+    -- No wall is crossed, so no Noclip Detection note. false when there is no path.
+    function C.pathTo(goal, alive, timeout)
+        local hrp = C.root()
+        if not hrp then return false end
+        local ok, path = pcall(function()
+            local p = game:GetService('PathfindingService'):CreatePath({ AgentRadius = 3, AgentHeight = 6, AgentCanJump = true })
+            p:ComputeAsync(hrp.Position, C.toV3(goal))
+            return p
+        end)
+        if not ok or path.Status ~= Enum.PathStatus.Success then
+            C.log('pathfinding: no path (' .. tostring(ok and path.Status or path) .. ')')
+            return false
+        end
+        local wps = path:GetWaypoints()
+        C.log('pathfinding: ' .. #wps .. ' waypoints')
+        local t0 = os.clock()
+        for _, wp in ipairs(wps) do
+            if not alive() then return false end
+            local pt = C.toPos(wp.Position)
+            pt.y = pt.y + 3
+            if not C.glideTo(pt, alive, 20) then return false end
+            if timeout and os.clock() - t0 > timeout then return false end
+        end
+        return true
+    end
+
     g:AddDivider()
     g:AddLabel('Raid safety (Law raid)')
     g:AddToggle('GPORaidGuard', { Text = 'Raid survival', Default = false,
@@ -3699,7 +3783,7 @@ local function buildRaid(C)
     g:AddSlider('GPORaidHP', { Text = 'Retreat below HP %', Default = 55, Min = 10, Max = 90, Rounding = 0 })
     g:AddToggle('GPORaidLava', { Text = 'Stay above lava (finds parts named lava)', Default = true })
     g:AddToggle('GPORaidReturn', { Text = 'Return to the raid after dying', Default = false,
-        Tooltip = 'After a respawn: noclip to the saved door point, then the saved arena point; farms resume when it arrives.' })
+        Tooltip = 'After a respawn: walks the map (pathfinding) to the door, then the arena, and farms resume. Points you saved win; otherwise Factory.FactoryEntrence and Factory.BossSpawn are used. Noclip only if there is no path.' })
     g:AddButton({ Text = 'Save door point here', Func = function()
         local hrp = C.root()
         if hrp then raid.door = C.toPos(hrp.Position) C.notify(string.format('Door point saved: %.0f %.0f %.0f', raid.door.x, raid.door.y, raid.door.z)) C.log('raid door saved') end
@@ -3733,6 +3817,15 @@ local function buildRaid(C)
     -- ---------- lava floor ----------
     local scanning = false
     local function scanLava()
+        local fac = factoryModel()
+        local lavaPart = fac and fac:FindFirstChild('Lava')
+        if lavaPart and lavaPart:IsA('BasePart') then -- the exact part from the dump: Factory.Lava
+            local top = lavaPart.Position.Y + lavaPart.Size.Y / 2
+            local was = Guard.minY
+            Guard.minY = top + 12
+            if not was or math.abs(was - Guard.minY) > 2 then C.log(string.format('Factory.Lava top at Y=%.1f; floor set to %.1f', top, Guard.minY)) end
+            return
+        end
         if scanning then return end
         scanning = true
         task.spawn(function()
@@ -3807,30 +3900,76 @@ local function buildRaid(C)
     -- ---------- return after dying ----------
     local returnGen = 0
     function C.raidReturn()
-        if not raid.door and not raid.arena then return C.notify('Save a door point or an arena point first.') end
+        if not raid.doorPoint() and not raid.arenaPoint() then
+            return C.notify('No door or arena point: save them, or be close enough to the Factory for it to load.')
+        end
         returnGen = returnGen + 1
         local mine, travel = returnGen, C.travelGen
         raid.returning = true
         task.spawn(function()
             C.log('raid return: started')
             task.wait(1.5) -- let the respawn settle
-            local noclip = Toggles.GPONoclip.Value
-            C.setNoclip(true)
+            local userNoclip = Toggles.GPONoclip.Value
             local function alive() return returnGen == mine and C.travelGen == travel and raid.returning end
-            for _, pt in ipairs({ raid.door, raid.arena }) do
-                if pt and alive() then C.glideTo(pt, alive, 60) end
+            for _, pt in ipairs({ raid.doorPoint(), raid.arenaPoint() }) do
+                if pt and alive() then
+                    -- the real map first (no wall crossed); only if there is no path, cross walls with noclip
+                    if not C.pathTo(pt, alive, 90) and alive() then
+                        C.log('raid return: no walkable path, crossing with noclip')
+                        C.setNoclip(true)
+                        C.glideTo(pt, alive, 60)
+                        if not userNoclip then C.setNoclip(false) end
+                    end
+                end
             end
-            if not noclip then C.setNoclip(false) end
             if returnGen == mine then raid.returning = false end
             C.log('raid return: finished')
         end)
     end
     C.conns[#C.conns + 1] = LP.CharacterAdded:Connect(function()
-        if Toggles.GPORaidGuard.Value and Toggles.GPORaidReturn.Value and (raid.door or raid.arena) then
+        if Toggles.GPORaidGuard.Value and Toggles.GPORaidReturn.Value and (raid.doorPoint() or raid.arenaPoint()) then
             raid.retreating = false
             C.raidReturn()
         end
     end)
+
+    -- ---------- Law raid farm ----------
+    -- Each stage has a Slime Core (HP grows per stage: 8000 / 16000 / 24000 / 32000 on the video), then Law. The Slime Core
+    -- name is not in the dump, so the target names are a setting; anything whose name contains one of them counts.
+    ui.farmBoss:AddDivider()
+    ui.farmBoss:AddLabel('Law raid (Factory)')
+    C.T(ui.farmBoss, 'GALawRaid', 'Law raid farm', false,
+        'Fights the Slime Core of each stage, then Law, near the Factory. Turn on Raid survival (Safety tab) too: it keeps you above Factory.Lava and retreats at low HP.')
+    ui.farmBoss:AddInput('GPORaidTargets', { Text = 'Raid target names', Default = 'Slime, Core, Law', Placeholder = 'comma separated',
+        Tooltip = 'A guess: the real Slime Core name is not in the dumps. Read it off the health bar in the raid and fix it here.' })
+    C.job('GALawRaid', function(alive)
+        while alive() do
+            local reason = C.pauseReason('boss')
+            if reason then
+                C.setStatus('paused: ' .. reason)
+                task.wait(0.5)
+            else
+                local area = factoryPoint('factoryArea')
+                local list = {}
+                for _, m in ipairs(C.liveMobs(Pure.splitList(Options.GPORaidTargets.Value))) do
+                    if not area or Pure.dist(m.pos, area) <= 400 then list[#list + 1] = m end -- only inside the Factory
+                end
+                local target = C.nearestOf(list)
+                if target then
+                    if C.fight(target, alive, C.fightOptions('boss', { label = 'Law raid: ' })) then C.bump('Raid kills') end
+                else
+                    local arena, hrp = raid.arenaPoint(), C.root()
+                    if arena and hrp and Pure.dist(C.toPos(hrp.Position), arena) > 60 then
+                        C.setStatus('Law raid: going to the arena')
+                        C.pathTo({ x = arena.x, y = arena.y + 8, z = arena.z }, alive, 60)
+                    else
+                        C.setStatus('Law raid: waiting for the next stage')
+                        task.wait(1)
+                    end
+                end
+            end
+        end
+    end, true)
 
     C.onCleanup(function()
         C.setNoclip(false)
