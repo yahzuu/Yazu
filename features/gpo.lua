@@ -1423,9 +1423,15 @@ local function buildEngine(C)
                 if not wps or (goalAt and Pure.dist(goalAt, goal) > 15) then
                     wps, wi, goalAt = computeRoute(here, goal, 3), 1, { x = goal.x, y = goal.y, z = goal.z }
                     if not wps then
-                        -- no route: try the straight line anyway; the stuck test decides when to give up or noclip
+                        -- no route (a sealed room, a second floor with no stairs the nav mesh knows): crossing is the only way,
+                        -- so noclip for the time the trip needs, then re-test from wherever that leaves us
                         wps = { { x = goal.x, y = goal.y, z = goal.z } }
-                        task.wait(0.2)
+                        if tog('GPOPathNoclip', true) and not usedNoclip then
+                            local dur = math.clamp(Pure.dist(here, goal) / math.max(optv('GPOSpeed', 44), 20) + 2, 4, 15)
+                            C.log(string.format('navigate: no route, crossing with noclip for %.0fs', dur))
+                            C.setNoclip(true)
+                            usedNoclip, ncUntil = true, now + dur
+                        end
                     else
                         C.log('navigate: route with ' .. #wps .. ' waypoints')
                     end
@@ -4528,32 +4534,8 @@ local function buildRaid(C)
 
     -- walk the real map: PathfindingService waypoints (through doors that are open), flown 3 studs above the ground.
     -- No wall is crossed, so no Noclip Detection note. false when there is no path.
-    function C.pathTo(goal, alive, timeout)
-        local hrp = C.root()
-        if not hrp then return false end
-        local ok, path = pcall(function()
-            local p = game:GetService('PathfindingService'):CreatePath({ AgentRadius = 3, AgentHeight = 6, AgentCanJump = true })
-            p:ComputeAsync(hrp.Position, C.toV3(goal))
-            return p
-        end)
-        if not ok or path.Status ~= Enum.PathStatus.Success then
-            C.log('pathfinding: no path (' .. tostring(ok and path.Status or path) .. ')')
-            return false
-        end
-        local wps = path:GetWaypoints()
-        C.log('pathfinding: ' .. #wps .. ' waypoints')
-        local t0 = os.clock()
-        for _, wp in ipairs(wps) do
-            if not alive() then return false end
-            local pt = C.toPos(wp.Position)
-            pt.y = pt.y + 3
-            if not C.glideRaw(pt, alive, 20) then return false end
-            if timeout and os.clock() - t0 > timeout then return false end
-        end
-        return true
-    end
+    function C.pathTo(goal, alive, timeout) return C.navigate(goal, alive, timeout) end
 
-    raid.loadPoints()
     g:AddDivider()
     g:AddLabel('Raid safety (Law raid)')
     g:AddToggle('GPORaidGuard', { Text = 'Raid survival', Default = false,
@@ -4590,6 +4572,8 @@ local function buildRaid(C)
             end
         end)
     end })
+    g:AddToggle('GPORaidBottomFirst', { Text = 'Bottom floor enemies first', Default = true,
+        Tooltip = 'Splits live targets by floor (Factory.floor1 / 2floor heights, or a 14 stud height gap) and clears the bottom floor before going up. The log shows "raid floors: split at Y=...".' })
     g:AddToggle('GPORaidSpot', { Text = 'Shoot the saved core spot when no core is detected', Default = true,
         Tooltip = 'Needs a STAND and an AIM point. With no target found in the Factory, you fly to the stand point and cast your skills at the aim point.' })
     g:AddSlider('GPORaidCoreHP', { Text = 'Treat Factory targets with at least this much max HP as the core', Default = 7500, Min = 1000, Max = 60000, Rounding = 0,
@@ -4748,13 +4732,43 @@ local function buildRaid(C)
         Tooltip = 'A guess: the real Slime Core name is not in the dumps. Read it off the health bar in the raid and fix it here.' })
     -- live raid targets inside the Factory: names from the setting, Scientists and Law, and anything with at least the big-HP
     -- threshold (the Slime Core). Returns all of them and the Scientists alone (they make the core vulnerable, so they go first).
+    -- Which Y separates the Factory's two floors. Factory.floor1 and Factory["2floor"] (dump) give it directly; if either is
+    -- missing, a gap of at least 14 studs between the lowest and highest live target splits them. nil = one floor.
+    local function partY(name)
+        local f = factoryModel()
+        local o = f and f:FindFirstChild(name)
+        if not o then return nil end
+        if o:IsA('BasePart') then return o.Position.Y end
+        local ok, y = pcall(function() local cf = o:GetBoundingBox() return cf.Position.Y end)
+        return ok and y or nil
+    end
+    function raid.floorSplit(live, area)
+        local y1, y2 = partY('floor1'), partY('2floor')
+        local thr
+        if y1 and y2 and math.abs(y2 - y1) > 8 then thr = (y1 + y2) / 2 end
+        if not thr then
+            local lo, hi = math.huge, -math.huge
+            for _, m in ipairs(live) do
+                if not area or Pure.dist(m.pos, area) <= 400 then lo, hi = math.min(lo, m.pos.y), math.max(hi, m.pos.y) end
+            end
+            if hi - lo >= 14 then thr = (hi + lo) / 2 end
+        end
+        if thr and raid.floorLogged ~= math.floor(thr) then
+            raid.floorLogged = math.floor(thr)
+            C.log(string.format('raid floors: split at Y=%.1f (floor1=%s, 2floor=%s)', thr, tostring(y1), tostring(y2)))
+        end
+        return thr
+    end
     local function raidTargets()
         local area = factoryPoint('factoryArea')
         local pats = Pure.splitList(Options.GPORaidTargets.Value)
         for _, p in ipairs(CFG.FACTORY_PATTERNS) do pats[#pats + 1] = p end
         local bigHP = optv('GPORaidCoreHP', 7500)
         local list, sci = {}, {}
-        for _, m in ipairs(C.liveMobs(nil)) do
+        local live = C.liveMobs(nil)
+        local thr = raid.floorSplit(live, area)
+        for _, m in ipairs(live) do
+            m.floor = (thr and m.pos.y > thr) and 'top' or 'bottom'
             if not area or Pure.dist(m.pos, area) <= 400 then -- only inside the Factory
                 local big = m.hum.MaxHealth >= bigHP
                 if big and not raid.bigSeen then
@@ -4766,6 +4780,13 @@ local function buildRaid(C)
                     if m.name:lower():find('scientist', 1, true) then sci[#sci + 1] = m end
                 end
             end
+        end
+        -- bottom floor first: a second floor above the first cannot be reached cleanly while enemies below are still shooting
+        if tog('GPORaidBottomFirst', true) then
+            local bl, bs = {}, {}
+            for _, m in ipairs(list) do if m.floor == 'bottom' then bl[#bl + 1] = m end end
+            for _, m in ipairs(sci) do if m.floor == 'bottom' then bs[#bs + 1] = m end end
+            if #bl > 0 then list, sci = bl, bs end
         end
         return list, sci
     end
@@ -4779,7 +4800,7 @@ local function buildRaid(C)
                 local list, sci = raidTargets()
                 local target = C.nearestOf(#sci > 0 and sci or list)
                 if target then
-                    if C.fight(target, alive, C.fightOptions('boss', { label = 'Law raid: ', nextList = function()
+                    if C.fight(target, alive, C.fightOptions('boss', { label = 'Law raid (' .. tostring(target.floor) .. ' floor): ', nextList = function()
                         local l, sc = raidTargets()
                         return #sc > 0 and sc or l
                     end })) then
