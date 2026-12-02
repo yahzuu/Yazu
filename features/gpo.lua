@@ -133,6 +133,18 @@ function Pure.fightHeight(dive, striking, hover, strike)
     return hover
 end
 
+-- never aim lower than minY (above a lava surface). minY nil = no limit.
+function Pure.clampMinY(goal, minY)
+    if type(minY) ~= 'number' or goal.y >= minY then return goal end
+    return { x = goal.x, y = minY, z = goal.z }
+end
+
+-- speed limit learned from a server note ("TP Check: 126 your Threshold: 97"): cap = threshold * margin until capUntil
+function Pure.adaptiveCap(speed, cap, now, capUntil)
+    if type(cap) ~= 'number' or now >= capUntil then return speed end
+    return math.min(speed, cap)
+end
+
 -- arrive above a compass point
 function Pure.arrivalPoint(p, lift) return { x = p.x, y = p.y + lift, z = p.z } end
 
@@ -490,7 +502,9 @@ local function tog(id, default)
 end
 
 -- Server check back-off. A note like "TP Check: 126 your Threshold: 97" scales every speed down for a while.
-local Guard = { scale = 1, alerts = 0, last = '', noHopUntil = 0, fastUntil = 0 }
+local Guard = { scale = 1, alerts = 0, last = '', noHopUntil = 0, fastUntil = 0,
+    cap = nil, capUntil = 0, minY = nil, counts = {}, logFn = nil }
+local function glog(msg) if Guard.logFn then Guard.logFn(msg) end end
 
 local GPOInput = { cursorWarp = false, lastWarp = 0, focused = true, down = {} }
 do
@@ -662,7 +676,7 @@ end
 local HOP = { TIME = 0.25, GAP = 0.11, UP = 25 }
 local GPOMove = { flightUntil = 0, lastHop = -1e9, nextTry = 0, chain = false, anim = 1,
     budget = Pure.newBudget(), why = 'idle', count = 0, lastTick = nil, sprinting = false,
-    lastPulse = -1e9, pulses = 0, velAt = -1e9 }
+    lastPulse = -1e9, pulses = 0, velAt = -1e9, bv = nil }
 
 local function rsvc() return game:GetService('ReplicatedStorage') end
 local function localPlayer() return game:GetService('Players').LocalPlayer end
@@ -673,6 +687,7 @@ function GPOMove.mode()
     local m = optv('GPOMoveMode', 'Velocity')
     if m == 'Geppo / Sky Walk' then return 'hops' end
     if m == 'Glide' then return 'glide' end
+    if m == 'Body velocity' then return 'body' end
     return 'velocity'
 end
 function GPOMove.enabled() return GPOMove.mode() == 'hops' end
@@ -835,7 +850,10 @@ function GPOMove.pulse(dir)
     GPOMove.lastPulse = now
     GPOMove.pulses = GPOMove.pulses + 1
     GPOMove.why = 'skill fire (' .. name .. ') + ' .. GPOMove.mode()
-    task.spawn(function() pcall(function() r:InvokeServer(name, { char = char, cf = cf }) end) end)
+    task.spawn(function()
+        local okR, res = pcall(function() return r:InvokeServer(name, { char = char, cf = cf }) end)
+        if not okR then glog('pulse ' .. name .. ' failed: ' .. tostring(res)) end
+    end)
     return true
 end
 
@@ -929,16 +947,33 @@ end
 function GPOSafe.step(cur, goal, speed, dt)
     if GPOMove.drive(cur, goal) then return { x = cur.x, y = cur.y, z = cur.z }, false end
     Guard.scale = Pure.scaleRecover(Guard.scale, dt)
+    goal = Pure.clampMinY(goal, Guard.minY) -- lava: never aim below the surface
+    if tog('GPOAdaptiveCap', true) then speed = Pure.adaptiveCap(speed, Guard.cap, os.clock(), Guard.capUntil) end
     local nxt, arrived = safeStep(cur, goal, speed * Guard.scale, dt)
     local dx, dy, dz = nxt.x - cur.x, nxt.y - cur.y, nxt.z - cur.z
     if dx * dx + dy * dy + dz * dz < 1e-4 then return nxt, arrived end
     local dir = Vector3.new(dx, dy, dz)
     GPOMove.pulse(dir)
-    if GPOMove.mode() == 'velocity' and not arrived and Pure.dist(nxt, goal) > 3 then
+    local mode = GPOMove.mode()
+    if (mode == 'velocity' or mode == 'body') and not arrived and Pure.dist(nxt, goal) > 3 then
         local char = localPlayer().Character
         local hrp = char and char:FindFirstChild('HumanoidRootPart')
         if hrp and dt > 0 then
-            hrp.AssemblyLinearVelocity = dir / dt
+            if mode == 'body' then
+                -- the same object the game's own Geppo makes: BodyVelocity "geppo", MaxForce 1e6
+                local bv = GPOMove.bv
+                if not bv or bv.Parent ~= hrp then
+                    bv = Instance.new('BodyVelocity')
+                    bv.Name = 'geppo'
+                    bv.MaxForce = Vector3.new(1000000, 1000000, 1000000)
+                    bv.Parent = hrp
+                    GPOMove.bv = bv
+                end
+                bv.Velocity = dir / dt
+                game:GetService('Debris'):AddItem(bv, 0.15) -- gone shortly after we stop feeding it
+            else
+                hrp.AssemblyLinearVelocity = dir / dt
+            end
             GPOMove.velAt = os.clock()
             return { x = cur.x, y = cur.y, z = cur.z }, false
         end
@@ -978,8 +1013,8 @@ local function buildLayout(C)
     local Options = C.Options
 
     -- ---------- General Settings > Move ----------
-    ui.gMove:AddDropdown('GPOMoveMode', { Text = 'Mover', Values = { 'Geppo / Sky Walk', 'Velocity', 'Glide' }, Default = 2,
-        Tooltip = 'Velocity: moves with velocity toward the goal. Glide: small CFrame steps. Geppo / Sky Walk: far trips are the game\'s own hops. Whatever you pick, the Geppo skill remote is fired while you move (next toggle).' })
+    ui.gMove:AddDropdown('GPOMoveMode', { Text = 'Mover', Values = { 'Geppo / Sky Walk', 'Velocity', 'Body velocity', 'Glide' }, Default = 2,
+        Tooltip = 'Velocity: sets the character velocity toward the goal. Body velocity: the same, through a BodyVelocity named geppo like the game makes. Glide: small CFrame steps. Geppo / Sky Walk: far trips are the game\'s own hops. Whatever you pick, the Geppo skill remote is fired while you move (next toggle).' })
     ui.gMove:AddToggle('GPOFireSkill', { Text = 'Fire Geppo skill while moving', Default = true,
         Tooltip = 'Events.Skill:InvokeServer(<Geppo / Sky Walk>, { char, cf }) on a timer while any farm, travel or fly moves you. The server charges stamina for each one. If the server still corrects your position, lower the interval.' })
     ui.gMove:AddSlider('GPOPulse', { Text = 'Skill fire interval (s)', Default = 0.3, Min = 0.2, Max = 0.6, Rounding = 2,
@@ -1003,7 +1038,7 @@ local function buildLayout(C)
     ui.gPlace:AddLabel('Mobs (every mob farm)')
     ui.gPlace:AddDropdown('GPOMobStyle', { Text = 'Stand', Values = STYLES, Default = 2 })
     ui.gPlace:AddSlider('GPOMobDist', { Text = 'Distance', Default = 4, Min = 1, Max = 20, Rounding = 0 })
-    ui.gPlace:AddSlider('GPOMobHeight', { Text = 'Height (hover height for Above)', Default = 8, Min = -3, Max = 60, Rounding = 0 })
+    ui.gPlace:AddSlider('GPOMobHeight', { Text = 'Height (hover height for Above)', Default = 10, Min = -3, Max = 60, Rounding = 0 })
     ui.gPlace:AddDivider()
     ui.gPlace:AddLabel('Bosses (every boss farm)')
     ui.gPlace:AddDropdown('GPOBossStyle', { Text = 'Stand', Values = STYLES, Default = 2 })
@@ -1015,7 +1050,7 @@ local function buildLayout(C)
         Tooltip = 'Hover at the Height above, dive to the strike height when an M1 is ready and the target is near, rise again after. Only used when the attack mode includes M1; skill-only fights just hover.' })
     ui.gPlace:AddToggle('GPOHighMobs', { Text = '  ...on mob farms', Default = true })
     ui.gPlace:AddToggle('GPOHighBosses', { Text = '  ...on boss farms', Default = true })
-    ui.gPlace:AddSlider('GPOStrikeHeight', { Text = 'Strike height', Default = 4, Min = 0, Max = 20, Rounding = 0 })
+    ui.gPlace:AddSlider('GPOStrikeHeight', { Text = 'Strike height (when attacking)', Default = 6, Min = 0, Max = 20, Rounding = 0 })
     ui.gPlace:AddSlider('GPOOrbitSpeed', { Text = 'Orbit speed (rad/s)', Default = 1.2, Min = 0.2, Max = 6, Rounding = 1 })
 
     -- ---------- General Settings > Safety ----------
@@ -1023,6 +1058,8 @@ local function buildLayout(C)
     ui.gSafe:AddSlider('GPOPlayerRadius', { Text = 'Pause if a player is within', Default = 45, Min = 0, Max = 150, Rounding = 0,
         Tooltip = '0 = never pause for players.' })
     ui.gSafe:AddToggle('GPOBossIgnorePlayers', { Text = 'Boss fights ignore nearby players', Default = true })
+    ui.gSafe:AddToggle('GPOAdaptiveCap', { Text = 'Cap speed after a TP Check note', Default = true,
+        Tooltip = 'A "TP Check: 126 your Threshold: 97" note caps travel speed at 90% of the named threshold for 15 s, then lets go. It only acts after a note.' })
     ui.gSafe:AddToggle('BG_AlertWatch', { Text = 'Also slow down after a server check note', Default = false,
         Tooltip = 'A note like "TP Check: 126 your Threshold: 97" always makes the skill fire every 0.2 s for 6 s. With this on it also cuts every speed by 15% (down to 50%) and pauses hops for 4 s; it recovers by 1% per second.' })
     ui.gSafe:AddToggle('GAMoveCursor', { Text = 'Move cursor to target (can lock the mouse)', Default = false,
@@ -1034,6 +1071,11 @@ local function buildLayout(C)
     -- ---------- Status ----------
     C.statusLabel = ui.status:AddLabel('Status: idle', true)
     ui.status:AddButton({ Text = 'Panic stop', Func = function() C.panicStop() end })
+    ui.status:AddToggle('GPOLog', { Text = 'Record debug log', Default = true,
+        Tooltip = 'Keeps the last 500 lines: skill casts, holds and releases, M1 state changes, server notes, mover trials.' })
+    ui.status:AddButton({ Text = 'Copy log', Func = function() C.copyLog() end })
+    ui.status:AddButton({ Text = 'Save log to file', Func = function() C.saveLog() end })
+    ui.status:AddButton({ Text = 'Clear log', Func = function() C.clearLog() end })
 
     -- ---------- Combat > Attack (settings every fight reads) ----------
     ui.attack:AddDropdown('GPOWeapon', { Text = 'Weapon', Values = {}, Default = nil, AllowNull = true })
@@ -1049,6 +1091,8 @@ local function buildLayout(C)
     -- ---------- Combat > Skills ----------
     ui.skills:AddDropdown('GPOSkills', { Text = 'Skills to use', Values = C.skillNames(), Multi = true, Default = { ['Laser Pulsar'] = true, ['Missle Shower'] = true },
         Tooltip = 'Read from PlayerGui.Keys.Frame (KeySetup). Press Refresh after you change style or tool. The game\'s own stamina, cooldown and key bindings still apply.' })
+    ui.skills:AddSlider('GPOLaserHold', { Text = 'Laser Pulsar charge (s)', Default = 1.5, Min = 0.5, Max = 10, Rounding = 1,
+        Tooltip = 'Held after a 0.4 s windup. The laser fires on release, along the way your character faces; it is turned to the target while charging.' })
     ui.skills:AddSlider('GPOMissileHold', { Text = 'Missile Shower hold (s)', Default = 8, Min = 2, Max = 10, Rounding = 1,
         Tooltip = 'How long the skill key is held after the lift. The game ends it itself at 10 s, when the target dies, or when you stop the farm. Missiles land where the target is; your real mouse is not moved.' })
     ui.skills:AddButton({ Text = 'Refresh skills', Func = function() Options.GPOSkills:SetValues(C.skillNames()) end })
@@ -1074,7 +1118,7 @@ local CFG = {
     STYLE = 'Cyborg',
     DIRECT = {
         ['Machine Gun Blows'] = { cd = 20, hold = 0.06, method = 'MachineGunBlows' },
-        ['Laser Pulsar'] = { cd = 14, hold = 1.2, fallbackKey = 'R', method = 'LaserPulsar' },
+        ['Laser Pulsar'] = { cd = 14, hold = 1.5, windup = 0.4, face = true, holdOption = 'GPOLaserHold', fallbackKey = 'R', method = 'LaserPulsar' },
         -- Cyborg.lua MissleShower: 0.4 s windup, Events.Skill:InvokeServer("Missle Shower", mouseCF), a 0.55 s lift
         -- (BodyVelocity "geppo", up 60), then a hold on X (up to 10 s) while AimStream.send(..., mouseCF.Position)
         -- every 0.09 s. lift = seconds from the call until the hold starts; holdOption = the slider that sets the hold.
@@ -1135,8 +1179,10 @@ local function buildEngine(C)
     end
 
     -- a hop owns the character while its BodyVelocity runs, so nothing may set the CFrame or zero the velocity
+    C.faceTarget, C.faceUntil = nil, 0 -- set by a charging laser: placement faces this 3D point instead
     function C.placeAt(pos, lookAt)
         if GPOMove.flying() then return true end
+        if C.faceTarget and os.clock() < C.faceUntil then lookAt = C.faceTarget end
         local hrp = C.root()
         if not hrp or not Pure.validPos(pos) then return false end
         if GPOMove.velocityOwned() then -- velocity travel moves us; only turn toward the target
@@ -1192,6 +1238,28 @@ local function buildEngine(C)
     end
 
     -- ---------- weapon, aim ----------
+    -- ---------- debug log ----------
+    local logLines = {}
+    local t0Log = os.clock()
+    function C.log(msg)
+        if not tog('GPOLog', true) then return end
+        logLines[#logLines + 1] = string.format('[%7.2f] %s', os.clock() - t0Log, tostring(msg))
+        if #logLines > 500 then table.remove(logLines, 1) end
+    end
+    Guard.logFn = C.log
+    function C.logText() return table.concat(logLines, '\n') end
+    function C.clearLog() logLines = {} C.notify('Log cleared.') end
+    function C.copyLog()
+        if type(setclipboard) ~= 'function' then return C.notify('setclipboard is not available in this executor; use Save log to file.') end
+        pcall(setclipboard, C.logText())
+        C.notify('Copied ' .. #logLines .. ' log lines.')
+    end
+    function C.saveLog()
+        if type(writefile) ~= 'function' then return C.notify('writefile is not available in this executor; use Copy log.') end
+        local ok = pcall(writefile, 'GPO_log.txt', C.logText())
+        C.notify(ok and 'Saved to GPO_log.txt in the executor workspace folder.' or 'Could not write GPO_log.txt.')
+    end
+
     -- M1 diagnostics shown in the status box
     C.m1 = { last = '', fired = 0 }
     local weaponTry = 0
@@ -1303,6 +1371,8 @@ local function buildEngine(C)
 
     -- one pause rule for every farm. kind 'boss' may ignore players (crowded boss spots).
     function C.pauseReason(kind)
+        if C.raid and C.raid.returning then return 'returning to the raid' end
+        if C.raid and C.raid.retreating then return 'raid retreat (low HP)' end
         local hum = C.humanoid()
         if not hum or hum.Health <= 0 then return 'dead / no character' end
         local f = Pure.healthFraction(hum.Health, hum.MaxHealth)
@@ -1406,16 +1476,26 @@ local function buildEngine(C)
     -- Direct skills aim with inst:GetMouseCFrame() (it returns _G.MouseCF, the real mouse). While one runs we put an
     -- instance-level GetMouseCFrame on the Cyborg object that answers with the target, so the real mouse never moves.
     -- Removing the field gives the class method back.
-    local aimDepth, aimTarget = 0, nil
-    local function aimOverride(inst, targetFn)
+    -- Cyborg.lua facts (dump): MissleShower sends AimStream.send(u39, GetMouseCFrame().Position) every 0.09 s while X is
+    -- held. LaserPulsar sends GetMouseCFrame() once at the start, and on release FireServer(PrimaryPart.CFrame), so the
+    -- laser goes where the CHARACTER faces: while it charges we turn the character to the target every frame.
+    local aimDepth, aimTarget, aimFace = 0, nil, false
+    local function aimOverride(inst, targetFn, face)
         aimDepth = aimDepth + 1
-        aimTarget = targetFn
+        aimTarget, aimFace = targetFn, face
         local okSet = pcall(rawset, inst, 'GetMouseCFrame', function(self)
             local p = aimTarget and aimTarget()
-            if p and Pure.validPos(p) then return CFrame.new(C.toV3(p)) end
+            if p and Pure.validPos(p) then
+                if aimFace then
+                    local hrp = C.root()
+                    if hrp then return CFrame.lookAt(hrp.Position, C.toV3(p)) end
+                end
+                return CFrame.new(C.toV3(p))
+            end
             return GG.MouseCF
         end)
         if not okSet then C.notify('Could not aim the skill without the mouse (object is locked); it will follow your mouse.') end
+        C.log('aim override ' .. (okSet and 'installed' or 'FAILED (locked object)'))
         return function()
             aimDepth = math.max(0, aimDepth - 1)
             if aimDepth == 0 then pcall(rawset, inst, 'GetMouseCFrame', nil) aimTarget = nil end
@@ -1423,13 +1503,9 @@ local function buildEngine(C)
     end
     C.moveHoldUntil = 0 -- fights keep their hands off the character until then (the lift is a BodyVelocity)
 
-    -- true when a skill was started. The game's own stamina / cooldown / canuse checks stay in charge.
-    -- targetFn (optional) returns the live target position for aimed skills.
-    function C.castNextSkill(targetPos, targetFn)
-        if type(GG.canuse) == 'boolean' and GG.canuse == false then return false end
+    -- Starts one skill by name. true when it was started. targetFn (optional) returns the live target position.
+    local function startSkill(name, targetPos, targetFn)
         local now = os.clock()
-        local name = Pure.nextReady(chosenSkills(), readyAt, now)
-        if not name then return false end
         if type(GG.StamCheck) == 'function' then
             local ok, enough = pcall(GG.StamCheck, name)
             if ok and enough == false then readyAt[name] = now + 0.5 return false end
@@ -1442,30 +1518,83 @@ local function buildEngine(C)
         local inst = SC and SC.Skills and SC.Skills[CFG.STYLE]
         if def and inst and def.method and type(inst[def.method]) == 'function' then
             local hold = def.holdOption and optv(def.holdOption, def.hold) or def.hold
-            local total = (def.lift or 0) + hold
+            local total = (def.lift or 0) + (def.windup or 0) + hold
             readyAt[name] = now + math.max(skillCooldown(name), total) + 0.5
             if def.lift then C.moveHoldUntil = now + def.lift end
             local fn = targetFn or (targetPos and function() return targetPos end) or nil
-            local release = fn and aimOverride(inst, fn) or function() end
-            local finished = false
+            local release = fn and aimOverride(inst, fn, def.face) or function() end
+            local finished, started = false, os.clock()
+            local char = C.character()
+            C.log(string.format('cast %s: hold %.1fs, canuse=%s, marker "%s" %s, PB %s', name, total, tostring(GG.canuse),
+                CFG.STYLE, (char and char:FindFirstChild(CFG.STYLE)) and 'present' or 'MISSING', (char and char:FindFirstChild('PB')) and 'present' or 'absent'))
             task.spawn(function()
-                pcall(inst[def.method], inst, nil) -- returns when the skill is over
+                local ok, err = pcall(inst[def.method], inst, nil) -- returns when the skill is over
                 finished = true
                 release()
+                C.log(string.format('%s returned after %.2fs (%s)%s', name, os.clock() - started, ok and 'ok' or 'ERROR',
+                    ok and '' or (': ' .. tostring(err))))
+                if os.clock() - started < (def.lift or 0) + 0.5 then C.log(name .. ' ended too early: the game refused or cancelled it') end
             end)
             if def.fallbackKey and type(inst.FireInput) == 'function' then
                 task.spawn(function()
-                    local t0 = os.clock()
-                    -- hold until the time is up, the skill ended by itself, the target is gone or the window is lost
+                    local t0, lost = os.clock(), nil
+                    local minHold = (def.lift or 0) + (def.windup or 0)
+                    local nextSample = t0 + 0.5
+                    -- hold until the time is up, the skill ended by itself, the target has been gone 0.6 s, or stop
                     while os.clock() - t0 < total and not finished do
-                        if fn and not fn() then break end
-                        task.wait(0.1)
+                        if fn and os.clock() - t0 > minHold then
+                            if fn() then lost = nil else lost = lost or os.clock() if os.clock() - lost > 0.6 then C.log(name .. ': target lost, releasing') break end end
+                        end
+                        if os.clock() >= nextSample then
+                            nextSample = os.clock() + 0.5
+                            local c2 = C.character()
+                            C.log(string.format('  %s holding %.1fs: canuse=%s marker=%s PB=%s', name, os.clock() - t0, tostring(GG.canuse),
+                                (c2 and c2:FindFirstChild(CFG.STYLE)) and 'yes' or 'NO', (c2 and c2:FindFirstChild('PB')) and 'YES' or 'no'))
+                        end
+                        task.wait(0.05)
                     end
+                    C.log(string.format('%s: releasing %s after %.2fs (finished=%s)', name, def.fallbackKey, os.clock() - t0, tostring(finished)))
                     pcall(inst.FireInput, inst, Enum.KeyCode[def.fallbackKey])
+                end)
+            end
+            if def.face and fn then -- keep the character turned to the target while the laser charges
+                task.spawn(function()
+                    local t0 = os.clock()
+                    while os.clock() - t0 < total + 0.6 and not finished do
+                        local p, hrp = fn(), C.root()
+                        if p and hrp then
+                            GG.FaceMouse = false -- the game turns you to the real mouse while this is true
+                            local here = hrp.Position
+                            local at = C.toV3(p)
+                            C.faceTarget, C.faceUntil = p, os.clock() + 0.2
+                            if (at - here).Magnitude > 1 then hrp.CFrame = CFrame.lookAt(here, at) end
+                        end
+                        RunService.Heartbeat:Wait()
+                    end
+                    C.faceTarget = nil
                 end)
             end
             return true
         end
+        return nil -- no direct callback: caller falls back to the bound key
+    end
+
+    -- start one named skill now (Self Repair for the raid retreat). false when it is cooling down or the game says no.
+    function C.castByName(name)
+        if (readyAt[name] or 0) > os.clock() then return false end
+        if type(GG.canuse) == 'boolean' and GG.canuse == false then return false end
+        return startSkill(name) == true
+    end
+
+    -- true when a skill was started. The game's own stamina / cooldown / canuse checks stay in charge.
+    function C.castNextSkill(targetPos, targetFn)
+        if type(GG.canuse) == 'boolean' and GG.canuse == false then return false end
+        local now = os.clock()
+        local name = Pure.nextReady(chosenSkills(), readyAt, now)
+        if not name then return false end
+        local started = startSkill(name, targetPos, targetFn)
+        if started ~= nil then return started end
+        local def = CFG.DIRECT[name]
         local key = skillKey(name)
         if not key or not GPOInput.active() then
             readyAt[name] = now + 5 -- no callbacks object and no usable key; retry later
@@ -1485,8 +1614,8 @@ local function buildEngine(C)
             kind = kind,
             style = boss and optv('GPOBossStyle', 'Above') or optv('GPOMobStyle', 'Above'),
             dist = boss and optv('GPOBossDist', 14) or optv('GPOMobDist', 4),
-            height = boss and optv('GPOBossHeight', 10) or optv('GPOMobHeight', 8),
-            strike = optv('GPOStrikeHeight', 4),
+            height = boss and optv('GPOBossHeight', 10) or optv('GPOMobHeight', 10),
+            strike = optv('GPOStrikeHeight', 6),
             orbitSpeed = optv('GPOOrbitSpeed', 1.2),
             m1 = mode ~= 'Skills', skills = mode ~= 'M1', m1Range = 14,
             aim = tog('GPOAimLock', true),
@@ -1518,12 +1647,15 @@ local function buildEngine(C)
                         if near then
                             if o.aim then C.aimAt(tp) end
                             local fired, why = GPOInput.click()
+                            if (why or '') ~= C.m1.last then C.log('M1: ' .. tostring(why)) end
                             C.m1.last = why or ''
                             if fired then C.m1.fired = C.m1.fired + 1 end
                         else
+                            if C.m1.last ~= 'target out of M1 range' then C.log('M1: target out of range') end
                             C.m1.last = 'target out of M1 range'
                         end
                     else
+                        if C.m1.last ~= 'no tool in hand' then C.log('M1: no tool in hand') end
                         C.m1.last = 'no tool in hand'
                     end
                     task.wait(0.06 + math.random() * 0.04)
@@ -2389,11 +2521,17 @@ local function buildTools(C)
         C.conns[#C.conns + 1] = noteRemote.OnClientEvent:Connect(function(text)
             local kind, a, b = Pure.parseNote(text)
             if not kind then return end
+            C.log('note: ' .. kind .. ' | ' .. Pure.stripTags(text) .. ' | mover=' .. GPOMove.mode() .. ' fire=' .. tostring(tog('GPOFireSkill', true)))
             local alertOn = tog('BG_WorldAlert', true)
             if kind == 'tpcheck' or kind == 'axis' or kind == 'flight' or kind == 'noclip' then
                 Guard.alerts = Guard.alerts + 1
                 Guard.last = Pure.stripTags(text)
+                Guard.counts[kind] = (Guard.counts[kind] or 0) + 1
                 Guard.fastUntil = os.clock() + 6 -- the skill was not fired in time: fire faster
+                if kind == 'tpcheck' and type(b) == 'number' and b > 0 then
+                    -- the note names the limit it measured against: stay under it for a while
+                    Guard.cap, Guard.capUntil = math.max(20, b * 0.9), os.clock() + 15
+                end
                 GPOMove.lastPulse = -1e9
                 if tog('BG_AlertWatch', false) then
                     Guard.scale = Pure.scaleAfterAlert(Guard.scale)
@@ -2409,6 +2547,7 @@ local function buildTools(C)
             elseif kind == 'fruitdrop' then
                 if alertOn then notify('Devil fruit drop: check your backpack') end
             elseif kind == 'lava' then
+                if C.raid then C.raid.lavaNote = os.clock() end
                 if alertOn then notify('Lava is rising') end
             elseif kind == 'soulking' then
                 if alertOn then notify('The Soul King is performing') end
@@ -3299,6 +3438,82 @@ local function buildMovement(C)
         if Toggles.GAJesus.Value then jesusTick(dt) else jesusOff() end
     end)
 
+    -- ---------- mover trial ----------
+    -- Walks the same out-and-back route (120 studs each way along +X) once per setting and counts the server notes
+    -- (TP Check, Axis, Flight, Noclip) each one earned, then keeps the best setting. Stand in open space.
+    local TRIALS = {
+        { 'Hops (game Geppo)', 'Geppo / Sky Walk', true, 0.3, 60 },
+        { 'Velocity, fire 0.3 s, 60', 'Velocity', true, 0.3, 60 },
+        { 'Velocity, fire 0.2 s, 60', 'Velocity', true, 0.2, 60 },
+        { 'Velocity, fire 0.2 s, 80', 'Velocity', true, 0.2, 80 },
+        { 'Body velocity, fire 0.3 s, 60', 'Body velocity', true, 0.3, 60 },
+        { 'Body velocity, fire 0.2 s, 80', 'Body velocity', true, 0.2, 80 },
+        { 'Glide, fire 0.2 s, 60', 'Glide', true, 0.2, 60 },
+        { 'Glide, NO fire, 60 (control)', 'Glide', false, 0.3, 60 },
+    }
+    local trialBusy = false
+    local function runTrial()
+        if trialBusy then return C.notify('A mover trial is already running.') end
+        local hrp0 = C.root()
+        if not hrp0 then return C.notify('No character.') end
+        trialBusy = true
+        local gen = C.travelGen
+        task.spawn(function()
+            local saved = {
+                mode = Options.GPOMoveMode.Value, fire = Toggles.GPOFireSkill.Value, pulse = Options.GPOPulse.Value,
+                speed = Options.GPOSpeed.Value, cap = Toggles.GPOAdaptiveCap and Toggles.GPOAdaptiveCap.Value,
+            }
+            local origin = C.toPos(hrp0.Position)
+            local out = { x = origin.x + 120, y = origin.y, z = origin.z }
+            local results = {}
+            C.log('=== mover trial: origin ' .. string.format('%.0f %.0f %.0f', origin.x, origin.y, origin.z) .. ' ===')
+            C.notify('Mover trial started: ' .. #TRIALS .. ' runs, about 2 minutes. Panic stop cancels it.')
+            if Toggles.GPOAdaptiveCap then Toggles.GPOAdaptiveCap:SetValue(false) end -- measure the raw setting
+            local function alive() return trialBusy and C.travelGen == gen end
+            for _, t in ipairs(TRIALS) do
+                if not alive() then break end
+                Options.GPOMoveMode:SetValue(t[2])
+                Toggles.GPOFireSkill:SetValue(t[3])
+                Options.GPOPulse:SetValue(t[4])
+                Options.GPOSpeed:SetValue(t[5])
+                Guard.cap, Guard.capUntil, Guard.scale = nil, 0, 1
+                local a0, p0, t0 = Guard.alerts, GPOMove.pulses, os.clock()
+                for _, pt in ipairs({ out, origin }) do
+                    if alive() then C.glideTo(pt, alive, 14) end
+                end
+                local dur = os.clock() - t0
+                task.wait(4) -- late notes
+                local r = { label = t[1], notes = Guard.alerts - a0, dur = dur, fires = GPOMove.pulses - p0, t = t }
+                results[#results + 1] = r
+                C.log(string.format('trial "%s": %d server notes, %.1fs, %d skill fires', r.label, r.notes, r.dur, r.fires))
+                task.wait(4) -- let the server threshold fall back
+            end
+            -- restore, then keep the best finished run: fewest notes, then fastest
+            Options.GPOMoveMode:SetValue(saved.mode)
+            Toggles.GPOFireSkill:SetValue(saved.fire)
+            Options.GPOPulse:SetValue(saved.pulse)
+            Options.GPOSpeed:SetValue(saved.speed)
+            if Toggles.GPOAdaptiveCap then Toggles.GPOAdaptiveCap:SetValue(saved.cap ~= false) end
+            Guard.cap, Guard.capUntil = nil, 0
+            trialBusy = false
+            if #results == 0 then return C.notify('Mover trial cancelled.') end
+            table.sort(results, function(a, b)
+                if a.notes ~= b.notes then return a.notes < b.notes end
+                return a.dur < b.dur
+            end)
+            local best = results[1]
+            local t = best.t
+            Options.GPOMoveMode:SetValue(t[2])
+            Toggles.GPOFireSkill:SetValue(t[3])
+            Options.GPOPulse:SetValue(t[4])
+            Options.GPOSpeed:SetValue(t[5])
+            for i, r in ipairs(results) do C.log(string.format('rank %d: %s | %d notes | %.1fs', i, r.label, r.notes, r.dur)) end
+            C.notify(string.format('Trial done. Best: %s (%d notes, %.1fs). Applied it; full ranking is in the log.', best.label, best.notes, best.dur))
+        end)
+    end
+    G:AddButton({ Text = 'Run mover trial (8 runs, 240 studs each)', Func = runTrial,
+        Tooltip = 'Stand in open space or air. Tries each mover and skill-fire setting on the same route, counts the server notes each one earns, then applies the best. Results go to the debug log.' })
+
     -- Sprint through the game's own Run callback (General Settings > Move)
     Toggles.GPOSprint:OnChanged(function()
         if not GPOMove.setSprint(Toggles.GPOSprint.Value) and Toggles.GPOSprint.Value then
@@ -3309,6 +3524,164 @@ local function buildMovement(C)
     C.onCleanup(function()
         jesusOff()
         GPOMove.setSprint(false)
+    end)
+end
+
+-- ================================================================
+--  BUILDER raid: survive the Law raid (and anything else with rising lava)
+--  Nothing here comes from the dumps (the raid is not in them). What it uses is generic:
+--    * low-HP retreat: climb 50 studs and Self Repair until healed
+--    * lava: parts whose own or parent name contains "lava" set a floor the movement never goes under
+--      (the part names are an ASSUMPTION; the log prints the surface height it found so you can check it)
+--    * return: you save the door and arena points yourself, and after a respawn it noclips back to them
+-- ================================================================
+local function buildRaid(C)
+    local Options, Toggles, ui, LP, RunService = C.Options, C.Toggles, C.ui, C.LocalPlayer, C.RunService
+    local g = ui.gSafe
+    local raid = { door = nil, arena = nil, returning = false, retreating = false, retreatY = nil, lavaNote = -1e9 }
+    C.raid = raid
+
+    g:AddDivider()
+    g:AddLabel('Raid safety (Law raid)')
+    g:AddToggle('GPORaidGuard', { Text = 'Raid survival', Default = false,
+        Tooltip = 'Low HP: climb away and Self Repair until healed. Lava: never go under the lava surface. Not in the dumps, so unverified in game.' })
+    g:AddSlider('GPORaidHP', { Text = 'Retreat below HP %', Default = 55, Min = 10, Max = 90, Rounding = 0 })
+    g:AddToggle('GPORaidLava', { Text = 'Stay above lava (finds parts named lava)', Default = true })
+    g:AddToggle('GPORaidReturn', { Text = 'Return to the raid after dying', Default = false,
+        Tooltip = 'After a respawn: noclip to the saved door point, then the saved arena point; farms resume when it arrives.' })
+    g:AddButton({ Text = 'Save door point here', Func = function()
+        local hrp = C.root()
+        if hrp then raid.door = C.toPos(hrp.Position) C.notify(string.format('Door point saved: %.0f %.0f %.0f', raid.door.x, raid.door.y, raid.door.z)) C.log('raid door saved') end
+    end })
+    g:AddButton({ Text = 'Save arena point here', Func = function()
+        local hrp = C.root()
+        if hrp then raid.arena = C.toPos(hrp.Position) C.notify(string.format('Arena point saved: %.0f %.0f %.0f', raid.arena.x, raid.arena.y, raid.arena.z)) C.log('raid arena saved') end
+    end })
+    g:AddButton({ Text = 'Return to the raid now', Func = function() C.raidReturn() end })
+
+    -- ---------- noclip (client): parts of the character stop colliding ----------
+    local noclipConn
+    function C.setNoclip(on)
+        if on and not noclipConn then
+            noclipConn = RunService.Stepped:Connect(function()
+                local char = C.character()
+                if not char then return end
+                for _, d in ipairs(char:GetDescendants()) do
+                    if d:IsA('BasePart') and d.CanCollide then d.CanCollide = false end
+                end
+            end)
+        elseif not on and noclipConn then
+            noclipConn:Disconnect()
+            noclipConn = nil
+        end
+    end
+    ui.moveTools:AddToggle('GPONoclip', { Text = 'Noclip (client)', Default = false,
+        Tooltip = 'The server has a "Noclip Detection" note; use briefly.',
+        Callback = function(v) C.setNoclip(v) end })
+
+    -- ---------- lava floor ----------
+    local scanning = false
+    local function scanLava()
+        if scanning then return end
+        scanning = true
+        task.spawn(function()
+            local top, n = nil, 0
+            for _, d in ipairs(workspace:GetDescendants()) do
+                n = n + 1
+                if n % 4000 == 0 then task.wait() end
+                if d:IsA('BasePart') and d.Size.X > 15 and d.Size.Z > 15 then
+                    local nm = d.Name:lower()
+                    local pn = d.Parent and d.Parent.Name:lower() or ''
+                    if nm:find('lava', 1, true) or pn:find('lava', 1, true) then
+                        local y = d.Position.Y + d.Size.Y / 2
+                        if not top or y > top then top = y end
+                    end
+                end
+            end
+            local was = Guard.minY
+            Guard.minY = top and (top + 12) or nil
+            if top and (not was or math.abs(was - (top + 12)) > 2) then
+                C.log(string.format('lava surface found at Y=%.1f; floor set to %.1f', top, top + 12))
+            elseif not top and was then
+                C.log('no lava parts found any more; floor cleared')
+            end
+            scanning = false
+        end)
+    end
+
+    local scanAt, healAt = 0, 0
+    C.onHeartbeat(function(dt)
+        local on = Toggles.GPORaidGuard.Value
+        if not on then
+            if raid.retreating then raid.retreating = false end
+            Guard.minY = nil
+            return
+        end
+        local now = os.clock()
+        if Toggles.GPORaidLava.Value then
+            local gap = (now - raid.lavaNote < 90) and 1 or 4
+            if now >= scanAt then scanAt = now + gap scanLava() end
+        else
+            Guard.minY = nil
+        end
+        local hrp, hum = C.root(), C.humanoid()
+        if not hrp or not hum or hum.Health <= 0 or raid.returning then return end
+        local frac = Pure.healthFraction(hum.Health, hum.MaxHealth) or 1
+        local limit = Options.GPORaidHP.Value / 100
+        if not raid.retreating and frac < limit then
+            raid.retreating = true
+            raid.retreatY = hrp.Position.Y + 50
+            C.log(string.format('raid retreat: HP %.0f%%, climbing to Y=%.0f', frac * 100, raid.retreatY))
+        elseif raid.retreating and frac >= math.max(limit + 0.2, 0.8) then
+            raid.retreating = false
+            C.log('raid retreat over: HP back to ' .. math.floor(frac * 100) .. '%')
+        end
+        local below = Guard.minY and hrp.Position.Y < Guard.minY - 2
+        if raid.retreating or below then
+            local targetY = raid.retreating and raid.retreatY or (Guard.minY + 10)
+            if Guard.minY and targetY < Guard.minY then targetY = Guard.minY + 10 end
+            local vy = math.clamp((targetY - hrp.Position.Y) * 4, -20, 70)
+            hrp.AssemblyLinearVelocity = Vector3.new(0, vy, 0)
+            GPOMove.velAt = now
+            GPOMove.pulse(Vector3.new(0, 1, 0))
+            if raid.retreating and now >= healAt then
+                healAt = now + 2
+                if C.castByName('Self Repair') then C.log('raid retreat: Self Repair started') end
+            end
+        end
+    end)
+
+    -- ---------- return after dying ----------
+    local returnGen = 0
+    function C.raidReturn()
+        if not raid.door and not raid.arena then return C.notify('Save a door point or an arena point first.') end
+        returnGen = returnGen + 1
+        local mine, travel = returnGen, C.travelGen
+        raid.returning = true
+        task.spawn(function()
+            C.log('raid return: started')
+            task.wait(1.5) -- let the respawn settle
+            local noclip = Toggles.GPONoclip.Value
+            C.setNoclip(true)
+            local function alive() return returnGen == mine and C.travelGen == travel and raid.returning end
+            for _, pt in ipairs({ raid.door, raid.arena }) do
+                if pt and alive() then C.glideTo(pt, alive, 60) end
+            end
+            if not noclip then C.setNoclip(false) end
+            if returnGen == mine then raid.returning = false end
+            C.log('raid return: finished')
+        end)
+    end
+    C.conns[#C.conns + 1] = LP.CharacterAdded:Connect(function()
+        if Toggles.GPORaidGuard.Value and Toggles.GPORaidReturn.Value and (raid.door or raid.arena) then
+            raid.retreating = false
+            C.raidReturn()
+        end
+    end)
+
+    C.onCleanup(function()
+        C.setNoclip(false)
+        Guard.minY = nil
     end)
 end
 
@@ -3337,7 +3710,7 @@ return function(State, Tabs, Services, Library)
     if not ok then warn('[GPO] engine failed, nothing else can run: ' .. tostring(err)) return end
     for _, part in ipairs({
         { 'layout', buildLayout }, { 'farms', buildFarms }, { 'tools', buildTools },
-        { 'visuals', buildVisuals }, { 'movement', buildMovement },
+        { 'visuals', buildVisuals }, { 'movement', buildMovement }, { 'raid', buildRaid },
     }) do
         local okPart, errPart = pcall(part[2], C)
         if not okPart then warn('[GPO] ' .. part[1] .. ' failed: ' .. tostring(errPart)) end
