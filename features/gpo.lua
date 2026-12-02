@@ -145,6 +145,23 @@ function Pure.adaptiveCap(speed, cap, now, capUntil)
     return math.min(speed, cap)
 end
 
+-- densest group of points: for each point count the others within `radius` (flat distance); the best group wins, ties go to
+-- the one closest to `prefer`. Returns the group's average position and its size, or nil for an empty list.
+function Pure.clusterCenter(points, radius, prefer)
+    local bestN, bestCenter, bestD = 0, nil, math.huge
+    for _, a in ipairs(points) do
+        local n, sx, sy, sz = 0, 0, 0, 0
+        for _, b in ipairs(points) do
+            local dx, dz = a.x - b.x, a.z - b.z
+            if dx * dx + dz * dz <= radius * radius then n = n + 1 sx = sx + b.x sy = sy + b.y sz = sz + b.z end
+        end
+        local center = { x = sx / n, y = sy / n, z = sz / n }
+        local d = prefer and ((center.x - prefer.x) ^ 2 + (center.z - prefer.z) ^ 2) or 0
+        if n > bestN or (n == bestN and d < bestD) then bestN, bestCenter, bestD = n, center, d end
+    end
+    return bestCenter, bestN
+end
+
 -- arrive above a compass point
 function Pure.arrivalPoint(p, lift) return { x = p.x, y = p.y + lift, z = p.z } end
 
@@ -1076,13 +1093,13 @@ local function buildLayout(C)
     ui.gPlace:AddLabel('Mobs (every mob farm)')
     ui.gPlace:AddDropdown('GPOMobStyle', { Text = 'Stand', Values = STYLES, Default = 2 })
     ui.gPlace:AddSlider('GPOMobDist', { Text = 'Distance', Default = 4, Min = 1, Max = 20, Rounding = 0 })
-    ui.gPlace:AddSlider('GPOMobHeight', { Text = 'Height (hover height for Above)', Default = 10, Min = -3, Max = 60, Rounding = 0 })
+    ui.gPlace:AddSlider('GPOMobHeight', { Text = 'Height (hover height for Above)', Default = 30, Min = -3, Max = 60, Rounding = 0 })
     ui.gPlace:AddDivider()
     ui.gPlace:AddLabel('Bosses (every boss farm)')
     ui.gPlace:AddDropdown('GPOBossStyle', { Text = 'Stand', Values = STYLES, Default = 2 })
     ui.gPlace:AddSlider('GPOBossDist', { Text = 'Distance / orbit radius', Default = 14, Min = 3, Max = 60, Rounding = 0 })
-    ui.gPlace:AddSlider('GPOBossHeight', { Text = 'Height', Default = 10, Min = 2, Max = 60, Rounding = 0,
-        Tooltip = 'M1 only reaches about 14 studs; use Skills above that.' })
+    ui.gPlace:AddSlider('GPOBossHeight', { Text = 'Height', Default = 35, Min = 2, Max = 60, Rounding = 0,
+        Tooltip = 'M1 only reaches about 14 studs; use Skills above that. Missile Shower is aimed at the target from up here, so Law raid scientists\' fruit attacks stay below you. Untested height: the server may send a Flight Strike note above ~15 studs of floor distance.' })
     ui.gPlace:AddDivider()
     ui.gPlace:AddToggle('GPOStayHigh', { Text = 'Stay high between attacks', Default = true,
         Tooltip = 'Hover at the Height above, dive to the strike height when an M1 is ready and the target is near, rise again after. Only used when the attack mode includes M1; skill-only fights just hover.' })
@@ -1103,6 +1120,8 @@ local function buildLayout(C)
     ui.gSafe:AddToggle('GAMoveCursor', { Text = 'Move cursor to target (can lock the mouse)', Default = false,
         Callback = function(v) C.setCursorWarp(v) end })
     ui.gSafe:AddLabel('Panic key'):AddKeyPicker('GAPanicKey', { Default = 'RightControl', NoUI = true, Mode = 'Hold', Text = 'Panic key' })
+    ui.gSafe:AddToggle('GPOFallGuard', { Text = 'Fall guard (brake a long fall)', Default = true,
+        Tooltip = 'If you fall faster than 45 studs/s with more than 10 studs of floor under you (knocked out of the air, ragdoll, a failed hop), the downward speed is cut to 20 studs/s and a Geppo fire goes out, so you land without the fall damage. It only ever slows a fall.' })
     ui.gSafe:AddToggle('GPOAntiAFK', { Text = 'Anti-AFK (no 20 min idle kick)', Default = true,
         Tooltip = 'Answers Roblox\'s idle event with a virtual click, so a long farm is not kicked for inactivity.' })
     ui.gSafe:AddToggle('GALoopCounter', { Text = 'Loop counter box', Default = true, Callback = function(v) C.showCounter(v) end })
@@ -1126,15 +1145,22 @@ local function buildLayout(C)
         if bp then for _, t in ipairs(bp:GetChildren()) do if t:IsA('Tool') then names[#names + 1] = t.Name end end end
         Options.GPOWeapon:SetValues(names)
     end })
-    ui.attack:AddDropdown('GPOAttack', { Text = 'Attack mode', Values = { 'M1', 'Skills', 'M1 + Skills' }, Default = 3 })
+    ui.attack:AddDropdown('GPOAttack', { Text = 'Attack mode', Values = { 'M1', 'Skills', 'M1 + Skills' }, Default = 2 })
     ui.attack:AddToggle('GPOAimLock', { Text = 'Aim camera at target', Default = false,
         Tooltip = 'Off by default. On: your camera is turned to the target every swing. Skills and the laser aim without it.' })
 
     -- ---------- Combat > Skills ----------
-    ui.skills:AddDropdown('GPOSkills', { Text = 'Skills to use', Values = C.skillNames(), Multi = true, Default = { ['Laser Pulsar'] = true, ['Missle Shower'] = true },
+    ui.skills:AddDropdown('GPOSkills', { Text = 'Skills to use', Values = C.skillNames(), Multi = true, Default = { ['Missle Shower'] = true },
         Tooltip = 'Read from PlayerGui.Keys.Frame (KeySetup). Press Refresh after you change style or tool. The game\'s own stamina, cooldown and key bindings still apply.' })
     ui.skills:AddToggle('GPOSkillHover', { Text = 'Stay in the air while a skill runs', Default = true,
         Tooltip = 'Holds your height after the Missile Shower lift (and during the laser) so you do not fall. Not used while a fight is placing you.' })
+    ui.skills:AddToggle('GPOChainTargets', { Text = 'Missile Shower moves on to the next target', Default = true,
+        Tooltip = 'When the target dies during a hold, the aim jumps to the nearest live one instead of releasing, so the next cast does not wait out the cooldown. Stops when nothing is left in range.' })
+    ui.skills:AddToggle('GPOClusterAim', { Text = 'Aim at the densest group (mob farms)', Default = true,
+        Tooltip = 'Aims the rain at the middle of the largest cluster of same-name mobs near you, so one hold hits as many as possible. Mobs are not pulled together; this only picks the best spot.' })
+    ui.skills:AddSlider('GPOClusterRadius', { Text = 'Group radius (studs)', Default = 14, Min = 4, Max = 40, Rounding = 0,
+        Tooltip = 'How close mobs must be to count as one group. The real Missile Shower splash radius is not in the dump, so this is a guess; tune it from what you see.' })
+    ui.skills:AddSlider('GPOChainRange', { Text = 'Next-target range (studs)', Default = 120, Min = 30, Max = 400, Rounding = 0 })
     ui.skills:AddSlider('GPOLaserHold', { Text = 'Laser Pulsar charge (s)', Default = 1.5, Min = 0.5, Max = 10, Rounding = 1,
         Tooltip = 'Held after a 0.4 s windup. The laser fires on release, along the way your character faces; it is turned to the target while charging.' })
     ui.skills:AddSlider('GPOMissileHold', { Text = 'Missile Shower hold (s)', Default = 8, Min = 2, Max = 10, Rounding = 1,
@@ -1907,16 +1933,60 @@ local function buildEngine(C)
         return true
     end
 
+    -- Aim for a held skill (Missile Shower). It follows the current target; when that one dies it moves on to the next
+    -- live one by itself, so the hold is not released and the next cast does not wait out the cooldown. For mob farms it
+    -- aims at the middle of the densest group of same-name mobs (Missile Shower rains on an area; its splash radius is not
+    -- in the dump, so the group radius is a setting). nextList (optional) returns the live targets that may follow.
+    function C.makeAimFn(target, kind, nextList)
+        local cur = target
+        local cache, cacheAt = nil, 0
+        return function()
+            local now = os.clock()
+            local hrp = C.root()
+            if not (cur and cur.model.Parent and cur.hum.Health > 0 and C.rootOf(cur.model)) then
+                cur = nil
+                if not tog('GPOChainTargets', true) or not hrp then return nil end
+                local list = nextList and nextList() or C.liveMobs(target.name)
+                local here = C.toPos(hrp.Position)
+                local range = optv('GPOChainRange', 120)
+                local near = {}
+                for _, m in ipairs(list) do
+                    if Pure.dist(m.pos, here) <= range then near[#near + 1] = m end
+                end
+                cur = Pure.nearest(near, here)
+                if not cur then return nil end
+                C.log('aim moved on to ' .. cur.name)
+                cache = nil
+            end
+            local r = C.rootOf(cur.model)
+            if not r then return nil end
+            local pos = C.toPos(r.Position)
+            if kind == 'mob' and tog('GPOClusterAim', true) then
+                if not cache or now - cacheAt > 0.4 then
+                    cacheAt = now
+                    local pts = {}
+                    for _, m in ipairs(C.liveMobs(cur.name)) do
+                        if hrp and Pure.dist(m.pos, C.toPos(hrp.Position)) <= optv('GPOChainRange', 120) then pts[#pts + 1] = m.pos end
+                    end
+                    local c, n = Pure.clusterCenter(pts, optv('GPOClusterRadius', 14), pos)
+                    cache = c and { pos = c, n = n } or { pos = pos, n = 1 }
+                end
+                return cache.pos
+            end
+            return pos
+        end
+    end
+
     -- ---------- one fight routine for every farm ----------
     -- kind: 'mob' or 'boss' picks the position settings from General Settings > Place.
     function C.fightOptions(kind, extra)
         local boss = kind == 'boss'
-        local mode = optv('GPOAttack', 'M1 + Skills')
+        local mode = optv('GPOAttack', 'Skills')
         local o = {
             kind = kind,
             style = boss and optv('GPOBossStyle', 'Above') or optv('GPOMobStyle', 'Above'),
             dist = boss and optv('GPOBossDist', 14) or optv('GPOMobDist', 4),
-            height = boss and optv('GPOBossHeight', 10) or optv('GPOMobHeight', 10),
+            height = boss and optv('GPOBossHeight', 35) or optv('GPOMobHeight', 30),
             strike = optv('GPOStrikeHeight', 6),
             orbitSpeed = optv('GPOOrbitSpeed', 1.2),
             m1 = mode ~= 'Skills', skills = mode ~= 'M1', m1Range = 14,
@@ -1964,11 +2034,15 @@ local function buildEngine(C)
                 end
             end)
         end
+        local aimFn
         if o.skills then
             task.spawn(function()
                 while on() do
                     local tp = tpos()
-                    if tp and C.equipWeapon() then C.castNextSkill(tp, tpos) end
+                    if tp and C.equipWeapon() then
+                        aimFn = aimFn or C.makeAimFn(target, o.kind, o.nextList)
+                        C.castNextSkill(tp, aimFn)
+                    end
                     task.wait(0.25)
                 end
             end)
@@ -2040,6 +2114,27 @@ local function buildEngine(C)
     function C.panicStop() C.stopAll() end
 
     -- status label: what the farm says, plus what the mover is doing
+    do
+        local fgNext = 0
+        C.onHeartbeat(function()
+            if not C.Toggles.GPOFallGuard or not C.Toggles.GPOFallGuard.Value then return end
+            local char, hum, hrp = C.character(), C.humanoid(), C.root()
+            if not char or not hum or not hrp or hum.Health <= 0 then return end
+            local v = hrp.AssemblyLinearVelocity
+            if v.Y > -45 then return end
+            local floor = GPOSafe.floorY(C.toPos(hrp.Position))
+            local h = floor and hrp.Position.Y - floor
+            if not h or h < 10 then return end
+            hrp.AssemblyLinearVelocity = Vector3.new(v.X, -20, v.Z)
+            GPOMove.pulse(Vector3.new(0, -1, 0))
+            local now = os.clock()
+            if now >= fgNext then
+                fgNext = now + 2
+                C.log(string.format('fall guard: braked %.0f studs/s at %.0f studs above the floor (state %s)', v.Y, h, tostring(hum:GetState())))
+            end
+        end)
+    end
+
     do
         local okIdle, conn = pcall(function()
             return LP.Idled:Connect(function()
@@ -4026,6 +4121,7 @@ local function buildRaid(C)
         local part = f and f:FindFirstChild(name)
         return part and part:IsA('BasePart') and C.toPos(part.Position) or nil
     end
+    raid.coreStand, raid.coreAim = nil, nil
     function raid.doorPoint() return raid.door or factoryPoint('FactoryEntrence') end
     function raid.arenaPoint() return raid.arena or factoryPoint('BossSpawn') end
 
@@ -4072,6 +4168,29 @@ local function buildRaid(C)
         local hrp = C.root()
         if hrp then raid.arena = C.toPos(hrp.Position) C.notify(string.format('Arena point saved: %.0f %.0f %.0f', raid.arena.x, raid.arena.y, raid.arena.z)) C.log('raid arena saved') end
     end })
+    g:AddButton({ Text = 'Save core STAND point here', Func = function()
+        local hrp = C.root()
+        if hrp then raid.coreStand = C.toPos(hrp.Position) C.notify(string.format('Core stand point saved: %.0f %.0f %.0f', raid.coreStand.x, raid.coreStand.y, raid.coreStand.z)) C.log('raid core stand saved') end
+    end })
+    g:AddButton({ Text = 'Save core AIM point (my position)', Func = function()
+        local hrp = C.root()
+        if hrp then raid.coreAim = C.toPos(hrp.Position) C.notify(string.format('Core aim point saved: %.0f %.0f %.0f', raid.coreAim.x, raid.coreAim.y, raid.coreAim.z)) C.log('raid core aim saved (position)') end
+    end })
+    g:AddButton({ Text = 'Save core AIM point (cursor, in 5 s)', Func = function()
+        C.notify('Put the cursor on the Slime Core now. Saving in 5 s.')
+        task.delay(5, function()
+            local hit = LP:GetMouse().Hit
+            if hit then
+                raid.coreAim = C.toPos(hit.Position)
+                C.notify(string.format('Core aim point saved: %.0f %.0f %.0f', raid.coreAim.x, raid.coreAim.y, raid.coreAim.z))
+                C.log('raid core aim saved (cursor)')
+            end
+        end)
+    end })
+    g:AddToggle('GPORaidSpot', { Text = 'Shoot the saved core spot when no core is detected', Default = true,
+        Tooltip = 'Needs a STAND and an AIM point. With no target found in the Factory, you fly to the stand point and cast your skills at the aim point.' })
+    g:AddSlider('GPORaidCoreHP', { Text = 'Treat Factory targets with at least this much max HP as the core', Default = 7500, Min = 1000, Max = 60000, Rounding = 0,
+        Tooltip = 'The Slime Core name is not in any dump. In the video its HP bars read 8000, 16000, 24000, 32000. Scientists are far below that. The first big target found is written to the log with its name.' })
     g:AddButton({ Text = 'Return to the raid now', Func = function() C.raidReturn() end })
 
     -- ---------- noclip (client): parts of the character stop colliding ----------
@@ -4222,6 +4341,29 @@ local function buildRaid(C)
         'Fights the Slime Core of each stage, then Law, near the Factory. Turn on Raid survival (Safety tab) too: it keeps you above Factory.Lava and retreats at low HP.')
     ui.farmBoss:AddInput('GPORaidTargets', { Text = 'Raid target names', Default = 'Slime, Core, Law', Placeholder = 'comma separated',
         Tooltip = 'A guess: the real Slime Core name is not in the dumps. Read it off the health bar in the raid and fix it here.' })
+    -- live raid targets inside the Factory: names from the setting, Scientists and Law, and anything with at least the big-HP
+    -- threshold (the Slime Core). Returns all of them and the Scientists alone (they make the core vulnerable, so they go first).
+    local function raidTargets()
+        local area = factoryPoint('factoryArea')
+        local pats = Pure.splitList(Options.GPORaidTargets.Value)
+        for _, p in ipairs(CFG.FACTORY_PATTERNS) do pats[#pats + 1] = p end
+        local bigHP = optv('GPORaidCoreHP', 7500)
+        local list, sci = {}, {}
+        for _, m in ipairs(C.liveMobs(nil)) do
+            if not area or Pure.dist(m.pos, area) <= 400 then -- only inside the Factory
+                local big = m.hum.MaxHealth >= bigHP
+                if big and not raid.bigSeen then
+                    raid.bigSeen = true
+                    C.log(string.format('raid: big target "%s" maxHP %.0f at %.0f %.0f %.0f', m.name, m.hum.MaxHealth, m.pos.x, m.pos.y, m.pos.z))
+                end
+                if Pure.matchesAny(m.name, pats) or big then
+                    list[#list + 1] = m
+                    if m.name:lower():find('scientist', 1, true) then sci[#sci + 1] = m end
+                end
+            end
+        end
+        return list, sci
+    end
     C.job('GALawRaid', function(alive)
         while alive() do
             local reason = C.pauseReason('boss')
@@ -4229,14 +4371,23 @@ local function buildRaid(C)
                 C.setStatus('paused: ' .. reason)
                 task.wait(0.5)
             else
-                local area = factoryPoint('factoryArea')
-                local list = {}
-                for _, m in ipairs(C.liveMobs(Pure.splitList(Options.GPORaidTargets.Value))) do
-                    if not area or Pure.dist(m.pos, area) <= 400 then list[#list + 1] = m end -- only inside the Factory
-                end
-                local target = C.nearestOf(list)
+                local list, sci = raidTargets()
+                local target = C.nearestOf(#sci > 0 and sci or list)
                 if target then
-                    if C.fight(target, alive, C.fightOptions('boss', { label = 'Law raid: ' })) then C.bump('Raid kills') end
+                    if C.fight(target, alive, C.fightOptions('boss', { label = 'Law raid: ', nextList = function()
+                        local l, sc = raidTargets()
+                        return #sc > 0 and sc or l
+                    end })) then C.bump('Raid kills') end
+                elseif tog('GPORaidSpot', true) and raid.coreStand and raid.coreAim then
+                    local hrp = C.root()
+                    if hrp and Pure.dist(C.toPos(hrp.Position), raid.coreStand) > 8 then
+                        C.setStatus('Law raid: going to the saved core stand point')
+                        C.glideTo(raid.coreStand, alive, 40)
+                    else
+                        C.setStatus('Law raid: shooting the saved core spot')
+                        C.castNextSkill(raid.coreAim, function() return raid.coreAim end)
+                        task.wait(0.3)
+                    end
                 else
                     local arena, hrp = raid.arenaPoint(), C.root()
                     if arena and hrp and Pure.dist(C.toPos(hrp.Position), arena) > 60 then
