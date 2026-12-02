@@ -1071,6 +1071,10 @@ local function buildLayout(C)
     -- ---------- General Settings > Move ----------
     ui.gMove:AddDropdown('GPOMoveMode', { Text = 'Mover', Values = { 'Geppo / Sky Walk', 'Velocity', 'Body velocity', 'Glide', 'Cyborg Flight' }, Default = 2,
         Tooltip = 'Velocity: sets the character velocity toward the goal. Body velocity: the same, through a BodyVelocity named geppo like the game makes. Glide: small CFrame steps. Geppo / Sky Walk: far trips are the game\'s own hops. Cyborg Flight: the game\'s own T flight (Cyborg only), so the server sees real flight; you hover at any height. Whatever else you pick, the Geppo skill remote is fired while you move (next toggle).' })
+    ui.gMove:AddToggle('GPOSmartPath', { Text = 'Smart pathfinding (route around walls)', Default = true,
+        Tooltip = 'Travel and mob / boss approaches test the straight line first. If a wall is in the way it finds a route with PathfindingService and follows it, cutting corners only where it can see. Stuck three times: noclip for 5 s (next toggle).' })
+    ui.gMove:AddToggle('GPOPathNoclip', { Text = 'Noclip when stuck (last resort)', Default = true,
+        Tooltip = 'Only after pathfinding and re-planning failed three times in a row. Noclip is switched off again afterwards.' })
     ui.gMove:AddToggle('GPOAvoidZipline', { Text = 'Never ride ziplines', Default = true,
         Tooltip = 'While a farm or travel moves you, the game\'s zipline detection is switched off, and a ride that already started is left the way the jump button does. Restored a few seconds after you stop.' })
     ui.gMove:AddToggle('GPOFireSkill', { Text = 'Fire Geppo skill while moving', Default = true,
@@ -1284,7 +1288,7 @@ local function buildEngine(C)
     end
 
     -- walk or hop to goal. alive() ends it. lookAt (optional pos table) is what you face on the way.
-    function C.glideTo(goal, alive, timeout, lookAt)
+    function C.glideRaw(goal, alive, timeout, lookAt)
         local t0 = os.clock()
         while alive() do
             local hrp = C.root()
@@ -1314,6 +1318,146 @@ local function buildEngine(C)
             C.notify('Remote kept failing; all automation switched off.')
         end
         return false, res
+    end
+
+    -- ---------- smart pathing ----------
+    -- Travel that does not fly into walls. The straight line is tested with a sphere cast (the body is about 5 studs wide, solid
+    -- parts only, water and moving things ignored). If it is clear we fly it. If not, PathfindingService finds a route over the
+    -- ground, flown 3 studs up, and each step aims at the farthest waypoint that can be seen without touching anything, so
+    -- corners are cut but walls never are. Stuck for 1.5 s: re-plan; stuck three times: noclip for a few seconds as the last
+    -- resort (Move > "Noclip when stuck"). Geometry that has not streamed in yet cannot be seen by a ray: the farm re-tests
+    -- as you get closer. The server-side movement checks are not in the dump; staying out of walls and near the ground is
+    -- what avoids the Noclip / Flight notes seen in the logs, and the usual speed caps still apply.
+    local PathfindingService = game:GetService('PathfindingService')
+    local navRay = RaycastParams.new()
+    navRay.FilterType = Enum.RaycastFilterType.Exclude
+    navRay.IgnoreWater = true
+    pcall(function() navRay.RespectCanCollide = true end)
+    local navList, navListAt = {}, -1e9
+    local function navFilter()
+        if os.clock() - navListAt > 2 then
+            navListAt = os.clock()
+            navList = { C.character() }
+            for _, n in ipairs({ 'NPCs', 'PlayerCharacters', 'Effects', 'Ragdolls', 'BountyCharacters', 'Ships', 'ZipLines', 'Camera' }) do
+                local f = workspace:FindFirstChild(n)
+                if f then navList[#navList + 1] = f end
+            end
+        end
+        return navList
+    end
+    function C.lineClear(a, b, radius)
+        local from, to = C.toV3(a), C.toV3(b)
+        local d = to - from
+        if d.Magnitude < 1 then return true end
+        navRay.FilterDescendantsInstances = navFilter()
+        if radius then
+            local okS, hitS = pcall(function() return workspace:Spherecast(from, radius, d, navRay) end)
+            if okS then return hitS == nil end
+        end
+        local ok, hit = pcall(function() return workspace:Raycast(from, d, navRay) end)
+        if not ok then return true end
+        return hit == nil
+    end
+    local function groundBelow(p)
+        navRay.FilterDescendantsInstances = navFilter()
+        local ok, hit = pcall(function() return workspace:Raycast(Vector3.new(p.x, p.y + 4, p.z), Vector3.new(0, -400, 0), navRay) end)
+        if ok and hit then return { x = p.x, y = hit.Position.Y, z = p.z } end
+        return nil
+    end
+    local function computeRoute(here, goal, lift)
+        local from = groundBelow(here) or here
+        local to = groundBelow(goal) or goal
+        local ok, path = pcall(function()
+            local pth = PathfindingService:CreatePath({ AgentRadius = 3, AgentHeight = 6, AgentCanJump = true })
+            pth:ComputeAsync(C.toV3(from), C.toV3(to))
+            return pth
+        end)
+        if not ok or path.Status ~= Enum.PathStatus.Success then
+            C.log('navigate: no path (' .. tostring(ok and path.Status or path) .. ')')
+            return nil
+        end
+        local pts = {}
+        for _, wp in ipairs(path:GetWaypoints()) do
+            pts[#pts + 1] = { x = wp.Position.X, y = wp.Position.Y + lift, z = wp.Position.Z }
+        end
+        pts[#pts + 1] = { x = goal.x, y = goal.y, z = goal.z }
+        return pts
+    end
+    function C.navigate(goal, alive, timeout, lookAt)
+        local t0 = os.clock()
+        local wps, wi, goalAt = nil, 1, nil
+        local checkAt, checkPos, stuck, ncUntil = os.clock(), nil, 0, 0
+        local usedNoclip = false
+        local function finish(result)
+            if usedNoclip and not tog('GPONoclip', false) then C.setNoclip(false) end
+            return result
+        end
+        while alive() and os.clock() - t0 < (timeout or 90) do
+            local hrp = C.root()
+            if not hrp then return finish(false) end
+            local here = C.toPos(hrp.Position)
+            if Pure.dist(here, goal) <= 4 then return finish(true) end
+            local now = os.clock()
+            if usedNoclip and now > ncUntil then
+                if not tog('GPONoclip', false) then C.setNoclip(false) end
+                usedNoclip = false
+            end
+            -- stuck test every 1.5 s
+            if now - checkAt >= 1.5 then
+                if checkPos and Pure.dist(here, checkPos) < 2.5 then
+                    stuck = stuck + 1
+                    wps = nil
+                    C.log(string.format('navigate: stuck (%d) at %.0f %.0f %.0f', stuck, here.x, here.y, here.z))
+                    if stuck >= 3 and tog('GPOPathNoclip', true) and not usedNoclip then
+                        C.log('navigate: crossing with noclip for 5 s')
+                        C.setNoclip(true)
+                        usedNoclip, ncUntil, stuck = true, now + 5, 0
+                    end
+                else
+                    stuck = 0
+                end
+                checkPos, checkAt = here, now
+            end
+            local nextPt = goal
+            if not usedNoclip and not C.lineClear(here, goal, 2.5) then
+                if not wps or (goalAt and Pure.dist(goalAt, goal) > 15) then
+                    wps, wi, goalAt = computeRoute(here, goal, 3), 1, { x = goal.x, y = goal.y, z = goal.z }
+                    if not wps then
+                        -- no route: try the straight line anyway; the stuck test decides when to give up or noclip
+                        wps = { { x = goal.x, y = goal.y, z = goal.z } }
+                        task.wait(0.2)
+                    else
+                        C.log('navigate: route with ' .. #wps .. ' waypoints')
+                    end
+                end
+                while wi < #wps and Pure.dist(here, wps[wi]) < 3 do wi = wi + 1 end
+                nextPt = wps[wi]
+                for j = math.min(#wps, wi + 8), wi + 1, -1 do
+                    if C.lineClear(here, wps[j], 2.2) then nextPt, wi = wps[j], j break end
+                end
+            else
+                wps = nil
+            end
+            local legEnd = os.clock() + 0.25
+            while alive() and os.clock() < legEnd do
+                local h2 = C.root()
+                if not h2 then return finish(false) end
+                local dt = RunService.Heartbeat:Wait()
+                local np, arrived = GPOSafe.step(C.toPos(h2.Position), nextPt, optv('GPOSpeed', 44), dt)
+                if not C.placeAt(np, lookAt or { x = nextPt.x, y = np.y, z = nextPt.z }) then return finish(false) end
+                if arrived then break end
+            end
+        end
+        return finish(false)
+    end
+
+    -- the travel call every feature uses: smart over distance, the plain mover for short hops
+    function C.glideTo(goal, alive, timeout, lookAt)
+        local hrp = C.root()
+        if tog('GPOSmartPath', true) and hrp and Pure.dist(C.toPos(hrp.Position), goal) > 25 then
+            return C.navigate(goal, alive, timeout, lookAt)
+        end
+        return C.glideRaw(goal, alive, timeout, lookAt)
     end
 
     -- ---------- weapon, aim ----------
@@ -2087,7 +2231,7 @@ local function buildEngine(C)
                 if not okLoop then C.log('skills loop error: ' .. tostring(errLoop)) end
             end)
         end
-        local angle, killed = 0, false
+        local angle, killed, navCool = 0, false, 0
         while alive() do
             if not target.model.Parent or target.hum.Health <= 0 then killed = true break end
             local reason = C.pauseReason(o.kind)
@@ -2102,8 +2246,18 @@ local function buildEngine(C)
             local look = tr.CFrame.LookVector
             local h = Pure.fightHeight(o.dive, os.clock() < strikeUntil, o.height, o.strike)
             local goal = Pure.fightGoal(o.style, tp, { x = look.X, z = look.Z }, C.toPos(hrp.Position), o.dist, h, angle)
-            local nextPos = GPOSafe.step(C.toPos(hrp.Position), goal, optv('GPOSpeed', 44), dt)
-            C.placeAt(nextPos, { x = tp.x, y = nextPos.y, z = tp.z })
+            local hereP = C.toPos(hrp.Position)
+            local routed = false
+            if tog('GPOSmartPath', true) and os.clock() >= navCool and Pure.dist(hereP, goal) > 30 and not C.lineClear(hereP, goal, 2.5) then
+                routed = true
+                C.setStatus('routing around obstacles to ' .. target.name)
+                local okNav = C.navigate(goal, function() return alive() and target.model.Parent ~= nil and target.hum.Health > 0 end, 25)
+                navCool = os.clock() + (okNav and 0 or 3) -- a failed route: fly the straight approach for 3 s, then try again
+            end
+            if not routed then
+                local nextPos = GPOSafe.step(hereP, goal, optv('GPOSpeed', 44), dt)
+                C.placeAt(nextPos, { x = tp.x, y = nextPos.y, z = tp.z })
+            end
             local pct = Pure.pct(target.hum.Health, target.hum.MaxHealth)
             C.setStatus((o.label or 'fighting ') .. target.name .. (pct and (' ' .. pct .. '%') or ''))
         end
@@ -3228,6 +3382,9 @@ local function buildTools(C)
             if not kind then return end
             C.log('note: ' .. kind .. ' | ' .. Pure.stripTags(text) .. ' | mover=' .. GPOMove.mode() .. ' fire=' .. tostring(tog('GPOFireSkill', true)))
             local alertOn = tog('BG_WorldAlert', true)
+            if C.webhook and (kind == 'arrived' or kind == 'defeated' or kind == 'fruitdrop' or kind == 'lava' or kind == 'soulking') then
+                C.webhook('notes', Pure.stripTags(text))
+            end
             if kind == 'tpcheck' or kind == 'axis' or kind == 'flight' or kind == 'noclip' then
                 Guard.alerts = Guard.alerts + 1
                 Guard.last = Pure.stripTags(text)
@@ -4184,7 +4341,7 @@ local function buildMovement(C)
                 Guard.cap, Guard.capUntil, Guard.scale = nil, 0, 1
                 local a0, p0, t0 = Guard.alerts, GPOMove.pulses, os.clock()
                 for _, pt in ipairs({ out, origin }) do
-                    if alive() then C.glideTo(pt, alive, 14) end
+                    if alive() then C.glideRaw(pt, alive, 14) end
                 end
                 local dur = os.clock() - t0
                 task.wait(4) -- late notes
@@ -4260,7 +4417,7 @@ local function buildMovement(C)
                     local point = { x = origin.x, y = floorY + h, z = origin.z }
                     Guard.cap, Guard.capUntil, Guard.scale = nil, 0, 1
                     local a0, ac0 = Guard.alerts, (C.character() and C.character():GetAttribute('AntiCheatTriggers')) or 0
-                    C.glideTo(point, alive, 14)
+                    C.glideRaw(point, alive, 14)
                     local t0, aborted = os.clock(), false
                     while alive() and os.clock() - t0 < 10 do
                         local hrp = C.root()
@@ -4390,7 +4547,7 @@ local function buildRaid(C)
             if not alive() then return false end
             local pt = C.toPos(wp.Position)
             pt.y = pt.y + 3
-            if not C.glideTo(pt, alive, 20) then return false end
+            if not C.glideRaw(pt, alive, 20) then return false end
             if timeout and os.clock() - t0 > timeout then return false end
         end
         return true
@@ -4403,7 +4560,7 @@ local function buildRaid(C)
         Tooltip = 'Low HP: rise to 13 studs above the floor and Self Repair until healed. Lava: never go under the lava surface. Not in the dumps, so unverified in game.' })
     g:AddSlider('GPORaidHP', { Text = 'Retreat below HP %', Default = 55, Min = 10, Max = 90, Rounding = 0 })
     g:AddToggle('GPORaidLava', { Text = 'Stay above lava (finds parts named lava)', Default = true })
-    g:AddToggle('GPORaidReturn', { Text = 'Return to the raid after dying', Default = false,
+    g:AddToggle('GPORaidReturn', { Text = 'Return to the raid after dying', Default = true,
         Tooltip = 'After a respawn: walks the map (pathfinding) to the door, then the arena, and farms resume. Points you saved win; otherwise Factory.FactoryEntrence and Factory.BossSpawn are used. Noclip only if there is no path.' })
     g:AddButton({ Text = 'Save door point here', Func = function()
         local hrp = C.root()
@@ -4553,6 +4710,7 @@ local function buildRaid(C)
         raid.returning = true
         task.spawn(function()
             C.log('raid return: started')
+            if C.webhook then C.webhook('raid', 'Law raid: you died, walking back to the raid.') end
             task.wait(1.5) -- let the respawn settle
             local userNoclip = Toggles.GPONoclip.Value
             local function alive() return returnGen == mine and C.travelGen == travel and raid.returning end
@@ -4569,10 +4727,11 @@ local function buildRaid(C)
             end
             if returnGen == mine then raid.returning = false end
             C.log('raid return: finished')
+            if C.webhook then C.webhook('raid', 'Law raid: back at the raid.') end
         end)
     end
     C.conns[#C.conns + 1] = LP.CharacterAdded:Connect(function()
-        if Toggles.GPORaidGuard.Value and Toggles.GPORaidReturn.Value and (raid.doorPoint() or raid.arenaPoint()) then
+        if Toggles.GPORaidReturn.Value and (raid.doorPoint() or raid.arenaPoint()) then
             raid.retreating = false
             C.raidReturn()
         end
@@ -4623,7 +4782,10 @@ local function buildRaid(C)
                     if C.fight(target, alive, C.fightOptions('boss', { label = 'Law raid: ', nextList = function()
                         local l, sc = raidTargets()
                         return #sc > 0 and sc or l
-                    end })) then C.bump('Raid kills') end
+                    end })) then
+                        C.bump('Raid kills')
+                        if C.webhook then C.webhook('raid', 'Law raid: killed ' .. target.name) end
+                    end
                 elseif tog('GPORaidSpot', true) and raid.coreStand and raid.coreAim then
                     local hrp = C.root()
                     if hrp and Pure.dist(C.toPos(hrp.Position), raid.coreStand) > 8 then
@@ -4655,6 +4817,83 @@ local function buildRaid(C)
 end
 
 -- ================================================================
+--  BUILDER webhook: Discord webhook, saved to GPO_webhook.txt so it is typed once.
+--  Posts plain text only (game notes and raid events). A Discord webhook URL is a secret: anyone who has it can post to the
+--  channel, so it is kept in the executor workspace file and never written to the debug log.
+-- ================================================================
+local function buildWebhook(C)
+    local Options, Toggles, g = C.Options, C.Toggles, C.ui.gSafe
+    local FILE = 'GPO_webhook.txt'
+    local HttpService = game:GetService('HttpService')
+    local function validUrl(u)
+        return type(u) == 'string' and (u:match('^https://discord%.com/api/webhooks/%d+/[%w_%-]+$') or u:match('^https://discordapp%.com/api/webhooks/%d+/[%w_%-]+$')
+            or u:match('^https://canary%.discord%.com/api/webhooks/%d+/[%w_%-]+$') or u:match('^https://ptb%.discord%.com/api/webhooks/%d+/[%w_%-]+$')) ~= nil
+    end
+    local saved = ''
+    if type(readfile) == 'function' and type(isfile) == 'function' then
+        local okF, exists = pcall(isfile, FILE)
+        if okF and exists then
+            local okR, text = pcall(readfile, FILE)
+            if okR and type(text) == 'string' then saved = text:match('^%s*(.-)%s*$') or '' end
+        end
+    end
+    g:AddDivider()
+    g:AddLabel('Discord webhook')
+    g:AddInput('GPOWebhookURL', { Text = 'Webhook URL', Default = saved, Finished = true, Placeholder = 'https://discord.com/api/webhooks/...',
+        Tooltip = 'Press Enter after pasting. It is saved to GPO_webhook.txt in your executor workspace and loaded next time.',
+        Callback = function(v)
+            v = type(v) == 'string' and (v:match('^%s*(.-)%s*$') or '') or ''
+            if type(writefile) == 'function' then pcall(writefile, FILE, v) end
+            if v ~= '' and not validUrl(v) then C.notify('That does not look like a Discord webhook URL.') end
+        end })
+    g:AddToggle('GPOWebhookOn', { Text = 'Send to the webhook', Default = true })
+    g:AddToggle('GPOWebhookNotes', { Text = '  ...boss, fruit drop, lava and Soul King notes', Default = true })
+    g:AddToggle('GPOWebhookRaid', { Text = '  ...Law raid events (died, returned, kills)', Default = true })
+
+    local req = (syn and syn.request) or http_request or request or (http and http.request)
+    local queue, working = {}, false
+    local function worker()
+        if working then return end
+        working = true
+        task.spawn(function()
+            while #queue > 0 do
+                local item = table.remove(queue, 1)
+                local url = Options.GPOWebhookURL and Options.GPOWebhookURL.Value
+                if type(req) == 'function' and validUrl(url) then
+                    local ok, res = pcall(req, {
+                        Url = url, Method = 'POST', Headers = { ['Content-Type'] = 'application/json' },
+                        Body = HttpService:JSONEncode({ content = item, username = 'GPO', allowed_mentions = { parse = {} } }),
+                    })
+                    local code = ok and type(res) == 'table' and (res.StatusCode or res.status_code) or nil
+                    if not ok then C.log('webhook: request failed: ' .. tostring(res))
+                    elseif code and code >= 300 then C.log('webhook: Discord answered ' .. tostring(code)) end
+                end
+                task.wait(1.3) -- stay under Discord's rate limit
+            end
+            working = false
+        end)
+    end
+    -- kind: 'notes' | 'raid' | 'test'
+    function C.webhook(kind, text)
+        if kind ~= 'test' then
+            if not Toggles.GPOWebhookOn or not Toggles.GPOWebhookOn.Value then return end
+            if kind == 'notes' and not Toggles.GPOWebhookNotes.Value then return end
+            if kind == 'raid' and not Toggles.GPOWebhookRaid.Value then return end
+        end
+        if not validUrl(Options.GPOWebhookURL and Options.GPOWebhookURL.Value) then return end
+        if #queue >= 15 then table.remove(queue, 1) end
+        queue[#queue + 1] = tostring(text):sub(1, 1800)
+        worker()
+    end
+    g:AddButton({ Text = 'Send a test message', Func = function()
+        if type(req) ~= 'function' then return C.notify('This executor has no request function (syn.request / http_request / request).') end
+        if not validUrl(Options.GPOWebhookURL.Value) then return C.notify('Paste a valid Discord webhook URL first and press Enter.') end
+        C.webhook('test', 'GPO webhook test: it works.')
+        C.notify('Test message queued.')
+    end })
+end
+
+-- ================================================================
 --  ENTRY: build everything. Each builder is wrapped so one failing cannot stop the others.
 -- ================================================================
 local GATES = {
@@ -4679,7 +4918,7 @@ return function(State, Tabs, Services, Library)
     if not ok then warn('[GPO] engine failed, nothing else can run: ' .. tostring(err)) return end
     for _, part in ipairs({
         { 'layout', buildLayout }, { 'farms', buildFarms }, { 'tools', buildTools },
-        { 'visuals', buildVisuals }, { 'movement', buildMovement }, { 'raid', buildRaid },
+        { 'visuals', buildVisuals }, { 'movement', buildMovement }, { 'raid', buildRaid }, { 'webhook', buildWebhook },
     }) do
         local okPart, errPart = pcall(part[2], C)
         if not okPart then warn('[GPO] ' .. part[1] .. ' failed: ' .. tostring(errPart)) end
