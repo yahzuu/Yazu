@@ -1420,9 +1420,13 @@ local function buildEngine(C)
                     wps = nil
                     C.log(string.format('navigate: stuck (%d) at %.0f %.0f %.0f', stuck, here.x, here.y, here.z))
                     if stuck >= 3 and tog('GPOPathNoclip', true) and not usedNoclip then
-                        C.log('navigate: crossing with noclip for 5 s')
-                        setNoclip(true)
-                        usedNoclip, ncUntil, stuck = true, now + 5, 0
+                        if C.setNoclip(true) then
+                            C.log('navigate: crossing with noclip for 5 s')
+                            usedNoclip, ncUntil, stuck = true, now + 5, 0
+                        else
+                            C.log('navigate: stuck and noclip is not allowed, giving up this trip')
+                            return finish(false)
+                        end
                     end
                 else
                     stuck = 0
@@ -1439,9 +1443,13 @@ local function buildEngine(C)
                         wps = { { x = goal.x, y = goal.y, z = goal.z } }
                         if tog('GPOPathNoclip', true) and not usedNoclip then
                             local dur = math.clamp(Pure.dist(here, goal) / math.max(optv('GPOSpeed', 44), 20) + 2, 4, 15)
-                            C.log(string.format('navigate: no route, crossing with noclip for %.0fs', dur))
-                            setNoclip(true)
-                            usedNoclip, ncUntil = true, now + dur
+                            if C.setNoclip(true) then
+                                C.log(string.format('navigate: no route, crossing with noclip for %.0fs', dur))
+                                usedNoclip, ncUntil = true, now + dur
+                            else
+                                C.log('navigate: no route and noclip is not allowed, giving up this trip')
+                                return finish(false)
+                            end
                         end
                     else
                         C.log('navigate: route with ' .. #wps .. ' waypoints')
@@ -3485,6 +3493,20 @@ local function buildTools(C)
             if C.webhook and (kind == 'arrived' or kind == 'defeated' or kind == 'fruitdrop' or kind == 'lava' or kind == 'soulking') then
                 C.webhook('notes', Pure.stripTags(text))
             end
+            if kind == 'noclip' then
+                -- a wall is 2-3 notes thick; stopping at the very first one would leave you inside it
+                local now = os.clock()
+                C.noclipNotes = C.noclipNotes or {}
+                C.noclipNotes[#C.noclipNotes + 1] = now
+                while #C.noclipNotes > 0 and now - C.noclipNotes[1] > 10 do table.remove(C.noclipNotes, 1) end
+                if #C.noclipNotes >= 3 then
+                    C.noclipBanUntil = now + 180
+                    if C.noclipOn then
+                        C.setNoclip(false)
+                        C.log('noclip switched OFF after 3 Noclip Detection notes in 10 s; automatic noclip banned for 180 s')
+                    end
+                end
+            end
             if kind == 'tpcheck' or kind == 'axis' or kind == 'flight' or kind == 'noclip' then
                 Guard.alerts = Guard.alerts + 1
                 Guard.last = Pure.stripTags(text)
@@ -4624,6 +4646,23 @@ local function buildRaid(C)
         end
         C.log('raid points: loaded from ' .. POINTS_FILE)
     end
+    -- is a raid running? Lava risen above its resting height, a "LAVA HAS STARTED RISING" note, or live raid targets. Latched
+    -- for the session once seen, so a death far from the Factory (no targets streamed in) still counts. Log cd52ede7: with the
+    -- toggle on and no raid running, the script crossed the whole map toward BossSpawn through walls and was kicked.
+    function raid.isActive(nTargets)
+        local f = factoryModel()
+        local lava = f and f:FindFirstChild('Lava')
+        if lava and lava:IsA('BasePart') then
+            local y = lava.Position.Y
+            if not raid.lavaBase or y < raid.lavaBase then raid.lavaBase = y end
+            -- while the Factory is loaded the answer is live (so the latch drops when the raid has ended); streamed out, it is kept
+            raid.wasActive = (y > raid.lavaBase + 3) or os.clock() - raid.lavaNote < 1500 or (nTargets or 0) > 0
+        elseif os.clock() - raid.lavaNote < 1500 or (nTargets or 0) > 0 then
+            raid.wasActive = true
+        end
+        return raid.wasActive == true
+    end
+    raid.loadPoints() -- was never called before: saved door/arena/core points were ignored after a re-execute
     function raid.doorPoint() return raid.door or factoryPoint('FactoryEntrence') end
     function raid.arenaPoint() return raid.arena or factoryPoint('BossSpawn') end
 
@@ -4675,9 +4714,113 @@ local function buildRaid(C)
         Tooltip = 'The Slime Core name is not in any dump. In the video its HP bars read 8000, 16000, 24000, 32000. Scientists are far below that. The first big target found is written to the log with its name.' })
     g:AddButton({ Text = 'Return to the raid now', Func = function() C.raidReturn() end })
 
+    -- ---------- recorded route (door -> stairs -> arena) ----------
+    -- The Factory's second floor is reached by a staircase only. Instead of trusting the navmesh for that, you walk it once
+    -- while recording; the breadcrumbs are saved to GPO_raid_route.json and replayed (forwards to go up, backwards to come down).
+    local ROUTE_FILE = 'GPO_raid_route.json'
+    raid.route = nil
+    function raid.saveRoute()
+        if type(writefile) ~= 'function' or not raid.route then return false end
+        return pcall(function() writefile(ROUTE_FILE, game:GetService('HttpService'):JSONEncode(raid.route)) end)
+    end
+    do
+        if type(readfile) == 'function' and type(isfile) == 'function' then
+            local okF, exists = pcall(isfile, ROUTE_FILE)
+            if okF and exists then
+                local ok, data = pcall(function() return game:GetService('HttpService'):JSONDecode(readfile(ROUTE_FILE)) end)
+                if ok and type(data) == 'table' then
+                    local r = {}
+                    for _, pt in ipairs(data) do if type(pt) == 'table' and Pure.validPos(pt) then r[#r + 1] = { x = pt.x, y = pt.y, z = pt.z } end end
+                    if #r >= 2 then raid.route = r C.log('raid route: loaded ' .. #r .. ' points from ' .. ROUTE_FILE) end
+                end
+            end
+        end
+    end
+    local recordGen = 0
+    g:AddButton({ Text = 'Route: start recording (walk door > stairs > arena)', Func = function()
+        recordGen = recordGen + 1
+        local mine = recordGen
+        local rec = {}
+        raid.recording = true
+        C.notify('Recording the raid route: walk yourself from the door up the stairs to the arena, then press "stop and save".')
+        C.log('raid route: recording started')
+        task.spawn(function()
+            while raid.recording and recordGen == mine and #rec < 800 do
+                local hrp = C.root()
+                if hrp then
+                    local p = C.toPos(hrp.Position)
+                    local last = rec[#rec]
+                    if not last or Pure.dist(p, last) >= 3 then rec[#rec + 1] = p end
+                end
+                task.wait(0.3)
+            end
+            raid.recordBuf = rec
+        end)
+        raid.recordBuf = rec
+    end })
+    g:AddButton({ Text = 'Route: stop and save', Func = function()
+        raid.recording = false
+        recordGen = recordGen + 1
+        local rec = raid.recordBuf
+        if not rec or #rec < 4 then return C.notify('Route too short, nothing saved.') end
+        raid.route = rec
+        local ok = raid.saveRoute()
+        C.notify(string.format('Route saved: %d points%s', #rec, ok and '' or ' (could not write the file, kept for this session only)'))
+        C.log(string.format('raid route: saved %d points (%s -> %s)', #rec, string.format('%.0f %.0f %.0f', rec[1].x, rec[1].y, rec[1].z),
+            string.format('%.0f %.0f %.0f', rec[#rec].x, rec[#rec].y, rec[#rec].z)))
+    end })
+    -- walk the recorded route from the closest breadcrumb to its end (toEnd = true, up) or to its start (false, down).
+    -- false when there is no route, you are more than 60 studs from every breadcrumb, or a leg fails twice.
+    function raid.walkRoute(alive, toEnd)
+        local r = raid.route
+        if not r or #r < 2 then return false end
+        local hrp = C.root()
+        if not hrp then return false end
+        local here = C.toPos(hrp.Position)
+        local bi, bd = 1, math.huge
+        for i, pt in ipairs(r) do
+            local d = Pure.dist(here, pt)
+            if d < bd then bi, bd = i, d end
+        end
+        if bd > 60 then C.log(string.format('raid route: %.0f studs from the nearest breadcrumb, not used', bd)) return false end
+        C.log(string.format('raid route: walking %s from breadcrumb %d of %d', toEnd and 'up' or 'down', bi, #r))
+        local i, step = bi, toEnd and 1 or -1
+        local lastUsed = r[bi]
+        while alive() and i >= 1 and i <= #r do
+            local pt = r[i]
+            if i == #r or i == 1 or Pure.dist(pt, lastUsed) >= 5 then
+                local ok = C.navigate(pt, alive, 12)
+                if not ok and alive() then ok = C.navigate(pt, alive, 12) end
+                if not ok then C.log(string.format('raid route: leg to breadcrumb %d failed', i)) return false end
+                lastUsed = pt
+            end
+            i = i + step
+        end
+        return alive()
+    end
+
     -- ---------- noclip (client): parts of the character stop colliding ----------
     local noclipConn, noclipPS
-    function C.setNoclip(on)
+    -- Log cd52ede7: every noclip step through a wall made the server note "OverlapHead Noclip Detection" about every 0.35 s,
+    -- AntiCheatTriggers climbed 1..17 in under a minute and the 17th was followed by DisconnectLuaKick. Automation therefore may
+    -- only noclip while the counter is low and no such note was seen recently; one note switches noclip off and bans it for a while.
+    C.noclipBanUntil = -1e9
+    function C.noclipAllowed()
+        if os.clock() < C.noclipBanUntil then return false, 'banned after a Noclip Detection note' end
+        local char = C.character()
+        local ac = char and tonumber(char:GetAttribute('AntiCheatTriggers')) or 0
+        local maxAc = optv('GPONoclipMaxAC', 6)
+        if ac >= maxAc then return false, string.format('AntiCheatTriggers is %d (limit %d)', ac, maxAc) end
+        return true
+    end
+    function C.setNoclip(on, force)
+        if on and not noclipConn and not force then
+            local okNc, why = C.noclipAllowed()
+            if not okNc then
+                if os.clock() - (C.noclipRefusedAt or -1e9) > 10 then C.noclipRefusedAt = os.clock() C.log('noclip refused: ' .. why) end
+                return false
+            end
+        end
         -- Log of the Law raid: noclip crossing never moved the character down through a floor, because the Humanoid keeps standing
         -- on parts it can raycast (state Running, velocity -80, position unchanged). PlatformStand switches that off while crossing.
         local hum = C.humanoid()
@@ -4700,10 +4843,13 @@ local function buildRaid(C)
             C.noclipOn = false
             C.log('noclip OFF')
         end
+        return true
     end
     ui.moveTools:AddToggle('GPONoclip', { Text = 'Noclip (client)', Default = false,
-        Tooltip = 'The server has a "Noclip Detection" note; use briefly.',
-        Callback = function(v) C.setNoclip(v) end })
+        Tooltip = 'The server has a "Noclip Detection" note and kicked a run after 17 of them; the script switches it off at the first note.',
+        Callback = function(v) C.setNoclip(v, true) end })
+    ui.moveTools:AddSlider('GPONoclipMaxAC', { Text = 'Automatic noclip allowed below AntiCheatTriggers', Default = 6, Min = 1, Max = 16, Rounding = 0,
+        Tooltip = 'The automatic noclip (pathing last resort, return after death) refuses once the character attribute AntiCheatTriggers reaches this.' })
 
     -- ---------- lava floor ----------
     local scanning = false
@@ -4794,6 +4940,9 @@ local function buildRaid(C)
         if not raid.doorPoint() and not raid.arenaPoint() then
             return C.notify('No door or arena point: save them, or be close enough to the Factory for it to load.')
         end
+        if not raid.isActive(0) then
+            return C.log('raid return: skipped, no raid has been seen running this session')
+        end
         returnGen = returnGen + 1
         local mine, travel = returnGen, C.travelGen
         raid.returning = true
@@ -4803,14 +4952,21 @@ local function buildRaid(C)
             task.wait(1.5) -- let the respawn settle
             local userNoclip = Toggles.GPONoclip.Value
             local function alive() return returnGen == mine and C.travelGen == travel and raid.returning end
-            for _, pt in ipairs({ raid.doorPoint(), raid.arenaPoint() }) do
+            for pi, pt in ipairs({ raid.doorPoint(), raid.arenaPoint() }) do
+                if pi == 2 and raid.route and alive() then
+                    if raid.walkRoute(alive, true) then break end
+                end
                 if pt and alive() then
                     -- the real map first (no wall crossed); only if there is no path, cross walls with noclip
                     if not C.pathTo(pt, alive, 90) and alive() then
-                        C.log('raid return: no walkable path, crossing with noclip')
-                        C.setNoclip(true)
-                        C.glideTo(pt, alive, 60)
-                        if not userNoclip then C.setNoclip(false) end
+                        if C.setNoclip(true) then
+                            C.log('raid return: no walkable path, crossing with noclip')
+                            C.glideTo(pt, alive, 60)
+                            if not userNoclip then C.setNoclip(false) end
+                        else
+                            C.log('raid return: no walkable path and noclip is not allowed, stopping here')
+                            break
+                        end
                     end
                 end
             end
@@ -4872,6 +5028,7 @@ local function buildRaid(C)
         local list, sci = {}, {}
         local live = C.bandFilter(C.liveMobs(nil))
         local thr = raid.floorSplit(live, area)
+        raid.lastSplit = thr
         for _, m in ipairs(live) do
             m.floor = (thr and m.pos.y > thr) and 'top' or 'bottom'
             if not area or Pure.dist(m.pos, area) <= 400 then -- only inside the Factory
@@ -4895,6 +5052,35 @@ local function buildRaid(C)
         end
         return list, sci
     end
+    -- Order inside a stage (your notes): Scientists first (they make the Core vulnerable and keep spawning), then at alert level 4
+    -- Law (he must die before the Core can be damaged), then the Slime Core. Stage = Core max HP / 8000 (8000, 16000, 24000,
+    -- 32000 on the video; the dumps do not give the Core's name or HP), and 4 as soon as a target named Law/Trafalgar is live.
+    local function isLaw(m) local n = m.name:lower() return n:find('law', 1, true) ~= nil or n:find('trafalgar', 1, true) ~= nil end
+    local function isSci(m) return m.name:lower():find('scientist', 1, true) ~= nil end
+    function raid.pool(list, sci)
+        if #sci > 0 then return sci, 'scientists' end
+        local law, core = {}, {}
+        for _, m in ipairs(list) do
+            if isLaw(m) then law[#law + 1] = m elseif not isSci(m) then core[#core + 1] = m end
+        end
+        if #law > 0 then return law, 'law' end
+        if #core > 0 then return core, 'core' end
+        return list, 'other'
+    end
+    function raid.trackStage(list)
+        local stage, hp
+        for _, m in ipairs(list) do
+            if isLaw(m) then stage = 4 break end
+            if not isSci(m) and m.hum.MaxHealth >= optv('GPORaidCoreHP', 7500) then hp = math.max(hp or 0, m.hum.MaxHealth) end
+        end
+        if not stage and hp then stage = math.clamp(math.floor(hp / 8000 + 0.5), 1, 4) end
+        if stage and stage ~= raid.stage then
+            C.log(string.format('raid stage: %s -> %d (core max HP %s)', tostring(raid.stage), stage, tostring(hp)))
+            if C.webhook then C.webhook('raid', 'Law raid: stage ' .. stage) end
+            raid.stage = stage
+        end
+        return raid.stage
+    end
     -- one log line describing the raid: where you are against the lava, door, arena and core spot, and the nearest targets
     function raid.describe()
         local hrp = C.root()
@@ -4909,7 +5095,8 @@ local function buildRaid(C)
         d('toCoreStand', raid.coreStand) d('toCoreAim', raid.coreAim)
         parts[#parts + 1] = string.format('returning=%s retreating=%s', tostring(raid.returning), tostring(raid.retreating))
         local list, sci = raidTargets()
-        parts[#parts + 1] = string.format('targets=%d scientists=%d', #list, #sci)
+        local _, phase = raid.pool(list, sci)
+        parts[#parts + 1] = string.format('targets=%d scientists=%d stage=%s phase=%s', #list, #sci, tostring(raid.stage), phase)
         if here then
             table.sort(list, function(a, b) return Pure.dist(a.pos, here) < Pure.dist(b.pos, here) end)
             for i = 1, math.min(6, #list) do
@@ -4928,11 +5115,25 @@ local function buildRaid(C)
                 task.wait(0.5)
             else
                 local list, sci = raidTargets()
-                local target = C.nearestOf(#sci > 0 and sci or list)
+                raid.trackStage(list)
+                local pool, phase = raid.pool(list, sci)
+                local target = C.nearestOf(pool)
                 if target then
+                    if phase ~= raid.phaseLogged then raid.phaseLogged = phase C.log('raid phase: ' .. phase .. ' (' .. #pool .. ' live)') end
+                    -- the staircase is the only link between the floors: take the recorded route instead of fighting the wall
+                    local me = C.root()
+                    local thr = raid.lastSplit
+                    if me and thr and raid.route and target.floor and Pure.dist(C.toPos(me.Position), target.pos) > 14 then
+                        local myFloor = (me.Position.Y > thr) and 'top' or 'bottom'
+                        if myFloor ~= target.floor and os.clock() - (raid.floorWalkAt or -1e9) > 6 then
+                            raid.floorWalkAt = os.clock()
+                            C.setStatus('Law raid: taking the stairs to the ' .. target.floor .. ' floor')
+                            raid.walkRoute(alive, target.floor == 'top')
+                        end
+                    end
                     if C.fight(target, alive, C.fightOptions('boss', { label = 'Law raid (' .. tostring(target.floor) .. ' floor): ', nextList = function()
                         local l, sc = raidTargets()
-                        return #sc > 0 and sc or l
+                        return (raid.pool(l, sc))
                     end })) then
                         C.bump('Raid kills')
                         if C.webhook then C.webhook('raid', 'Law raid: killed ' .. target.name) end
@@ -4949,9 +5150,17 @@ local function buildRaid(C)
                     end
                 else
                     local arena, hrp = raid.arenaPoint(), C.root()
-                    if arena and hrp and Pure.dist(C.toPos(hrp.Position), arena) > 60 then
+                    if not raid.isActive(#list) then
+                        C.setStatus('Law raid: waiting for a raid to start (lava not rising, no targets)')
+                        task.wait(2)
+                    elseif arena and hrp and Pure.dist(C.toPos(hrp.Position), arena) > 60 then
                         C.setStatus('Law raid: going to the arena')
-                        C.pathTo({ x = arena.x, y = arena.y + 8, z = arena.z }, alive, 60)
+                        if raid.route and raid.walkRoute(alive, true) then
+                            C.log('raid: arrived by the recorded route')
+                        elseif not C.pathTo({ x = arena.x, y = arena.y + 8, z = arena.z }, alive, 60) then
+                            C.setStatus('Law raid: no safe route to the arena (noclip not allowed), waiting')
+                            task.wait(4)
+                        end
                     else
                         C.setStatus('Law raid: waiting for the next stage')
                         task.wait(1)
