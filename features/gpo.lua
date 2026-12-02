@@ -826,9 +826,40 @@ end
 -- Same call and argument layout as the game's tryGeppo: Events.Skill:InvokeServer(name, { char, cf }).
 -- Interval: Options.GPOPulse (default 0.3 s; the recorded hops were 0.35 s apart), 0.2 s for 6 s after a
 -- server check note. The server charges stamina for each one, as for a real Geppo. Returns true when fired.
+-- Stamina of the local player: Stats<Name>.Stamina and its MaxValue (the HUD shows 0 / 395). nil when unreadable.
+function GPOMove.stamina()
+    local sf = rsvc():FindFirstChild('Stats' .. localPlayer().Name)
+    local v = sf and sf:FindFirstChild('Stamina')
+    if not v then
+        local inner = sf and sf:FindFirstChild('Stats')
+        v = inner and inner:FindFirstChild('Stamina')
+    end
+    if not v or type(v.Value) ~= 'number' then return nil end
+    local mx = v.MaxValue
+    return v.Value, (type(mx) == 'number' and mx > 0) and mx or nil
+end
+
+-- Reserve gate with hysteresis: stop firing below GPOStamFloor percent, resume above floor + 15. Fires cost stamina,
+-- and a bar left at 0 cannot start regenerating while we keep spending it.
+GPOMove.stamLocked = false
+function GPOMove.staminaOk()
+    local v, mx = GPOMove.stamina()
+    if not v or not mx then return true end
+    local pct = v / mx * 100
+    local floor = optv('GPOStamFloor', 20)
+    if GPOMove.stamLocked then
+        if pct >= floor + 15 then GPOMove.stamLocked = false end
+    elseif pct < floor then
+        GPOMove.stamLocked = true
+        glog(string.format('skill fires paused: stamina %.0f / %.0f (%.0f%%)', v, mx, pct))
+    end
+    return not GPOMove.stamLocked
+end
+
 function GPOMove.pulse(dir)
     if not tog('GPOFireSkill', true) then return false end
     local now = os.clock()
+    if not GPOMove.staminaOk() then GPOMove.why = 'skill fires paused: stamina reserve' return false end
     if now < Guard.pulseBlockUntil then return false end -- a charge skill is running: its stamina is not ours to spend
     local gap = now < Guard.fastUntil and 0.2 or optv('GPOPulse', 0.3)
     if now - GPOMove.lastPulse < gap then return false end
@@ -946,6 +977,7 @@ end
 -- Geppo skill remote is fired on a timer whenever we move, so the server accepts the movement.
 -- Returns the position to place the character at (velocity travel returns cur: the velocity moves it) and arrived.
 function GPOSafe.step(cur, goal, speed, dt)
+    GPOMove.stepAt = os.clock()
     if GPOMove.drive(cur, goal) then return { x = cur.x, y = cur.y, z = cur.z }, false end
     Guard.scale = Pure.scaleRecover(Guard.scale, dt)
     goal = Pure.clampMinY(goal, Guard.minY) -- lava: never aim below the surface
@@ -954,7 +986,8 @@ function GPOSafe.step(cur, goal, speed, dt)
     local dx, dy, dz = nxt.x - cur.x, nxt.y - cur.y, nxt.z - cur.z
     if dx * dx + dy * dy + dz * dz < 1e-4 then return nxt, arrived end
     local dir = Vector3.new(dx, dy, dz)
-    GPOMove.pulse(dir)
+    -- only real travel earns a Geppo fire; tiny follow-steps during a fight would drain stamina for nothing
+    if dt > 0 and dir.Magnitude / dt >= 25 then GPOMove.pulse(dir) end
     local mode = GPOMove.mode()
     if (mode == 'velocity' or mode == 'body') and not arrived and Pure.dist(nxt, goal) > 3 then
         local char = localPlayer().Character
@@ -1016,10 +1049,14 @@ local function buildLayout(C)
     -- ---------- General Settings > Move ----------
     ui.gMove:AddDropdown('GPOMoveMode', { Text = 'Mover', Values = { 'Geppo / Sky Walk', 'Velocity', 'Body velocity', 'Glide' }, Default = 2,
         Tooltip = 'Velocity: sets the character velocity toward the goal. Body velocity: the same, through a BodyVelocity named geppo like the game makes. Glide: small CFrame steps. Geppo / Sky Walk: far trips are the game\'s own hops. Whatever you pick, the Geppo skill remote is fired while you move (next toggle).' })
+    ui.gMove:AddToggle('GPOAvoidZipline', { Text = 'Never ride ziplines', Default = true,
+        Tooltip = 'While a farm or travel moves you, the game\'s zipline detection is switched off, and a ride that already started is left the way the jump button does. Restored a few seconds after you stop.' })
     ui.gMove:AddToggle('GPOFireSkill', { Text = 'Fire Geppo skill while moving', Default = true,
         Tooltip = 'Events.Skill:InvokeServer(<Geppo / Sky Walk>, { char, cf }) on a timer while any farm, travel or fly moves you. The server charges stamina for each one. If the server still corrects your position, lower the interval.' })
     ui.gMove:AddSlider('GPOPulse', { Text = 'Skill fire interval (s)', Default = 0.3, Min = 0.2, Max = 0.6, Rounding = 2,
         Tooltip = 'Recorded Geppo hops were 0.35 s apart; the server answered with a 0.2 s cooldown. It fires every 0.2 s for 6 s after a server check note.' })
+    ui.gMove:AddSlider('GPOStamFloor', { Text = 'Keep stamina above (%)', Default = 20, Min = 0, Max = 60, Rounding = 0,
+        Tooltip = 'Skill fires pause below this percent of your stamina bar and resume 15 points above it, so the bar can regenerate and skills such as Missile Shower have stamina to run on.' })
     ui.gMove:AddSlider('GPOSpeed', { Text = 'Travel speed (studs/s)', Default = 80, Min = 20, Max = 250, Rounding = 0,
         Tooltip = 'Used by Velocity and Glide. Geppo hops use the game\'s own 50 / 75.' })
     ui.gMove:AddSlider('GPOHopMin', { Text = 'Hop when farther than', Default = 30, Min = 10, Max = 150, Rounding = 0,
@@ -1342,6 +1379,50 @@ local function buildEngine(C)
         return out
     end
 
+    -- StreamingEnabled is on in this game (dump): the client only holds the NPCs near the character, so no script can list
+    -- every mob on the map at once. This remembers where each mob name was last seen (40-stud cells), so a farm can
+    -- travel back to those spots and ask the engine to stream the area in (Player:RequestStreamAroundAsync, same call the
+    -- game's own StreamingObjectsModule makes).
+    C.mobMemory = {} -- name -> { [cellKey] = { x, y, z, seen = os.clock() } }
+    local memoryNext = 0
+    function C.rememberMobs()
+        local now = os.clock()
+        if now < memoryNext then return end
+        memoryNext = now + 1.5
+        for _, m in ipairs(C.liveMobs(nil)) do
+            local bucket = C.mobMemory[m.name]
+            if not bucket then bucket = {} C.mobMemory[m.name] = bucket end
+            local key = math.floor(m.pos.x / 40) .. ':' .. math.floor(m.pos.z / 40)
+            local n = 0
+            for _ in pairs(bucket) do n = n + 1 end
+            if bucket[key] or n < 120 then bucket[key] = { x = m.pos.x, y = m.pos.y, z = m.pos.z, seen = now } end
+        end
+    end
+    -- remembered spots for a filter (nil = any name), nearest first, skipping spots in `skip` (key -> until time)
+    function C.rememberedSpots(filter, from, skip, maxRange)
+        local out, now = {}, os.clock()
+        for name, bucket in pairs(C.mobMemory) do
+            local okName = filter == nil
+                or (type(filter) == 'string' and name == filter)
+                or (type(filter) == 'table' and Pure.matchesAny(name, filter))
+            if okName then
+                for key, p in pairs(bucket) do
+                    if not (skip and (skip[name .. key] or 0) > now) then
+                        local d = Pure.dist(p, from)
+                        if not maxRange or maxRange <= 0 or d <= maxRange then
+                            out[#out + 1] = { name = name, key = name .. key, pos = { x = p.x, y = p.y, z = p.z }, dist = d }
+                        end
+                    end
+                end
+            end
+        end
+        table.sort(out, function(a, b) return a.dist < b.dist end)
+        return out
+    end
+    function C.streamAround(pos, timeout)
+        pcall(function() LP:RequestStreamAroundAsync(Vector3.new(pos.x, pos.y, pos.z), timeout or 4) end)
+    end
+
     function C.bossFolder()
         local node = RS
         for _, n in ipairs(CFG.BOSS_FOLDER) do node = node and node:FindFirstChild(n) end
@@ -1483,6 +1564,15 @@ local function buildEngine(C)
         for _, n in ipairs(C.skillNames()) do
             if pick[n] then out[#out + 1] = n end
         end
+        -- longest cooldown first: a short-cooldown skill (Laser Pulsar) must not starve Missile Shower
+        local idx = {}
+        for i, n in ipairs(out) do idx[n] = i end
+        table.sort(out, function(a, b)
+            local ca = CFG.DIRECT[a] and CFG.DIRECT[a].cd or 0
+            local cb = CFG.DIRECT[b] and CFG.DIRECT[b].cd or 0
+            if ca ~= cb then return ca > cb end
+            return idx[a] < idx[b]
+        end)
         return out
     end
 
@@ -1567,8 +1657,18 @@ local function buildEngine(C)
             local ok, enough = pcall(GG.StamCheck, name)
             if ok and enough == false then readyAt[name] = now + 0.5 return false end
         end
-        if targetPos and tog('GPOAimLock', true) then C.aimAt(targetPos) end
         local def = CFG.DIRECT[name]
+        if def and def.cdFromRelease then
+            -- the hold ends the moment stamina hits 0 (game EndFunction), so wait for the bar to refill first
+            local v, mx = GPOMove.stamina()
+            if v and mx and v / mx < 0.5 then
+                readyAt[name] = now + 1
+                C.stamWaitUntil = now + 1 -- no other skill may spend the stamina Missile Shower is waiting for
+                C.log(string.format('%s waits for stamina: %.0f / %.0f', name, v, mx))
+                return false
+            end
+        end
+        if targetPos and tog('GPOAimLock', true) then C.aimAt(targetPos) end
         -- Direct path: Backpack.SkillCallbacks.Skills.<style> is the live object the game builds for your style.
         -- Charge skills end when Input:Fire(Key) runs (the game fires it on key release), so fire it after the hold.
         local SC = GPOInput.backpackModule('SkillCallbacks')
@@ -1639,7 +1739,7 @@ local function buildEngine(C)
                 if took < 1 then
                     readyAt[name] = os.clock() + 5
                 elseif def.cdFromRelease then
-                    readyAt[name] = math.max(os.clock() + 0.2, (releasedAt or os.clock()) + skillCooldown(name) + 0.5)
+                    readyAt[name] = math.max(os.clock() + 0.2, (releasedAt or os.clock()) + skillCooldown(name) + 2.5)
                 else
                     readyAt[name] = os.clock() + 0.2
                 end
@@ -1779,6 +1879,7 @@ local function buildEngine(C)
     -- true when a skill was started. The game's own stamina / cooldown / canuse checks stay in charge.
     function C.castNextSkill(targetPos, targetFn)
         if os.clock() < C.skillBusyUntil then return false end
+        if os.clock() < (C.stamWaitUntil or 0) then return false end
         if type(GG.canuse) == 'boolean' and GG.canuse == false then return false end
         local now = os.clock()
         local name = Pure.nextReady(chosenSkills(), readyAt, now)
@@ -1929,11 +2030,65 @@ local function buildEngine(C)
     function C.panicStop() C.stopAll() end
 
     -- status label: what the farm says, plus what the mover is doing
+    -- Zipline guard. The game's Modules["GPO Zipline"] (dump) checks every 0.07 s while we are jumping or falling: a rail
+    -- part of workspace.ZipLines within 5 studs of the root, _G.canuse, no Blocking, no flyMode attribute, stamina >= 8%.
+    -- It reads u2._validate / u2._detectZiplinePart through the module table, so while a farm or travel is moving us we
+    -- replace both with "no zipline", and if a ride already started we leave it the way the jump button does
+    -- (Zipline:Exit(true)). Originals come back a few seconds after we stop moving, and on unload.
+    local zip = { mod = nil, patched = false, validate = nil, detect = nil, lastTry = 0, exits = 0 }
+    local function zipUnpatch()
+        if zip.patched and zip.mod then
+            zip.mod._validate, zip.mod._detectZiplinePart = zip.validate, zip.detect
+        end
+        zip.patched = false
+    end
+    local function zipGuard()
+        local now = os.clock()
+        local want = (C.Toggles.GPOAvoidZipline == nil or C.Toggles.GPOAvoidZipline.Value) and now - (GPOMove.stepAt or 0) < 3
+        if not zip.mod then
+            if now - zip.lastTry < 5 then return end
+            zip.lastTry = now
+            local mods = RS:FindFirstChild('Modules')
+            local ms = mods and mods:FindFirstChild('GPO Zipline')
+            if not ms then return end
+            local okReq, m = pcall(require, ms)
+            if okReq and type(m) == 'table' and type(m._validate) == 'function' and type(m._detectZiplinePart) == 'function' then
+                zip.mod = m
+                C.log('zipline guard: Modules["GPO Zipline"] found')
+            else
+                C.log('zipline guard: require failed: ' .. tostring(m))
+                return
+            end
+        end
+        local m = zip.mod
+        if want and not zip.patched then
+            zip.validate, zip.detect = m._validate, m._detectZiplinePart
+            m._validate = function() return false end
+            m._detectZiplinePart = function() return nil end
+            zip.patched = true
+        elseif not want and zip.patched then
+            zipUnpatch()
+        end
+        if want and m._currentZipline then
+            local cur = m._currentZipline
+            local okExit = pcall(function() cur:Exit(true) end)
+            zip.exits = zip.exits + 1
+            C.log('left a zipline (' .. (okExit and 'ok' or 'Exit failed') .. ')')
+        end
+    end
+    C.onCleanup(zipUnpatch)
+    C.onHeartbeat(function() zipGuard() end)
+
     local shown = ''
     C.onHeartbeat(function(dt)
+        C.rememberMobs()
         Guard.scale = Pure.scaleRecover(Guard.scale, dt)
         local text = 'Status: ' .. C.status
         text = text .. '\nMove: ' .. GPOMove.why .. ' (' .. GPOMove.count .. ' hops, ' .. GPOMove.pulses .. ' skill fires)'
+        do
+            local v, mx = GPOMove.stamina()
+            if v and mx then text = text .. string.format('\nStamina: %d / %d%s', math.floor(v), math.floor(mx), GPOMove.stamLocked and ' (fires paused)' or '') end
+        end
         if C.m1.last ~= '' then text = text .. '\nM1: ' .. C.m1.last .. ' (' .. C.m1.fired .. ' fired)' end
         if Guard.scale < 0.99 then text = text .. string.format('\nSlowed to %d%% (%d server notes)', math.floor(Guard.scale * 100), Guard.alerts) end
         if text ~= shown and C.statusLabel then
@@ -1957,6 +2112,7 @@ local function buildFarms(C)
     local RS, LP, Options, Toggles = C.RS, C.LocalPlayer, C.Options, C.Toggles
     local CFG, ui = C.CFG, C.ui
     local T, job, notify, setStatus = C.T, C.job, C.notify, C.setStatus
+    local ANY_MOB = '(any mob)'
     local ITEM_QUEST_MOBS = { Necklace = true } -- item quests, no mob to farm
 
     local function mobFight(target, alive, label)
@@ -2025,16 +2181,24 @@ local function buildFarms(C)
     end })
     M:AddDivider()
     T(M, 'GAAutoMob', 'Auto Mob (chase + fight)')
-    M:AddDropdown('GAMobPick', { Text = 'Mob', Values = { '(press Refresh)' }, Default = 1, AllowNull = true })
+    M:AddDropdown('GAMobPick', { Text = 'Mob', Values = { ANY_MOB }, Default = 1, AllowNull = true })
     M:AddButton({ Text = 'Refresh mob list', Func = function()
+        C.rememberMobs()
         local seen, names = {}, {}
         for _, m in ipairs(C.liveMobs(nil)) do
             if not seen[m.name] then seen[m.name] = true names[#names + 1] = m.name end
         end
+        for n in pairs(C.mobMemory) do
+            if not seen[n] then seen[n] = true names[#names + 1] = n end
+        end
         table.sort(names)
-        if #names == 0 then names = { '(none loaded)' } end
+        table.insert(names, 1, ANY_MOB)
         Options.GAMobPick:SetValues(names)
     end })
+    M:AddToggle('GAMobRoam', { Text = 'Roam to remembered mob spots', Default = true,
+        Tooltip = 'The game streams the map, so the client only holds mobs near you. Mobs you have seen are remembered; when none is loaded the farm travels to the nearest remembered spot and asks the engine to stream it in. Spots that turn out empty are skipped for 45 s.' })
+    M:AddSlider('GAMobMaxRange', { Text = 'Mob max range (0 = whole map)', Default = 0, Min = 0, Max = 3000, Rounding = 0,
+        Tooltip = 'Only fight mobs, and only roam to remembered spots, within this many studs. 0 means no limit.' })
     M:AddDivider()
     T(M, 'GAKillAuraMob', 'Kill Aura Mob (M1 anything near)')
     M:AddSlider('GAAuraRange', { Text = 'Aura range', Default = 25, Min = 5, Max = 120, Rounding = 0 })
@@ -2138,14 +2302,44 @@ local function buildFarms(C)
     end, true)
 
     -- ---------- Auto Mob ----------
+    local roamSkip = {}
     job('GAAutoMob', function(alive)
         while alive() do
             local pick = Options.GAMobPick.Value
-            if not pick or pick:sub(1, 1) == '(' then setStatus('pick a mob first') task.wait(1)
+            if not pick or (pick:sub(1, 1) == '(' and pick ~= ANY_MOB) then setStatus('pick a mob first') task.wait(1)
             else
-                local target = C.nearestOf(C.liveMobs({ pick }))
+                local any = pick == ANY_MOB
+                local maxRange = optv('GAMobMaxRange', 0)
+                local hrp0 = C.root()
+                local list = C.liveMobs(any and nil or { pick })
+                if maxRange > 0 and hrp0 then
+                    local near = {}
+                    for _, m in ipairs(list) do
+                        if Pure.dist(m.pos, C.toPos(hrp0.Position)) <= maxRange then near[#near + 1] = m end
+                    end
+                    list = near
+                end
+                local target = C.nearestOf(list)
                 if target then
                     if mobFight(target, alive, 'Mob: ') then C.bump('Mobs') end
+                elseif tog('GAMobRoam', true) and hrp0 then
+                    -- nothing streamed in near us: walk to the nearest remembered spot and let the engine stream it in
+                    local from = C.toPos(hrp0.Position)
+                    local spots = C.rememberedSpots(any and nil or { pick }, from, roamSkip, maxRange)
+                    local spot = spots[1]
+                    if not spot then
+                        setStatus('no ' .. (any and 'mob' or pick) .. ' loaded or remembered yet (walk past one first)') task.wait(1.5)
+                    else
+                        setStatus(string.format('roaming to remembered %s (%d studs)', spot.name, spot.dist))
+                        C.streamAround(spot.pos, 3)
+                        local arrived = C.glideTo(spot.pos, alive, 90)
+                        if alive() then
+                            C.streamAround(spot.pos, 3)
+                            task.wait(0.8)
+                            -- reached it and nothing living there: do not come back for 45 s
+                            if #C.liveMobs(any and nil or { pick }) == 0 or not arrived then roamSkip[spot.key] = os.clock() + 45 end
+                        end
+                    end
                 else
                     setStatus('no live ' .. pick .. ' loaded') task.wait(1.5)
                 end
