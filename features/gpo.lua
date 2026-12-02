@@ -127,6 +127,12 @@ function Pure.fightGoal(style, tp, look, from, dist, height, angle)
     return Pure.attachPoint(tp, look, style, dist, height)
 end
 
+-- height used while fighting. dive = "stay high between attacks" applies, striking = an attack is about to land.
+function Pure.fightHeight(dive, striking, hover, strike)
+    if dive and striking then return strike end
+    return hover
+end
+
 -- arrive above a compass point
 function Pure.arrivalPoint(p, lift) return { x = p.x, y = p.y + lift, z = p.z } end
 
@@ -484,7 +490,7 @@ local function tog(id, default)
 end
 
 -- Server check back-off. A note like "TP Check: 126 your Threshold: 97" scales every speed down for a while.
-local Guard = { scale = 1, alerts = 0, last = '', noHopUntil = 0 }
+local Guard = { scale = 1, alerts = 0, last = '', noHopUntil = 0, fastUntil = 0 }
 
 local GPOInput = { cursorWarp = false, lastWarp = 0, focused = true, down = {} }
 do
@@ -536,17 +542,34 @@ GPOInput.backpackModule = backpackModule
 function GPOInput.m1Direct()
     local IC = backpackModule('InputCallbacks')
     local attack = IC and IC.Callbacks and IC.Callbacks.Attack
-    if not attack or type(attack.PC_Activate) ~= 'function' then return false end
-    local ok, can = true, true
-    if IC.Utils and type(IC.Utils.canAutoM1) == 'function' then ok, can = pcall(IC.Utils.canAutoM1) end
-    if ok and can == true then pcall(function() attack:PC_Activate() end) end
-    return true
+    if not attack or type(attack.PC_Activate) ~= 'function' then return false, 'Attack callback not found' end
+    local U = IC.Utils
+    if U and type(U.holdingValidMelee) == 'function' then
+        local ok, v = pcall(U.holdingValidMelee)
+        if ok and v == false then return true, 'no melee tool in hand' end
+    end
+    if U and type(U.canAutoM1) == 'function' then
+        local ok, can = pcall(U.canAutoM1)
+        if ok and can ~= true then return true, 'M1 not ready (cooldown, block or stun)' end
+    end
+    task.spawn(function() pcall(function() attack:PC_Activate() end) end) -- PC_Activate yields
+    return true, 'fired'
 end
+-- true when the game would accept an M1 right now (same test the game's own M1 loop makes)
+function GPOInput.m1Ready()
+    local IC = backpackModule('InputCallbacks')
+    local U = IC and IC.Utils
+    if not U or type(U.canAutoM1) ~= 'function' then return true end
+    local ok, can = pcall(U.canAutoM1)
+    return ok and can == true
+end
+-- returns fired (bool), why
 function GPOInput.click()
-    if GPOInput.m1Direct() then return end
-    if not GPOInput.active() then return end
+    local handled, why = GPOInput.m1Direct()
+    if handled then return why == 'fired', why end
+    if not GPOInput.active() then return false, 'window not focused and no Attack callback' end
     local cam = workspace.CurrentCamera
-    if not cam then return end
+    if not cam then return false, 'no camera' end
     local VIM = game:GetService('VirtualInputManager')
     local vp = cam.ViewportSize
     GPOInput.down.mouse = true
@@ -554,6 +577,7 @@ function GPOInput.click()
     task.wait(0.03 + math.random() * 0.03)
     pcall(function() VIM:SendMouseButtonEvent(vp.X / 2, vp.Y / 2, 0, false, game, 0) end)
     GPOInput.down.mouse = nil
+    return true, 'clicked'
 end
 -- release anything still held (panic key, panic button, unload)
 function GPOInput.releaseAll()
@@ -580,9 +604,9 @@ end
 --  real limits. The sliders in General Settings let you move them.
 -- ================================================================
 local GPOSafe = {}
-function GPOSafe.on() return tog('GASafeMove', true) end
+function GPOSafe.on() return tog('GASafeMove', false) end
 function GPOSafe.maxVy() return optv('GAMaxVy', 14) * Guard.scale end
-function GPOSafe.maxSpeed() return optv('GAMaxSpeed', 44) * Guard.scale end
+function GPOSafe.maxSpeed() return optv('GAMaxSpeed', 120) * Guard.scale end
 function GPOSafe.maxHeight() return optv('GAMaxHeight', 12) end
 function GPOSafe.wave(pos)
     local f = GG.getWavePosition -- the game's own sea-surface height (SwimClientV2); a function at runtime
@@ -637,12 +661,23 @@ end
 -- ================================================================
 local HOP = { TIME = 0.25, GAP = 0.11, UP = 25 }
 local GPOMove = { flightUntil = 0, lastHop = -1e9, nextTry = 0, chain = false, anim = 1,
-    budget = Pure.newBudget(), why = 'idle', count = 0, lastTick = nil, sprinting = false }
+    budget = Pure.newBudget(), why = 'idle', count = 0, lastTick = nil, sprinting = false,
+    lastPulse = -1e9, pulses = 0, velAt = -1e9 }
 
 local function rsvc() return game:GetService('ReplicatedStorage') end
 local function localPlayer() return game:GetService('Players').LocalPlayer end
 
-function GPOMove.enabled() return optv('GPOMoveMode', 'Geppo / Sky Walk') == 'Geppo / Sky Walk' end
+-- 'hops': the game's own hop (BodyVelocity + remote) for far trips.  'velocity': AssemblyLinearVelocity toward the goal.
+-- 'glide': small CFrame steps.  Velocity and glide fire the skill remote on a timer (GPOMove.pulse).
+function GPOMove.mode()
+    local m = optv('GPOMoveMode', 'Velocity')
+    if m == 'Geppo / Sky Walk' then return 'hops' end
+    if m == 'Glide' then return 'glide' end
+    return 'velocity'
+end
+function GPOMove.enabled() return GPOMove.mode() == 'hops' end
+-- true while velocity travel owns the character (placeAt must not zero it or teleport)
+function GPOMove.velocityOwned() return os.clock() - GPOMove.velAt < 0.06 end
 function GPOMove.flying() return os.clock() < GPOMove.flightUntil end
 
 -- the Events.Skill name for your fighting style (same choice the game makes)
@@ -772,6 +807,38 @@ function GPOMove.launch(vel, vertical)
     return true
 end
 
+-- Fire the skill remote with no hop, so the server sees a Geppo / Sky Walk use while we move by velocity or glide.
+-- Same call and argument layout as the game's tryGeppo: Events.Skill:InvokeServer(name, { char, cf }).
+-- Interval: Options.GPOPulse (default 0.3 s; the recorded hops were 0.35 s apart), 0.2 s for 6 s after a
+-- server check note. The server charges stamina for each one, as for a real Geppo. Returns true when fired.
+function GPOMove.pulse(dir)
+    if not tog('GPOFireSkill', true) then return false end
+    local now = os.clock()
+    local gap = now < Guard.fastUntil and 0.2 or optv('GPOPulse', 0.3)
+    if now - GPOMove.lastPulse < gap then return false end
+    local char = localPlayer().Character
+    local hrp = char and char:FindFirstChild('HumanoidRootPart')
+    local hum = char and char:FindFirstChildOfClass('Humanoid')
+    if not hrp or not hum or hum.Health <= 0 or char:FindFirstChild('Cuffed') then return false end
+    local name, why = GPOMove.skill()
+    if not name then GPOMove.why = 'no skill fire: ' .. tostring(why) return false end
+    if type(GG.StamCheck) == 'function' then
+        local ok, enough = pcall(GG.StamCheck, 'Sky Walk2', true)
+        if ok and enough ~= true then GPOMove.why = 'no skill fire: stamina low' return false end
+    end
+    local ev = rsvc():FindFirstChild('Events')
+    local r = ev and ev:FindFirstChild('Skill')
+    if not r then GPOMove.why = 'no skill fire: Events.Skill missing' return false end
+    local look = hrp.CFrame.LookVector
+    if typeof(dir) == 'Vector3' and dir.Magnitude > 0.01 then look = dir.Unit end
+    local cf = CFrame.lookAt(hrp.Position, hrp.Position + look)
+    GPOMove.lastPulse = now
+    GPOMove.pulses = GPOMove.pulses + 1
+    GPOMove.why = 'skill fire (' .. name .. ') + ' .. GPOMove.mode()
+    task.spawn(function() pcall(function() r:InvokeServer(name, { char = char, cf = cf }) end) end)
+    return true
+end
+
 local function budgetTick()
     local now = os.clock()
     local last = GPOMove.lastTick
@@ -836,15 +903,11 @@ function GPOMove.setSprint(on)
     return true
 end
 
--- one movement step toward goal. Hops first (when the mover is on and the goal is far), else the safe glide:
--- bounded vertical speed, bounded height above floor, never advancing into terrain.
-function GPOSafe.step(cur, goal, speed, dt)
-    if GPOMove.drive(cur, goal) then return { x = cur.x, y = cur.y, z = cur.z }, false end
-    Guard.scale = Pure.scaleRecover(Guard.scale, dt)
-    speed = speed * Guard.scale
+-- bounded step: vertical speed, height above floor, never advancing into terrain (Safe movement)
+local function safeStep(cur, goal, speed, dt)
     if not GPOSafe.on() then return Pure.stepToward(cur, goal, speed, dt) end
     local maxVy, maxH = GPOSafe.maxVy(), GPOSafe.maxHeight()
-    speed = math.min(speed, GPOSafe.maxSpeed()) -- "TP Check: 80 your Threshold: 48" fired at 70 and 80
+    speed = math.min(speed, GPOSafe.maxSpeed())
     local g = goal
     local gFloor = GPOSafe.floorY(goal)
     if gFloor then g = { x = goal.x, y = Pure.capHeight(goal.y, gFloor, maxH), z = goal.z } end
@@ -857,6 +920,30 @@ function GPOSafe.step(cur, goal, speed, dt)
         if cFloor and cur.y >= cFloor + maxH then return { x = cur.x, y = cur.y, z = cur.z }, false end -- cannot climb higher: hold
         return { x = cur.x, y = cur.y + maxVy * dt, z = cur.z }, false
     end
+    return nxt, arrived
+end
+
+-- one movement step toward goal. Mode 'hops': far trips are hops. Otherwise a velocity or glide step, and the
+-- Geppo skill remote is fired on a timer whenever we move, so the server accepts the movement.
+-- Returns the position to place the character at (velocity travel returns cur: the velocity moves it) and arrived.
+function GPOSafe.step(cur, goal, speed, dt)
+    if GPOMove.drive(cur, goal) then return { x = cur.x, y = cur.y, z = cur.z }, false end
+    Guard.scale = Pure.scaleRecover(Guard.scale, dt)
+    local nxt, arrived = safeStep(cur, goal, speed * Guard.scale, dt)
+    local dx, dy, dz = nxt.x - cur.x, nxt.y - cur.y, nxt.z - cur.z
+    if dx * dx + dy * dy + dz * dz < 1e-4 then return nxt, arrived end
+    local dir = Vector3.new(dx, dy, dz)
+    GPOMove.pulse(dir)
+    if GPOMove.mode() == 'velocity' and not arrived and Pure.dist(nxt, goal) > 3 then
+        local char = localPlayer().Character
+        local hrp = char and char:FindFirstChild('HumanoidRootPart')
+        if hrp and dt > 0 then
+            hrp.AssemblyLinearVelocity = dir / dt
+            GPOMove.velAt = os.clock()
+            return { x = cur.x, y = cur.y, z = cur.z }, false
+        end
+    end
+    GPOMove.velAt = -1e9 -- close to the goal: place exactly (placeAt zeroes the velocity)
     return nxt, arrived
 end
 
@@ -891,34 +978,44 @@ local function buildLayout(C)
     local Options = C.Options
 
     -- ---------- General Settings > Move ----------
-    ui.gMove:AddDropdown('GPOMoveMode', { Text = 'Mover', Values = { 'Geppo / Sky Walk', 'Glide' }, Default = 1,
-        Tooltip = 'Geppo / Sky Walk: far trips are done with the game\'s own hop and its Events.Skill remote (stamina drains like a normal Geppo). Glide: small CFrame steps. Falls back to Glide when the hop is not allowed (stamina, style, combat budget).' })
-    ui.gMove:AddSlider('GPOSpeed', { Text = 'Glide speed (studs/s)', Default = 44, Min = 20, Max = 120, Rounding = 0,
-        Tooltip = 'Used for the last stretch and whenever Glide is the mover. Observed: "TP Check: 80 your Threshold: 48" fired at 70 and 80 on foot.' })
+    ui.gMove:AddDropdown('GPOMoveMode', { Text = 'Mover', Values = { 'Geppo / Sky Walk', 'Velocity', 'Glide' }, Default = 2,
+        Tooltip = 'Velocity: moves with velocity toward the goal. Glide: small CFrame steps. Geppo / Sky Walk: far trips are the game\'s own hops. Whatever you pick, the Geppo skill remote is fired while you move (next toggle).' })
+    ui.gMove:AddToggle('GPOFireSkill', { Text = 'Fire Geppo skill while moving', Default = true,
+        Tooltip = 'Events.Skill:InvokeServer(<Geppo / Sky Walk>, { char, cf }) on a timer while any farm, travel or fly moves you. The server charges stamina for each one. If the server still corrects your position, lower the interval.' })
+    ui.gMove:AddSlider('GPOPulse', { Text = 'Skill fire interval (s)', Default = 0.3, Min = 0.2, Max = 0.6, Rounding = 2,
+        Tooltip = 'Recorded Geppo hops were 0.35 s apart; the server answered with a 0.2 s cooldown. It fires every 0.2 s for 6 s after a server check note.' })
+    ui.gMove:AddSlider('GPOSpeed', { Text = 'Travel speed (studs/s)', Default = 80, Min = 20, Max = 250, Rounding = 0,
+        Tooltip = 'Used by Velocity and Glide. Geppo hops use the game\'s own 50 / 75.' })
     ui.gMove:AddSlider('GPOHopMin', { Text = 'Hop when farther than', Default = 30, Min = 10, Max = 150, Rounding = 0,
-        Tooltip = 'Closer than this the mover glides, so fights stay precise.' })
+        Tooltip = 'Geppo / Sky Walk mover only: closer than this it glides, so fights stay precise.' })
     ui.gMove:AddToggle('GPOSprint', { Text = 'Sprint while moving', Default = false,
         Tooltip = 'Runs the game\'s own Run callback. Hops then use 75 studs/s instead of 50 (ScaleWithHP(_G.running and 75 or 50)).' })
     ui.gMove:AddDivider()
-    ui.gMove:AddToggle('GASafeMove', { Text = 'Safe movement', Default = true,
-        Tooltip = 'Caps glide speed, vertical speed and height above floor, and never steps into terrain. Observed trigger points, not the real limits.' })
-    ui.gMove:AddSlider('GAMaxSpeed', { Text = 'Max glide speed', Default = 44, Min = 20, Max = 120, Rounding = 0 })
-    ui.gMove:AddSlider('GAMaxVy', { Text = 'Max vertical speed', Default = 14, Min = 5, Max = 17, Rounding = 0,
-        Tooltip = 'Observed alert: "+Y Axis too fast: 34 / 17".' })
-    ui.gMove:AddSlider('GAMaxHeight', { Text = 'Max height above floor', Default = 12, Min = 3, Max = 16, Rounding = 0,
-        Tooltip = 'Observed alert: Minor Flight Strike at 16.66 above floor.' })
+    ui.gMove:AddToggle('GASafeMove', { Text = 'Limit speed / height (safe movement)', Default = false,
+        Tooltip = 'Caps travel speed, vertical speed and height above floor, and never steps into terrain. Off by default.' })
+    ui.gMove:AddSlider('GAMaxSpeed', { Text = 'Max travel speed', Default = 120, Min = 20, Max = 250, Rounding = 0 })
+    ui.gMove:AddSlider('GAMaxVy', { Text = 'Max vertical speed', Default = 14, Min = 5, Max = 60, Rounding = 0,
+        Tooltip = 'Observed alert before the skill remote was fired: "+Y Axis too fast: 34 / 17".' })
+    ui.gMove:AddSlider('GAMaxHeight', { Text = 'Max height above floor', Default = 12, Min = 3, Max = 60, Rounding = 0,
+        Tooltip = 'Observed alert before the skill remote was fired: Minor Flight Strike at 16.66 above floor.' })
 
     -- ---------- General Settings > Place ----------
     ui.gPlace:AddLabel('Mobs (every mob farm)')
-    ui.gPlace:AddDropdown('GPOMobStyle', { Text = 'Stand', Values = STYLES, Default = 1 })
+    ui.gPlace:AddDropdown('GPOMobStyle', { Text = 'Stand', Values = STYLES, Default = 2 })
     ui.gPlace:AddSlider('GPOMobDist', { Text = 'Distance', Default = 4, Min = 1, Max = 20, Rounding = 0 })
-    ui.gPlace:AddSlider('GPOMobHeight', { Text = 'Height', Default = 1, Min = -3, Max = 30, Rounding = 0 })
+    ui.gPlace:AddSlider('GPOMobHeight', { Text = 'Height (hover height for Above)', Default = 8, Min = -3, Max = 60, Rounding = 0 })
     ui.gPlace:AddDivider()
     ui.gPlace:AddLabel('Bosses (every boss farm)')
     ui.gPlace:AddDropdown('GPOBossStyle', { Text = 'Stand', Values = STYLES, Default = 2 })
     ui.gPlace:AddSlider('GPOBossDist', { Text = 'Distance / orbit radius', Default = 14, Min = 3, Max = 60, Rounding = 0 })
     ui.gPlace:AddSlider('GPOBossHeight', { Text = 'Height', Default = 10, Min = 2, Max = 60, Rounding = 0,
         Tooltip = 'M1 only reaches about 14 studs; use Skills above that.' })
+    ui.gPlace:AddDivider()
+    ui.gPlace:AddToggle('GPOStayHigh', { Text = 'Stay high between attacks', Default = true,
+        Tooltip = 'Hover at the Height above, dive to the strike height when an M1 is ready and the target is near, rise again after. Only used when the attack mode includes M1; skill-only fights just hover.' })
+    ui.gPlace:AddToggle('GPOHighMobs', { Text = '  ...on mob farms', Default = true })
+    ui.gPlace:AddToggle('GPOHighBosses', { Text = '  ...on boss farms', Default = true })
+    ui.gPlace:AddSlider('GPOStrikeHeight', { Text = 'Strike height', Default = 4, Min = 0, Max = 20, Rounding = 0 })
     ui.gPlace:AddSlider('GPOOrbitSpeed', { Text = 'Orbit speed (rad/s)', Default = 1.2, Min = 0.2, Max = 6, Rounding = 1 })
 
     -- ---------- General Settings > Safety ----------
@@ -926,8 +1023,8 @@ local function buildLayout(C)
     ui.gSafe:AddSlider('GPOPlayerRadius', { Text = 'Pause if a player is within', Default = 45, Min = 0, Max = 150, Rounding = 0,
         Tooltip = '0 = never pause for players.' })
     ui.gSafe:AddToggle('GPOBossIgnorePlayers', { Text = 'Boss fights ignore nearby players', Default = true })
-    ui.gSafe:AddToggle('BG_AlertWatch', { Text = 'Slow down after a server check note', Default = true,
-        Tooltip = 'Events.note texts like "TP Check: 126 your Threshold: 97" cut every speed by 15% (down to 50%) and pause hops for 4 s. It recovers by 1% per second.' })
+    ui.gSafe:AddToggle('BG_AlertWatch', { Text = 'Also slow down after a server check note', Default = false,
+        Tooltip = 'A note like "TP Check: 126 your Threshold: 97" always makes the skill fire every 0.2 s for 6 s. With this on it also cuts every speed by 15% (down to 50%) and pauses hops for 4 s; it recovers by 1% per second.' })
     ui.gSafe:AddToggle('GAMoveCursor', { Text = 'Move cursor to target (can lock the mouse)', Default = false,
         Callback = function(v) C.setCursorWarp(v) end })
     ui.gSafe:AddLabel('Panic key'):AddKeyPicker('GAPanicKey', { Default = 'RightControl', NoUI = true, Mode = 'Hold', Text = 'Panic key' })
@@ -1037,6 +1134,14 @@ local function buildEngine(C)
         if GPOMove.flying() then return true end
         local hrp = C.root()
         if not hrp or not Pure.validPos(pos) then return false end
+        if GPOMove.velocityOwned() then -- velocity travel moves us; only turn toward the target
+            if lookAt and Pure.validPos(lookAt) then
+                local here = hrp.Position
+                local at = Vector3.new(lookAt.x, lookAt.y, lookAt.z)
+                if (at - here).Magnitude > 1e-3 then hrp.CFrame = CFrame.lookAt(here, at) end
+            end
+            return true
+        end
         local p = C.toV3(pos)
         if lookAt and Pure.validPos(lookAt) and Pure.dist(pos, lookAt) > 1e-3 then
             hrp.CFrame = CFrame.lookAt(p, C.toV3(lookAt))
@@ -1082,14 +1187,41 @@ local function buildEngine(C)
     end
 
     -- ---------- weapon, aim ----------
-    function C.equipWeapon()
+    -- M1 diagnostics shown in the status box
+    C.m1 = { last = '', fired = 0 }
+    local weaponTry = 0
+    -- true when a tool is in hand. With no weapon chosen and an M1 mode on, a tool that is not a valid melee
+    -- (InputCallbacks.Utils.holdingValidMelee == false, e.g. a fruit) is swapped for the next backpack tool.
+    function C.equipWeapon(needMelee)
         local hum, char = C.humanoid(), C.character()
         if not hum or not char then return false end
-        if char:FindFirstChildWhichIsA('Tool') then return true end
-        local bp = LP:FindFirstChildOfClass('Backpack')
-        if not bp then return false end
         local want = Options.GPOWeapon and Options.GPOWeapon.Value
-        local tool = want and want ~= '' and bp:FindFirstChild(want) or bp:FindFirstChildWhichIsA('Tool')
+        local held = char:FindFirstChildWhichIsA('Tool')
+        local bp = LP:FindFirstChildOfClass('Backpack')
+        if held then
+            if not needMelee or (want and want ~= '') then return true end
+            local IC = GPOInput.backpackModule('InputCallbacks')
+            local U = IC and IC.Utils
+            local okM, valid = true, true
+            if U and type(U.holdingValidMelee) == 'function' then okM, valid = pcall(U.holdingValidMelee) end
+            if not okM or valid ~= false or not bp or os.clock() < weaponTry then return true end
+            weaponTry = os.clock() + 0.6
+            for _, t in ipairs(bp:GetChildren()) do
+                if t:IsA('Tool') and t:GetAttribute('MeleeTool') ~= nil then pcall(function() hum:EquipTool(t) end) return true end
+            end
+            for _, t in ipairs(bp:GetChildren()) do
+                if t:IsA('Tool') then pcall(function() hum:EquipTool(t) end) return true end
+            end
+            return true
+        end
+        if not bp then return false end
+        local tool = want and want ~= '' and bp:FindFirstChild(want) or nil
+        if not tool then
+            for _, t in ipairs(bp:GetChildren()) do
+                if t:IsA('Tool') and t:GetAttribute('MeleeTool') ~= nil then tool = t break end
+            end
+        end
+        tool = tool or bp:FindFirstChildWhichIsA('Tool')
         if tool then pcall(function() hum:EquipTool(tool) end) end
         return char:FindFirstChildWhichIsA('Tool') ~= nil
     end
@@ -1307,13 +1439,16 @@ local function buildEngine(C)
         local mode = optv('GPOAttack', 'M1 + Skills')
         local o = {
             kind = kind,
-            style = boss and optv('GPOBossStyle', 'Above') or optv('GPOMobStyle', 'Behind'),
+            style = boss and optv('GPOBossStyle', 'Above') or optv('GPOMobStyle', 'Above'),
             dist = boss and optv('GPOBossDist', 14) or optv('GPOMobDist', 4),
-            height = boss and optv('GPOBossHeight', 10) or optv('GPOMobHeight', 1),
+            height = boss and optv('GPOBossHeight', 10) or optv('GPOMobHeight', 8),
+            strike = optv('GPOStrikeHeight', 4),
             orbitSpeed = optv('GPOOrbitSpeed', 1.2),
             m1 = mode ~= 'Skills', skills = mode ~= 'M1', m1Range = 14,
             aim = tog('GPOAimLock', true),
         }
+        -- stay high between attacks: only where it is switched on, and only when M1 is part of the attack
+        o.dive = o.m1 and tog('GPOStayHigh', true) and (boss and tog('GPOHighBosses', true) or (not boss and tog('GPOHighMobs', true)))
         for k, v in pairs(extra or {}) do o[k] = v end
         return o
     end
@@ -1326,15 +1461,28 @@ local function buildEngine(C)
             local r = C.rootOf(target.model)
             return r and C.toPos(r.Position)
         end
+        local strikeUntil = 0 -- while this is in the future the fight height is the strike height
         if o.m1 then
             task.spawn(function()
                 while on() do
                     local tp, hrp = tpos(), C.root()
-                    if tp and hrp and C.equipWeapon() and Pure.dist(tp, C.toPos(hrp.Position)) <= o.m1Range then
-                        if o.aim then C.aimAt(tp) end
-                        GPOInput.click()
+                    if tp and hrp and C.equipWeapon(true) then
+                        local here = C.toPos(hrp.Position)
+                        local near = Pure.dist(tp, here) <= o.m1Range
+                        local flat = math.sqrt((tp.x - here.x) ^ 2 + (tp.z - here.z) ^ 2)
+                        if GPOInput.m1Ready() and flat <= o.m1Range then strikeUntil = os.clock() + 0.5 end
+                        if near then
+                            if o.aim then C.aimAt(tp) end
+                            local fired, why = GPOInput.click()
+                            C.m1.last = why or ''
+                            if fired then C.m1.fired = C.m1.fired + 1 end
+                        else
+                            C.m1.last = 'target out of M1 range'
+                        end
+                    else
+                        C.m1.last = 'no tool in hand'
                     end
-                    task.wait(0.22 + math.random() * 0.1)
+                    task.wait(0.06 + math.random() * 0.04)
                 end
             end)
         end
@@ -1358,7 +1506,8 @@ local function buildEngine(C)
             local tp = C.toPos(tr.Position)
             angle = angle + o.orbitSpeed * dt
             local look = tr.CFrame.LookVector
-            local goal = Pure.fightGoal(o.style, tp, { x = look.X, z = look.Z }, C.toPos(hrp.Position), o.dist, o.height, angle)
+            local h = Pure.fightHeight(o.dive, os.clock() < strikeUntil, o.height, o.strike)
+            local goal = Pure.fightGoal(o.style, tp, { x = look.X, z = look.Z }, C.toPos(hrp.Position), o.dist, h, angle)
             local nextPos = GPOSafe.step(C.toPos(hrp.Position), goal, optv('GPOSpeed', 44), dt)
             C.placeAt(nextPos, { x = tp.x, y = nextPos.y, z = tp.z })
             local pct = Pure.pct(target.hum.Health, target.hum.MaxHealth)
@@ -1415,7 +1564,8 @@ local function buildEngine(C)
     C.onHeartbeat(function(dt)
         Guard.scale = Pure.scaleRecover(Guard.scale, dt)
         local text = 'Status: ' .. C.status
-        if GPOMove.enabled() then text = text .. '\nMove: ' .. GPOMove.why .. ' (' .. GPOMove.count .. ' hops)' end
+        text = text .. '\nMove: ' .. GPOMove.why .. ' (' .. GPOMove.count .. ' hops, ' .. GPOMove.pulses .. ' skill fires)'
+        if C.m1.last ~= '' then text = text .. '\nM1: ' .. C.m1.last .. ' (' .. C.m1.fired .. ' fired)' end
         if Guard.scale < 0.99 then text = text .. string.format('\nSlowed to %d%% (%d server notes)', math.floor(Guard.scale * 100), Guard.alerts) end
         if text ~= shown and C.statusLabel then
             shown = text
@@ -2194,7 +2344,9 @@ local function buildTools(C)
             if kind == 'tpcheck' or kind == 'axis' or kind == 'flight' or kind == 'noclip' then
                 Guard.alerts = Guard.alerts + 1
                 Guard.last = Pure.stripTags(text)
-                if tog('BG_AlertWatch', true) then
+                Guard.fastUntil = os.clock() + 6 -- the skill was not fired in time: fire faster
+                GPOMove.lastPulse = -1e9
+                if tog('BG_AlertWatch', false) then
                     Guard.scale = Pure.scaleAfterAlert(Guard.scale)
                     Guard.noHopUntil = os.clock() + 4
                     notify('Server check: ' .. Guard.last .. '. Slowing to ' .. math.floor(Guard.scale * 100) .. '%.')
@@ -2968,13 +3120,13 @@ local function buildMovement(C)
     local T = function(id, text, default, tip) return C.T(G, id, text, default, tip) end
     T('GAAntiStun', 'Anti-Stun')
     T('GAInfJump', 'Infinite Jump')
-    T('GAFakeGeppo', 'Air dash on jump (client only)', false,
-        'Local velocity only, no remote. For the server-accepted version use Fly with Geppo hops, or the Mover in General Settings.')
+    T('GAFakeGeppo', 'Air dash on jump (fires Geppo skill)', false,
+        'Local velocity plus one skill fire. For longer moves use Fly or the Mover in General Settings.')
     G:AddSlider('GAGeppoPower', { Text = 'Air dash power', Default = 60, Min = 20, Max = 150, Rounding = 0 })
-    T('GASpeedHack', 'Speed Hack (client only)')
+    T('GASpeedHack', 'Speed Hack (fires Geppo skill)')
     G:AddSlider('GASpeedBoost', { Text = 'Speed Boost', Default = 30, Min = 15, Max = 100, Rounding = 0 })
     T('GAFly', 'Fly')
-    G:AddDropdown('GAFlyMode', { Text = 'Fly mode', Values = { 'Geppo hops', 'Velocity' }, Default = 1,
+    G:AddDropdown('GAFlyMode', { Text = 'Fly mode', Values = { 'Geppo hops', 'Velocity' }, Default = 2,
         Tooltip = 'Geppo hops: W A S D and Space / Ctrl choose the direction, each hop goes through the game\'s Geppo skill remote. Velocity: sets the character velocity every frame (what the server flagged before).' })
     G:AddSlider('GAFlySpeed', { Text = 'Velocity fly speed', Default = 70, Min = 10, Max = 250, Rounding = 0 })
     G:AddToggle('GAFlySafe', { Text = 'Apply the limits to Velocity fly', Default = false })
@@ -3005,11 +3157,13 @@ local function buildMovement(C)
             hum:ChangeState(Enum.HumanoidStateType.Jumping)
         elseif Toggles.GAFakeGeppo.Value and airborne and os.clock() - lastDash > 0.45 then
             lastDash = os.clock()
+            GPOMove.lastPulse = -1e9
             local cam = workspace.CurrentCamera
             local dir = hum.MoveDirection.Magnitude > 0.1 and hum.MoveDirection or (cam and cam.CFrame.LookVector * Vector3.new(1, 0, 1)) or Vector3.zero
             local p = Options.GAGeppoPower.Value
             local vy = GPOSafe.on() and math.min(p * 0.9, GPOSafe.maxVy()) or p * 0.9
             hrp.AssemblyLinearVelocity = Vector3.new(dir.X * p, vy, dir.Z * p)
+            GPOMove.pulse(Vector3.new(dir.X, 0, dir.Z))
         end
     end)
 
@@ -3073,6 +3227,7 @@ local function buildMovement(C)
             return
         end
         local v = d.Magnitude > 0 and d.Unit * Options.GAFlySpeed.Value or Vector3.zero
+        GPOMove.pulse(d.Magnitude > 0 and d or nil) -- the server must see the skill while we are off the ground
         if GPOSafe.on() and Toggles.GAFlySafe.Value then
             local vy = math.clamp(v.Y, -GPOSafe.maxVy() * 2.5, GPOSafe.maxVy())
             local floorY = GPOSafe.floorY({ x = hrp.Position.X, y = hrp.Position.Y, z = hrp.Position.Z })
@@ -3088,6 +3243,7 @@ local function buildMovement(C)
             local hrp, hum = C.root(), C.humanoid()
             if hrp and hum and hum.MoveDirection.Magnitude > 0.1 then
                 hrp.CFrame = hrp.CFrame + hum.MoveDirection * (Options.GASpeedBoost.Value * dt)
+                GPOMove.pulse(hum.MoveDirection)
             end
         end
         if Toggles.GAFly.Value then flyTick(dt) end
@@ -3116,7 +3272,6 @@ local GATES = {
     'Gun Aura prediction: no bullet speed per gun in the dump (only the fire / reload argument layout).',
     'Sea Events: Mega Farm, BuyBaleia, Shark: zero hits in the dump.',
     'Stack Mega ACC Anchor / ACC Kill: needs the sea-event remotes above plus ship control.',
-    'Boat speed / movement: ship physics are server-side (ShipEvents, shipSit); no client value to adjust.',
     'No Stun Dash: Dash only checks _G.check.inspect; covered by Anti-Stun, not separately.',
 }
 
