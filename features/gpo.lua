@@ -1110,6 +1110,8 @@ local function buildLayout(C)
     ui.gPlace:AddSlider('GPOBossHeight', { Text = 'Height', Default = 35, Min = 2, Max = 60, Rounding = 0,
         Tooltip = 'M1 only reaches about 14 studs; use Skills above that. Missile Shower is aimed at the target from up here, so Law raid scientists\' fruit attacks stay below you. Untested height: the server may send a Flight Strike note above ~15 studs of floor distance.' })
     ui.gPlace:AddDivider()
+    ui.gPlace:AddSlider('GPOTargetBand', { Text = 'Only targets within this height (studs)', Default = 80, Min = 0, Max = 400, Rounding = 0,
+        Tooltip = 'Factory and Law raid farms ignore targets more than this far above or below you (0 = any). The raid platform is about 220 studs above the island Factory, and the Scientists down there are unreachable from it.' })
     ui.gPlace:AddToggle('GPOCapHover', { Text = 'Cap hover height unless Cyborg Flight', Default = true,
         Tooltip = 'The server sent "Greater Flight Strike ... Distance from Floor: >15" notes (then a kick) while hovering at 30 with the Velocity mover. With any other mover the hover height is limited to the cap below. The hover trial sets the cap.' })
     ui.gPlace:AddSlider('GPOHoverCap', { Text = 'Hover cap (studs above floor)', Default = 18, Min = 6, Max = 60, Rounding = 0 })
@@ -1365,6 +1367,13 @@ local function buildEngine(C)
         if ok and hit then return { x = p.x, y = hit.Position.Y, z = p.z } end
         return nil
     end
+    -- free height above a point (studs, up to 60): the hover point must stay under the ceiling of the floor the target is on
+    function C.headroom(p)
+        navRay.FilterDescendantsInstances = navFilter()
+        local ok, hit = pcall(function() return workspace:Raycast(Vector3.new(p.x, p.y + 2, p.z), Vector3.new(0, 60, 0), navRay) end)
+        if ok and hit then return hit.Position.Y - p.y end
+        return 60
+    end
     local function computeRoute(here, goal, lift)
         local from = groundBelow(here) or here
         local to = groundBelow(goal) or goal
@@ -1384,13 +1393,14 @@ local function buildEngine(C)
         pts[#pts + 1] = { x = goal.x, y = goal.y, z = goal.z }
         return pts
     end
+    local function setNoclip(on) if C.setNoclip then C.setNoclip(on) else C.log('navigate: noclip not available') end end
     function C.navigate(goal, alive, timeout, lookAt)
         local t0 = os.clock()
         local wps, wi, goalAt = nil, 1, nil
         local checkAt, checkPos, stuck, ncUntil = os.clock(), nil, 0, 0
         local usedNoclip = false
         local function finish(result)
-            if usedNoclip and not tog('GPONoclip', false) then C.setNoclip(false) end
+            if usedNoclip and not tog('GPONoclip', false) then setNoclip(false) end
             return result
         end
         while alive() and os.clock() - t0 < (timeout or 90) do
@@ -1400,7 +1410,7 @@ local function buildEngine(C)
             if Pure.dist(here, goal) <= 4 then return finish(true) end
             local now = os.clock()
             if usedNoclip and now > ncUntil then
-                if not tog('GPONoclip', false) then C.setNoclip(false) end
+                if not tog('GPONoclip', false) then setNoclip(false) end
                 usedNoclip = false
             end
             -- stuck test every 1.5 s
@@ -1411,7 +1421,7 @@ local function buildEngine(C)
                     C.log(string.format('navigate: stuck (%d) at %.0f %.0f %.0f', stuck, here.x, here.y, here.z))
                     if stuck >= 3 and tog('GPOPathNoclip', true) and not usedNoclip then
                         C.log('navigate: crossing with noclip for 5 s')
-                        C.setNoclip(true)
+                        setNoclip(true)
                         usedNoclip, ncUntil, stuck = true, now + 5, 0
                     end
                 else
@@ -1430,7 +1440,7 @@ local function buildEngine(C)
                         if tog('GPOPathNoclip', true) and not usedNoclip then
                             local dur = math.clamp(Pure.dist(here, goal) / math.max(optv('GPOSpeed', 44), 20) + 2, 4, 15)
                             C.log(string.format('navigate: no route, crossing with noclip for %.0fs', dur))
-                            C.setNoclip(true)
+                            setNoclip(true)
                             usedNoclip, ncUntil = true, now + dur
                         end
                     else
@@ -1581,11 +1591,12 @@ local function buildEngine(C)
 
     -- ---------- mobs and bosses ----------
     -- filter: nil = every living NPC, string = exact model name, table = name patterns
+    C.ignored = setmetatable({}, { __mode = 'k' }) -- model -> os.clock() until which a stalled target is skipped
     function C.liveMobs(filter)
         local out, folder = {}, C.npcFolder()
         if not folder then return out end
         for _, d in ipairs(folder:GetDescendants()) do
-            if d:IsA('Humanoid') and d.Health > 0 then
+            if d:IsA('Humanoid') and d.Health > 0 and not (C.ignored[d.Parent] and C.ignored[d.Parent] > os.clock()) then
                 local model = d.Parent
                 local r = model and model:IsA('Model') and C.rootOf(model)
                 local okName = filter == nil
@@ -1665,6 +1676,19 @@ local function buildEngine(C)
         return out
     end
 
+    -- Only targets at your height. Log of the Law raid: the raid enemies stand on a platform at Y ~290 while Scientists of the island
+    -- Factory stand at Y ~67; the nearest one by 3D distance was 220 studs below the platform, unreachable, and the farm stalled on it.
+    -- GPOTargetBand = largest height difference accepted (0 = any). Returns the filtered list.
+    function C.bandFilter(list)
+        local band = optv('GPOTargetBand', 80)
+        local hrp = C.root()
+        if band <= 0 or not hrp then return list end
+        local out = {}
+        for _, m in ipairs(list) do
+            if math.abs(m.pos.y - hrp.Position.Y) <= band then out[#out + 1] = m end
+        end
+        return out
+    end
     function C.nearestOf(list)
         local hrp = C.root()
         if not hrp then return nil end
@@ -2269,6 +2293,8 @@ local function buildEngine(C)
             end)
         end
         local angle, killed, navCool = 0, false, 0
+        local roomAt, roomClear, lineAt, lineBlocked = 0, 60, 0, false
+        local hpMark, hpAt = target.hum.Health, os.clock()
         local fightT0 = os.clock()
         do
             local r0 = C.rootOf(target.model)
@@ -2281,6 +2307,13 @@ local function buildEngine(C)
             if not target.model.Parent or target.hum.Health <= 0 then killed = true break end
             local reason = C.pauseReason(o.kind)
             if reason then C.setStatus('paused: ' .. reason) task.wait(0.5) break end
+            -- stall: no damage landed for 25 s (other floor, unreachable, invulnerable until something else dies): skip it for 45 s
+            if target.hum.Health < hpMark - 0.5 then hpMark, hpAt = target.hum.Health, os.clock()
+            elseif os.clock() - hpAt > 25 then
+                C.ignored[target.model] = os.clock() + 45
+                C.log(string.format('fight stalled: %s took no damage for 25 s, skipping it for 45 s', target.name))
+                break
+            end
             while os.clock() < C.moveHoldUntil and alive() do task.wait() end -- the skill's own lift is running
             C.inFight = os.clock()
             local hrp, tr = C.root(), C.rootOf(target.model)
@@ -2290,12 +2323,26 @@ local function buildEngine(C)
             angle = angle + o.orbitSpeed * dt
             local look = tr.CFrame.LookVector
             local h = Pure.fightHeight(o.dive, os.clock() < strikeUntil, o.height, o.strike)
+            if os.clock() >= roomAt then
+                roomAt = os.clock() + 0.5
+                roomClear = C.headroom(tp)
+            end
+            h = math.min(h, math.max(3, roomClear - 4)) -- never aim into the ceiling (second floor) above the target
             local goal = Pure.fightGoal(o.style, tp, { x = look.X, z = look.Z }, C.toPos(hrp.Position), o.dist, h, angle)
             local hereP = C.toPos(hrp.Position)
             C.fightTarget, C.fightGoal, C.fightAt = target, goal, os.clock()
             local routed = false
-            if tog('GPOSmartPath', true) and os.clock() >= navCool and Pure.dist(hereP, goal) > 30 and not C.lineClear(hereP, goal, 2.5) then
+            if tog('GPOSmartPath', true) and os.clock() >= navCool then
+                if os.clock() >= lineAt then
+                    lineAt = os.clock() + 0.35
+                    lineBlocked = Pure.dist(hereP, goal) > 6 and not C.lineClear(hereP, goal, 2.5)
+                end
+            else
+                lineBlocked = false
+            end
+            if lineBlocked then
                 routed = true
+                lineBlocked = false
                 C.setStatus('routing around obstacles to ' .. target.name)
                 local okNav = C.navigate(goal, function() return alive() and target.model.Parent ~= nil and target.hum.Health > 0 end, 25)
                 navCool = os.clock() + (okNav and 0 or 3) -- a failed route: fly the straight approach for 3 s, then try again
@@ -2364,6 +2411,9 @@ local function buildEngine(C)
             if not char or not hum or not hrp or hum.Health <= 0 then return end
             local v = hrp.AssemblyLinearVelocity
             if v.Y > -45 then return end
+            -- the log showed the guard braking our own deliberate descent (-80 studs/s travel, skill lift): only unplanned falls count
+            if GPOMove.velocityOwned() or os.clock() < C.skillBusyUntil or GPOMove.flying() or (GPOMove.flightActive and GPOMove.flightActive()) then return end
+            if C.noclipOn then return end
             local floor = GPOSafe.floorY(C.toPos(hrp.Position))
             local h = floor and hrp.Position.Y - floor
             if not h or h < 10 then return end
@@ -2904,11 +2954,11 @@ local function buildFarms(C)
             local reason = C.pauseReason('mob')
             if reason then setStatus('paused: ' .. reason) task.wait(1)
             else
-                local target = C.nearestOf(C.liveMobs(CFG.FACTORY_PATTERNS))
+                local target = C.nearestOf(C.bandFilter(C.liveMobs(CFG.FACTORY_PATTERNS)))
                 if target then
                     if mobFight(target, alive, 'Factory: ') then C.bump('Factory') end
                 else
-                    setStatus('no Scientist / Law loaded (enter the Factory when it opens)')
+                    setStatus('no Scientist / Law at your height (enter the Factory when it opens)')
                     task.wait(2)
                 end
             end
@@ -4626,9 +4676,15 @@ local function buildRaid(C)
     g:AddButton({ Text = 'Return to the raid now', Func = function() C.raidReturn() end })
 
     -- ---------- noclip (client): parts of the character stop colliding ----------
-    local noclipConn
+    local noclipConn, noclipPS
     function C.setNoclip(on)
+        -- Log of the Law raid: noclip crossing never moved the character down through a floor, because the Humanoid keeps standing
+        -- on parts it can raycast (state Running, velocity -80, position unchanged). PlatformStand switches that off while crossing.
+        local hum = C.humanoid()
         if on and not noclipConn then
+            if hum then noclipPS = hum.PlatformStand hum.PlatformStand = true end
+            C.noclipOn = true
+            C.log('noclip ON (PlatformStand set so floors do not hold you)')
             noclipConn = RunService.Stepped:Connect(function()
                 local char = C.character()
                 if not char then return end
@@ -4639,6 +4695,10 @@ local function buildRaid(C)
         elseif not on and noclipConn then
             noclipConn:Disconnect()
             noclipConn = nil
+            if hum and noclipPS ~= nil and os.clock() >= C.skillBusyUntil then hum.PlatformStand = noclipPS end
+            noclipPS = nil
+            C.noclipOn = false
+            C.log('noclip OFF')
         end
     end
     ui.moveTools:AddToggle('GPONoclip', { Text = 'Noclip (client)', Default = false,
@@ -4810,7 +4870,7 @@ local function buildRaid(C)
         for _, p in ipairs(CFG.FACTORY_PATTERNS) do pats[#pats + 1] = p end
         local bigHP = optv('GPORaidCoreHP', 7500)
         local list, sci = {}, {}
-        local live = C.liveMobs(nil)
+        local live = C.bandFilter(C.liveMobs(nil))
         local thr = raid.floorSplit(live, area)
         for _, m in ipairs(live) do
             m.floor = (thr and m.pos.y > thr) and 'top' or 'bottom'
