@@ -3957,6 +3957,7 @@ local function buildVisuals(C)
         afkDone = ok
         if ok then notify('Anti-AFK on (rejoin to turn it back off)', 4) end
     end
+    task.defer(applyAntiAfk) -- on by default: a default value does not fire the toggle's callback
 
     -- ================================================================
     --  SERVERS
@@ -4106,7 +4107,7 @@ local function buildVisuals(C)
 
     local BossG = C.ui.bossTrack
     BossG:AddToggle('BG_BossPanel', { Text = 'Boss List', Default = false })
-    BossG:AddToggle('BG_BossAlert', { Text = 'Spawn Alerts', Default = false })
+    BossG:AddToggle('BG_BossAlert', { Text = 'Spawn Alerts', Default = true })
     BossG:AddToggle('BG_BossSound', { Text = 'Alert Sound', Default = true })
     BossG:AddButton({ Text = 'Who Is Up?', Func = function()
         local me, parts = myPos(), {}
@@ -4127,7 +4128,7 @@ local function buildVisuals(C)
     -- Auto Buso (Combat > Misc): same checks as the game's J key
     local MiscG = C.ui.misc
     MiscG:AddDivider()
-    MiscG:AddToggle('BG_AutoBuso', { Text = 'Auto Buso Haki', Default = false })
+    MiscG:AddToggle('BG_AutoBuso', { Text = 'Auto Buso Haki', Default = true })
     MiscG:AddSlider('BG_BusoCooldown', { Text = 'Retry Every (s)', Default = 3, Min = 2, Max = 15, Rounding = 1 })
     if not HakiRemote then MiscG:AddLabel('!! Events.Haki not found: auto Buso off', true) end
     C.toggleIds[#C.toggleIds + 1] = 'BG_AutoBuso'
@@ -4139,7 +4140,7 @@ local function buildVisuals(C)
     PerfG:AddToggle('BG_FpsUnlock', { Text = 'FPS Unlock', Default = false, Callback = applyFpsCap })
     PerfG:AddSlider('BG_FpsCap', { Text = 'FPS Cap', Default = 240, Min = 30, Max = 1000, Rounding = 0,
         Callback = function() if on('BG_FpsUnlock') then applyFpsCap() end end })
-    PerfG:AddToggle('BG_AntiAfk', { Text = 'Anti-AFK', Default = false, Callback = applyAntiAfk })
+    PerfG:AddToggle('BG_AntiAfk', { Text = 'Anti-AFK', Default = true, Callback = applyAntiAfk })
 
     local SrvG = C.ui.servers
     SrvG:AddSlider('BG_ServerMax', { Text = 'Max Players', Default = 5, Min = 0, Max = 30, Rounding = 0 })
@@ -4538,7 +4539,7 @@ local function buildRaid(C)
 
     g:AddDivider()
     g:AddLabel('Raid safety (Law raid)')
-    g:AddToggle('GPORaidGuard', { Text = 'Raid survival', Default = false,
+    g:AddToggle('GPORaidGuard', { Text = 'Raid survival', Default = true,
         Tooltip = 'Low HP: rise to 13 studs above the floor and Self Repair until healed. Lava: never go under the lava surface. Not in the dumps, so unverified in game.' })
     g:AddSlider('GPORaidHP', { Text = 'Retreat below HP %', Default = 55, Min = 10, Max = 90, Rounding = 0 })
     g:AddToggle('GPORaidLava', { Text = 'Stay above lava (finds parts named lava)', Default = true })
