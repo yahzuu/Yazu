@@ -1503,6 +1503,7 @@ local function buildEngine(C)
         end
     end
     C.moveHoldUntil = 0 -- fights keep their hands off the character until then (the lift is a BodyVelocity)
+    C.skillBusyUntil = 0 -- one held skill at a time: a second cast on top of a running one gets refused by the game
 
     -- Starts one skill by name. true when it was started. targetFn (optional) returns the live target position.
     local function startSkill(name, targetPos, targetFn)
@@ -1523,15 +1524,50 @@ local function buildEngine(C)
             readyAt[name] = now + math.max(skillCooldown(name), total) + 0.5
             if def.lift then C.moveHoldUntil = now + def.lift end
             Guard.pulseBlockUntil = now + total + 0.6 -- Geppo fires cost stamina; the laser also ends at 0 stamina
+            if def.fallbackKey then C.skillBusyUntil = now + total + 1.5 end
             local fn = targetFn or (targetPos and function() return targetPos end) or nil
             local release = fn and aimOverride(inst, fn, def.face) or function() end
             local finished, started = false, os.clock()
             local char = C.character()
             C.log(string.format('cast %s: hold %.1fs, window focused=%s, canuse=%s, marker "%s" %s, PB %s', name, total, tostring(GPOInput.active()), tostring(GG.canuse),
                 CFG.STYLE, (char and char:FindFirstChild(CFG.STYLE)) and 'present' or 'MISSING', (char and char:FindFirstChild('PB')) and 'present' or 'absent'))
+            -- ChargeSkill ends a hold at once when Settings.InstantCastSkills is on (Laser Pulsar does not ignore it)
+            local instant, instantWas = nil, nil
+            do
+                local st = RS:FindFirstChild('Stats' .. LP.Name)
+                local set = st and st:FindFirstChild('Settings')
+                instant = set and set:FindFirstChild('InstantCastSkills')
+                if instant then
+                    instantWas = instant.Value
+                    C.log('Settings.InstantCastSkills = ' .. tostring(instantWas))
+                    if instantWas == true and def.fallbackKey then pcall(function() instant.Value = false end) end
+                end
+            end
+            local blocker
+            pcall(function() blocker = require(RS.Modules.Client.GameplayInputBlocker) end)
+            local function isBlocked()
+                if not blocker or type(blocker.IsBlocked) ~= 'function' then return 'n/a' end
+                local okB, v = pcall(blocker.IsBlocked)
+                return okB and tostring(v) or 'error'
+            end
+            -- log who ends the hold: every FireInput on this object, with the caller
+            local origFire, ours = inst.FireInput, false
+            if def.fallbackKey and type(origFire) == 'function' then
+                pcall(rawset, inst, 'FireInput', function(self, ...)
+                    local k = ...
+                    if not ours then
+                        local tb = tostring(debug and debug.traceback and debug.traceback('', 2) or ''):gsub('\n', ' < ')
+                        C.log(string.format('  game FireInput(%s) blocked=%s after %.2fs from %s', tostring(k), isBlocked(), os.clock() - started, tb:sub(1, 220)))
+                    end
+                    return origFire(self, ...)
+                end)
+            end
             task.spawn(function()
                 local ok, err = pcall(inst[def.method], inst, nil) -- returns when the skill is over
                 finished = true
+                C.skillBusyUntil = math.min(C.skillBusyUntil, os.clock() + 0.3)
+                pcall(rawset, inst, 'FireInput', nil)
+                if instant and instantWas == true then pcall(function() instant.Value = true end) end
                 release()
                 C.log(string.format('%s returned after %.2fs (%s)%s', name, os.clock() - started, ok and 'ok' or 'ERROR',
                     ok and '' or (': ' .. tostring(err))))
@@ -1550,13 +1586,22 @@ local function buildEngine(C)
                         if os.clock() >= nextSample then
                             nextSample = os.clock() + 0.5
                             local c2 = C.character()
-                            C.log(string.format('  %s holding %.1fs: canuse=%s marker=%s PB=%s', name, os.clock() - t0, tostring(GG.canuse),
-                                (c2 and c2:FindFirstChild(CFG.STYLE)) and 'yes' or 'NO', (c2 and c2:FindFirstChild('PB')) and 'YES' or 'no'))
+                            C.log(string.format('  %s holding %.1fs: canuse=%s marker=%s PB=%s blocked=%s parent=%s campfire=%s', name, os.clock() - t0, tostring(GG.canuse),
+                                (c2 and c2:FindFirstChild(CFG.STYLE)) and 'yes' or 'NO', (c2 and c2:FindFirstChild('PB')) and 'YES' or 'no', isBlocked(),
+                                c2 and c2.Parent and c2.Parent.Name or 'nil', (c2 and c2:FindFirstChild('campfireResting')) and 'YES' or 'no'))
                         end
                         task.wait(0.05)
                     end
                     C.log(string.format('%s: releasing %s after %.2fs (finished=%s)', name, def.fallbackKey, os.clock() - t0, tostring(finished)))
+                    ours = true
                     pcall(inst.FireInput, inst, Enum.KeyCode[def.fallbackKey])
+                    ours = false
+                    task.wait(0.4)
+                    if not finished then
+                        -- FireInput does nothing while GameplayInputBlocker is blocking; fire the signal itself
+                        C.log(name .. ': still running 0.4s after release (blocked=' .. isBlocked() .. '); firing Input directly')
+                        pcall(function() inst.Input:Fire(Enum.KeyCode[def.fallbackKey]) end)
+                    end
                 end)
             end
             -- ChargeSkill ends the hold at once when the Roblox window is not focused (its upvalue u3, set by
@@ -1609,6 +1654,7 @@ local function buildEngine(C)
 
     -- start one named skill now (Self Repair for the raid retreat). false when it is cooling down or the game says no.
     function C.castByName(name)
+        if os.clock() < C.skillBusyUntil then return false end
         if (readyAt[name] or 0) > os.clock() then return false end
         if type(GG.canuse) == 'boolean' and GG.canuse == false then return false end
         return startSkill(name) == true
@@ -1616,6 +1662,7 @@ local function buildEngine(C)
 
     -- true when a skill was started. The game's own stamina / cooldown / canuse checks stay in charge.
     function C.castNextSkill(targetPos, targetFn)
+        if os.clock() < C.skillBusyUntil then return false end
         if type(GG.canuse) == 'boolean' and GG.canuse == false then return false end
         local now = os.clock()
         local name = Pure.nextReady(chosenSkills(), readyAt, now)
