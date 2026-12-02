@@ -1047,8 +1047,10 @@ local function buildLayout(C)
     ui.attack:AddToggle('GPOAimLock', { Text = 'Aim camera at target', Default = true })
 
     -- ---------- Combat > Skills ----------
-    ui.skills:AddDropdown('GPOSkills', { Text = 'Skills to use', Values = C.skillNames(), Multi = true, Default = {},
+    ui.skills:AddDropdown('GPOSkills', { Text = 'Skills to use', Values = C.skillNames(), Multi = true, Default = { ['Laser Pulsar'] = true, ['Missle Shower'] = true },
         Tooltip = 'Read from PlayerGui.Keys.Frame (KeySetup). Press Refresh after you change style or tool. The game\'s own stamina, cooldown and key bindings still apply.' })
+    ui.skills:AddSlider('GPOMissileHold', { Text = 'Missile Shower hold (s)', Default = 8, Min = 2, Max = 10, Rounding = 1,
+        Tooltip = 'How long the skill key is held after the lift. The game ends it itself at 10 s, when the target dies, or when you stop the farm. Missiles land where the target is; your real mouse is not moved.' })
     ui.skills:AddButton({ Text = 'Refresh skills', Func = function() Options.GPOSkills:SetValues(C.skillNames()) end })
 end
 
@@ -1073,7 +1075,10 @@ local CFG = {
     DIRECT = {
         ['Machine Gun Blows'] = { cd = 20, hold = 0.06, method = 'MachineGunBlows' },
         ['Laser Pulsar'] = { cd = 14, hold = 1.2, fallbackKey = 'R', method = 'LaserPulsar' },
-        ['Missle Shower'] = { cd = 19, hold = 1.2, fallbackKey = 'X', method = 'MissleShower' },
+        -- Cyborg.lua MissleShower: 0.4 s windup, Events.Skill:InvokeServer("Missle Shower", mouseCF), a 0.55 s lift
+        -- (BodyVelocity "geppo", up 60), then a hold on X (up to 10 s) while AimStream.send(..., mouseCF.Position)
+        -- every 0.09 s. lift = seconds from the call until the hold starts; holdOption = the slider that sets the hold.
+        ['Missle Shower'] = { cd = 19, hold = 8, lift = 1.1, holdOption = 'GPOMissileHold', fallbackKey = 'X', method = 'MissleShower' },
         ['Self Repair'] = { cd = 25, hold = 1.5, fallbackKey = 'Z', method = 'SelfRepair' },
     },
     DEFAULT_SKILLS = { 'Machine Gun Blows', 'Laser Pulsar', 'Missle Shower', 'Self Repair' },
@@ -1398,8 +1403,29 @@ local function buildEngine(C)
         return out
     end
 
+    -- Direct skills aim with inst:GetMouseCFrame() (it returns _G.MouseCF, the real mouse). While one runs we put an
+    -- instance-level GetMouseCFrame on the Cyborg object that answers with the target, so the real mouse never moves.
+    -- Removing the field gives the class method back.
+    local aimDepth, aimTarget = 0, nil
+    local function aimOverride(inst, targetFn)
+        aimDepth = aimDepth + 1
+        aimTarget = targetFn
+        local okSet = pcall(rawset, inst, 'GetMouseCFrame', function(self)
+            local p = aimTarget and aimTarget()
+            if p and Pure.validPos(p) then return CFrame.new(C.toV3(p)) end
+            return GG.MouseCF
+        end)
+        if not okSet then C.notify('Could not aim the skill without the mouse (object is locked); it will follow your mouse.') end
+        return function()
+            aimDepth = math.max(0, aimDepth - 1)
+            if aimDepth == 0 then pcall(rawset, inst, 'GetMouseCFrame', nil) aimTarget = nil end
+        end
+    end
+    C.moveHoldUntil = 0 -- fights keep their hands off the character until then (the lift is a BodyVelocity)
+
     -- true when a skill was started. The game's own stamina / cooldown / canuse checks stay in charge.
-    function C.castNextSkill(targetPos)
+    -- targetFn (optional) returns the live target position for aimed skills.
+    function C.castNextSkill(targetPos, targetFn)
         if type(GG.canuse) == 'boolean' and GG.canuse == false then return false end
         local now = os.clock()
         local name = Pure.nextReady(chosenSkills(), readyAt, now)
@@ -1415,10 +1441,28 @@ local function buildEngine(C)
         local SC = GPOInput.backpackModule('SkillCallbacks')
         local inst = SC and SC.Skills and SC.Skills[CFG.STYLE]
         if def and inst and def.method and type(inst[def.method]) == 'function' then
-            readyAt[name] = now + skillCooldown(name) + 0.5
-            task.spawn(function() pcall(inst[def.method], inst, nil) end)
+            local hold = def.holdOption and optv(def.holdOption, def.hold) or def.hold
+            local total = (def.lift or 0) + hold
+            readyAt[name] = now + math.max(skillCooldown(name), total) + 0.5
+            if def.lift then C.moveHoldUntil = now + def.lift end
+            local fn = targetFn or (targetPos and function() return targetPos end) or nil
+            local release = fn and aimOverride(inst, fn) or function() end
+            local finished = false
+            task.spawn(function()
+                pcall(inst[def.method], inst, nil) -- returns when the skill is over
+                finished = true
+                release()
+            end)
             if def.fallbackKey and type(inst.FireInput) == 'function' then
-                task.delay(def.hold, function() pcall(inst.FireInput, inst, Enum.KeyCode[def.fallbackKey]) end)
+                task.spawn(function()
+                    local t0 = os.clock()
+                    -- hold until the time is up, the skill ended by itself, the target is gone or the window is lost
+                    while os.clock() - t0 < total and not finished do
+                        if fn and not fn() then break end
+                        task.wait(0.1)
+                    end
+                    pcall(inst.FireInput, inst, Enum.KeyCode[def.fallbackKey])
+                end)
             end
             return true
         end
@@ -1490,7 +1534,7 @@ local function buildEngine(C)
             task.spawn(function()
                 while on() do
                     local tp = tpos()
-                    if tp and C.equipWeapon() then C.castNextSkill(tp) end
+                    if tp and C.equipWeapon() then C.castNextSkill(tp, tpos) end
                     task.wait(0.25)
                 end
             end)
@@ -1500,6 +1544,7 @@ local function buildEngine(C)
             if not target.model.Parent or target.hum.Health <= 0 then killed = true break end
             local reason = C.pauseReason(o.kind)
             if reason then C.setStatus('paused: ' .. reason) task.wait(0.5) break end
+            while os.clock() < C.moveHoldUntil and alive() do task.wait() end -- the skill's own lift is running
             local hrp, tr = C.root(), C.rootOf(target.model)
             if not hrp or not tr then break end
             local dt = RunService.Heartbeat:Wait()
@@ -2199,7 +2244,11 @@ local function buildTools(C)
                     if Pure.dist(m.pos, C.toPos(hrp.Position)) <= Options.GASkillRange.Value then near[#near + 1] = m end
                 end
                 local t = C.nearestOf(near)
-                C.castNextSkill(t and t.pos or nil)
+                local tm = t and t.model
+                C.castNextSkill(t and t.pos or nil, tm and function()
+                    local r = tm.Parent and C.rootOf(tm)
+                    return r and C.toPos(r.Position) or nil
+                end or nil)
             end
             task.wait(0.3)
         end
