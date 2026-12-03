@@ -4721,7 +4721,7 @@ local function buildRaid(C)
         end)
     end })
     g:AddSlider('GPORaidHighHover', { Text = 'Hover over Law / Fruit Scientists (studs)', Default = 20, Min = 8, Max = 30, Rounding = 0,
-        Tooltip = 'Normal Scientists use the usual hover. The hover trial was clean up to about 20 above the floor and noted ("Greater Flight Strike") at 30.' })
+        Tooltip = 'Used for Law and for every target while the raid is in stage 3. Other stages use the usual hover. The hover trial was clean up to about 20 above the floor and noted ("Greater Flight Strike") at 30.' })
     g:AddButton({ Text = 'Log what is near the core (scan)', Func = function() raid.coreScan('button') end })
     g:AddToggle('GPORaidBottomFirst', { Text = 'Bottom floor enemies first', Default = true,
         Tooltip = 'Splits live targets by floor (Factory.floor1 / 2floor heights, or a 14 stud height gap) and clears the bottom floor before going up. The log shows "raid floors: split at Y=...".' })
@@ -5228,8 +5228,8 @@ local function buildRaid(C)
                         C.setStatus(string.format('Law raid: taking the route to the target level (Y %.0f)', target.pos.y))
                         raid.walkRoute(alive, true, target.pos)
                     end
-                    -- Law and (stage 3) the Devil Fruit Scientists hit harder: hover a little higher, still under the Flight Strike limit
-                    local high = isLaw(target) or (raid.stage == 3 and isSci(target))
+                    -- Law and everything in stage 3 (the Devil Fruit users) hit harder: hover a little higher, still under the Flight Strike limit
+                    local high = isLaw(target) or raid.stage == 3 -- stage 3 as a whole: the Devil Fruit Scientists' names are not known
                     if C.fight(target, alive, C.fightOptions('boss', { height = high and optv('GPORaidHighHover', 20) or nil, label = 'Law raid (' .. tostring(target.floor) .. ' floor): ', nextList = function()
                         local l, sc = raidTargets()
                         return (raid.pool(l, sc))
