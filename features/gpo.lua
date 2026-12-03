@@ -1936,29 +1936,33 @@ local function buildEngine(C)
         if wy and (not top or wy > top) then top = wy end
         return top
     end
-    -- Heading choice: the direct line to the goal if a 5 stud wide body can fly 40 studs along it, else the nearest clear angle to it.
-    local HUG_OFFSETS = { 0, 20, -20, 40, -40, 65, -65, 90, -90, 130, -130, 180 }
+    -- Free flight distance (studs, up to maxD) of a 5 stud wide body at the current height along the heading `deg` degrees off the line.
+    local function hugFree(cur, ux, uz, deg, maxD)
+        local r = math.rad(deg)
+        local dx, dz = ux * math.cos(r) - uz * math.sin(r), ux * math.sin(r) + uz * math.cos(r)
+        navRay.FilterDescendantsInstances = navFilter()
+        local ok, hit = pcall(function()
+            return workspace:Spherecast(Vector3.new(cur.x, cur.y, cur.z), 2.5, Vector3.new(dx * maxD, 0, dz * maxD), navRay)
+        end)
+        if ok and hit then return hit.Distance or (hit.Position - Vector3.new(cur.x, cur.y, cur.z)).Magnitude, dx, dz end
+        return maxD, dx, dz
+    end
+    -- Wall following (log 923fda41: choosing the nearest clear side every time flipped between +90 and -90 inside a pocket of buildings for
+    -- minutes). When the line is blocked, pick one side (the one with more room), keep it, and slide along the wall on that side until the
+    -- line to the goal is free again for 60 studs. commit = { side = +1/-1, since = clock }.
     local function hugHeading(cur, ux, uz, commit, now)
-        local function dirAt(deg)
-            local r = math.rad(deg)
-            return ux * math.cos(r) - uz * math.sin(r), ux * math.sin(r) + uz * math.cos(r)
+        local f0, dx0, dz0 = hugFree(cur, ux, uz, 0, 60)
+        if f0 >= 60 then commit.side = nil return dx0, dz0, 0 end
+        if not commit.side then
+            local fl = hugFree(cur, ux, uz, 70, 120)
+            local fr = hugFree(cur, ux, uz, -70, 120)
+            commit.side = (fl >= fr) and 1 or -1
+            commit.since = now
         end
-        local from = { x = cur.x, y = cur.y, z = cur.z }
-        local function clear(deg)
-            local dx, dz = dirAt(deg)
-            return C.lineClear(from, { x = cur.x + dx * 40, y = cur.y, z = cur.z + dz * 40 }, 2.5)
-        end
-        if commit.deg and now < commit.untilAt and clear(commit.deg) then
-            local dx, dz = dirAt(commit.deg)
-            return dx, dz, commit.deg
-        end
-        for _, deg in ipairs(HUG_OFFSETS) do
-            if clear(deg) then
-                local dx, dz = dirAt(deg)
-                commit.deg, commit.untilAt = deg, (deg ~= 0) and (now + 1.2) or nil
-                if deg == 0 then commit.deg = nil end
-                return dx, dz, deg
-            end
+        local side = commit.side
+        for _, deg in ipairs({ 30, 50, 70, 90, 115, 140, 165 }) do
+            local f, dx, dz = hugFree(cur, ux, uz, side * deg, 50)
+            if f >= 45 then return dx, dz, side * deg end
         end
         return nil
     end
@@ -1966,7 +1970,7 @@ local function buildEngine(C)
         local t0 = os.clock()
         local cap = optv('GAIslandSeaSpeed', 50)
         local lift = math.min(optv('GAIslandSeaLift', 6), 11)
-        local lastLog, winAt, winPos, stuckN = 0, os.clock(), nil, 0
+        local lastLog, winAt, winPos, stuckN, overUntil = 0, os.clock(), nil, 0, 0
         local commit = {}
         while alive() do
             local h = C.root()
@@ -1977,33 +1981,35 @@ local function buildEngine(C)
             local d = Pure.flatDist(cur, pt)
             if d < 8 then return true end
             local ux, uz = (pt.x - cur.x) / d, (pt.z - cur.z) / d
-            -- no progress in 4 s (a concave wall the angle search cannot get round): path-find a waypoint 200 studs on, a short request
+            -- less than 15 studs of progress in 5 s: 1st time take the other side of the wall, 2nd time go over it for 4 s (a roof counts as
+            -- floor for the "Distance from Floor" check, so the climb is short), later give the leg up. Never pathfinding, never noclip.
             winPos = winPos or cur
-            if now - winAt > 4 then
+            if now - winAt > 5 then
                 if Pure.flatDist(winPos, cur) < 15 then
                     stuckN = stuckN + 1
                     C.log(string.format('travel %s: stuck at (%.0f, %.0f, %.0f) %d time(s), %.0f studs from the leg end', label or '?', cur.x, cur.y, cur.z, stuckN, d))
-                    if stuckN > 4 then return false end
-                    local step = math.min(200, d)
-                    local wx, wz = cur.x + ux * step, cur.z + uz * step
-                    local wy = GPOSafe.floorY({ x = wx, y = cur.y + 20, z = wz }) or cur.y
-                    C.pathTo({ x = wx, y = wy + 3, z = wz }, alive, 30)
-                    commit = {}
+                    if stuckN >= 4 then return false end
+                    if stuckN == 1 or stuckN == 3 then commit.side = commit.side and -commit.side or 1 commit.since = now
+                    else overUntil = now + 4 C.log('travel ' .. (label or '?') .. ': trying to go over the obstacle') end
                 end
-                winAt, winPos = os.clock(), nil
+                winAt, winPos = now, nil
             end
-            local dx, dz, deg = hugHeading(cur, ux, uz, commit, now)
-            if not dx then
-                -- boxed in on every side: go straight up a little, the next heartbeat tests again
-                dx, dz, deg = 0, 0, 999
+            local dx, dz, deg
+            local best
+            if now < overUntil then
+                dx, dz, deg = ux, uz, 0
+                best = cur.y + 12 -- climbs 12 studs per step, ground check below keeps it near the roof when there is one
+            else
+                dx, dz, deg = hugHeading(cur, ux, uz, commit, now)
+                if not dx then dx, dz, deg = 0, 0, 999 end
             end
-            local best = hugTop(cur.x, cur.z, cur.y)
+            local top = hugTop(cur.x, cur.z, cur.y)
             for _, ahead in ipairs({ 15, 30, 45, 60 }) do
                 local t = hugTop(cur.x + dx * ahead, cur.z + dz * ahead, cur.y)
-                if t and (not best or t > best) then best = t end
+                if t and (not top or t > top) then top = t end
             end
-            best = best or cur.y
-            local want = best + lift
+            top = top or cur.y
+            local want = best or (top + lift)
             local la = math.min(60, d)
             if deg == 999 then la = 0 want = cur.y + 8 end
             local goal = { x = cur.x + dx * la, y = math.clamp(want, cur.y - 25, cur.y + 25), z = cur.z + dz * la }
@@ -2011,7 +2017,7 @@ local function buildEngine(C)
             if not C.placeAt(nxt, { x = goal.x, y = nxt.y, z = goal.z }) then return false end
             if now - lastLog > 5 then
                 lastLog = now
-                C.log(string.format('travel %s: hug (%.0f, %.0f, %.0f) %.0f studs left, heading %+d deg off the line, ground %.0f, height over it %.1f', label or '?', cur.x, cur.y, cur.z, d, deg, best, cur.y - best))
+                C.log(string.format('travel %s: hug (%.0f, %.0f, %.0f) %.0f studs left, heading %+d deg off the line, ground %.0f, height over it %.1f', label or '?', cur.x, cur.y, cur.z, d, deg, top, cur.y - top))
             end
             if timeout and now - t0 > timeout then return false end
         end
@@ -3735,7 +3741,10 @@ local function buildFarms(C)
                     elseif hrp and Pure.flatDist(C.toPos(hrp.Position), dest) > 150 then
                         if not juzo.locLogged then juzo.locLogged = true C.log(string.format('jozu: waiting place %s from %s', where or 'wait spot', src or 'wait spot')) end
                         setStatus('Jozu: travelling to ' .. (where or 'the wait spot'))
-                        C.travelTo(dest, alive, 900, 'Jozu: ' .. (where or 'wait spot'))
+                        if not C.travelTo(dest, alive, 900, 'Jozu: ' .. (where or 'wait spot')) and alive() then
+                            C.log('jozu: the trip failed, waiting 20 s before trying again from where I stand')
+                            task.wait(20)
+                        end
                     else
                         local eta = ''
                         if juzo.lastKill then
