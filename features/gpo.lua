@@ -6122,6 +6122,32 @@ local function buildRaid(C)
                             raid.upFails = 0
                         end
                     end
+                    -- The same for going DOWN (log adfa25fc): finishing floor 2 with Scientists left on the ground, it flew straight down through
+                    -- the open middle of the Factory, 100+ studs over the floor, standing still or slowly falling: a Flight Strike every ~2 s, 8
+                    -- of them in 30 s, kick. Walk the recorded route down instead, like the way up.
+                    do
+                        local me2 = C.root()
+                        if me2 and raid.route and target.pos.y < me2.Position.Y - 40 and os.clock() - (raid.floorWalkAt or -1e9) > 6 then
+                            raid.floorWalkAt = os.clock()
+                            local here = C.toPos(me2.Position)
+                            local bestPt, bestD
+                            local nd = math.huge
+                            for _, pt in ipairs(raid.route) do
+                                nd = math.min(nd, Pure.dist(here, pt))
+                                if math.abs(pt.y - here.y) <= 30 then
+                                    local d = Pure.flatDist(here, pt)
+                                    if not bestD or d < bestD then bestPt, bestD = pt, d end
+                                end
+                            end
+                            if nd > 60 and bestPt then
+                                C.setStatus('Law raid: target is below, walking to the staircase on this floor')
+                                C.pathTo({ x = bestPt.x, y = bestPt.y + 3, z = bestPt.z }, alive, 60)
+                            end
+                            C.setStatus(string.format('Law raid: taking the route down to the target level (Y %.0f)', target.pos.y))
+                            C.log(string.format('raid: target is %.0f below, walking the route down', me2.Position.Y - target.pos.y))
+                            raid.walkRoute(alive, false, target.pos)
+                        end
+                    end
                     if not above then
                     -- Law and everything in stage 3 (the Devil Fruit users) hit harder: hover a little higher, still under the Flight Strike limit
                     local high = isLaw(target) or raid.stage == 3 or target.name:lower():find('devil fruit', 1, true) ~= nil -- stage 3 as a whole: the Devil Fruit Scientists' names are not known
