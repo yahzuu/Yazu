@@ -162,15 +162,14 @@ if isHalfPunch then
 end
 
 if isGPO then
-    safeLoad('features/gpo.lua')
-    safeLoad('features/gpo_auto.lua') -- farms, auto skills, travel, movement (needs the GPO tab from gpo.lua)
+    safeLoad('features/gpo.lua') -- whole GPO tab: base, ESP / boss tools, farms, skills, movement
     safeLoad('features/gpo_record.lua') -- Record button: remotes, server events, animations, world, snapshots
 end
--- A saved config must never start a GPO farm or the recorder on its own: GA* / GR* toggles are not saved.
+-- A saved config must never start a GPO farm or the recorder on its own: GPO* / GA* / GR* toggles are not saved.
 local GpoNoSaveIds = {}
 if isGPO then
     for idx in pairs(Toggles) do
-        if idx:sub(1, 2) == 'GA' or idx:sub(1, 2) == 'GR' then GpoNoSaveIds[#GpoNoSaveIds + 1] = idx end
+        if idx:sub(1, 3) == 'GPO' or idx:sub(1, 2) == 'GA' or idx:sub(1, 2) == 'GR' then GpoNoSaveIds[#GpoNoSaveIds + 1] = idx end
     end
 end
 
@@ -180,7 +179,14 @@ end
 
 -- ── 6. UI Settings tab ────────────────────────────────────────
 local UIGrp = Tabs['UI Settings']:AddRightGroupbox('Menu')
-UIGrp:AddButton({ Text = 'Unload', Func = function() Library:Unload() end })
+UIGrp:AddButton({ Text = 'Unload', Func = function()
+    -- everything off first (every feature, not only GPO), then the GPO teardown, then the UI itself
+    for _, t in pairs(Toggles) do
+        if type(t) == 'table' and t.Value == true and type(t.SetValue) == 'function' then pcall(function() t:SetValue(false) end) end
+    end
+    pcall(function() local g = getgenv and getgenv() or _G if type(g.GPO_UNLOAD) == 'function' then g.GPO_UNLOAD() end end)
+    Library:Unload()
+end })
 UIGrp:AddLabel('Toggle Key'):AddKeyPicker('MenuKeybind', { Default = 'End', NoUI = true, Text = 'Menu Keybind' })
 Library.ToggleKeybind = Options.MenuKeybind
 
