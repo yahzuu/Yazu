@@ -583,6 +583,162 @@ function Pure.openSpot(center, probe, radii, steps)
     return nil
 end
 
+-- ---- 3D route search (pure: the world is injected, so it is testable without the game) ----
+-- Weighted A* on a lattice (cell studs sideways, vcell studs up) starting at o.start. o.nodeCost(x,y,z) -> extra cost >= 0, or nil when the
+-- body may not be there; o.edgeFree(a, b) -> bool (swept body test); o.visit(i, j, k) -> extra cost for revisited places; o.yield() is called
+-- every 60 expansions. Goal = within 1.2 cells sideways of o.goal (height is free). Returns { path = {points}, reached, expanded, best }.
+-- When the budget runs out the path leads to the expanded node closest to the goal (partial path).
+function Pure.astar3d(o)
+    local cell, vcell, w = o.cell or 8, o.vcell or 6, o.weight or 1.6
+    local sx, sy, sz = o.start.x, o.start.y, o.start.z
+    local gx, gz = o.goal.x, o.goal.z
+    local budget = o.budget or 600
+    local function key(i, j, k) return ((i + 1024) * 2048 + (j + 1024)) * 2048 + (k + 1024) end
+    local function pos(i, j, k) return { x = sx + i * cell, y = sy + k * vcell, z = sz + j * cell } end
+    local function hOf(i, j, k)
+        local dx, dz = sx + i * cell - gx, sz + j * cell - gz
+        return math.sqrt(dx * dx + dz * dz)
+    end
+    local heap, n = {}, 0
+    local function push(f, id)
+        n = n + 1
+        heap[n] = { f, id }
+        local c = n
+        while c > 1 do
+            local par = math.floor(c / 2)
+            if heap[par][1] <= heap[c][1] then break end
+            heap[par], heap[c] = heap[c], heap[par]
+            c = par
+        end
+    end
+    local function pop()
+        local top = heap[1]
+        heap[1] = heap[n]
+        heap[n] = nil
+        n = n - 1
+        local c = 1
+        while true do
+            local l, r, m = c * 2, c * 2 + 1, c
+            if l <= n and heap[l][1] < heap[m][1] then m = l end
+            if r <= n and heap[r][1] < heap[m][1] then m = r end
+            if m == c then break end
+            heap[m], heap[c] = heap[c], heap[m]
+            c = m
+        end
+        return top
+    end
+    local nodes = {} -- id -> { i, j, k, g, parent, closed }
+    local okCache, edgeCache = {}, {}
+    local function nodeCost(i, j, k)
+        local id = key(i, j, k)
+        local c = okCache[id]
+        if c == nil then
+            local p = pos(i, j, k)
+            c = o.nodeCost(p.x, p.y, p.z) or false
+            okCache[id] = c
+        end
+        return c
+    end
+    local function edgeFree(a, b, ia, ib)
+        local id = ia < ib and (ia .. '>' .. ib) or (ib .. '>' .. ia)
+        local c = edgeCache[id]
+        if c == nil then c = o.edgeFree(a, b) and true or false edgeCache[id] = c end
+        return c
+    end
+    local startId = key(0, 0, 0)
+    nodes[startId] = { i = 0, j = 0, k = 0, g = 0 }
+    push(hOf(0, 0, 0) * w, startId)
+    local bestId, bestH = startId, hOf(0, 0, 0)
+    local expanded, reachedId = 0, nil
+    local reachR = cell * 1.2
+    while n > 0 and expanded < budget do
+        local top = pop()
+        local nd = nodes[top[2]]
+        if not nd.closed then
+            nd.closed = true
+            expanded = expanded + 1
+            if o.yield and expanded % 60 == 0 then o.yield() end
+            local h = hOf(nd.i, nd.j, nd.k)
+            if h < bestH then bestH, bestId = h, top[2] end
+            if h <= reachR then reachedId = top[2] break end
+            local pa = pos(nd.i, nd.j, nd.k)
+            for di = -1, 1 do for dj = -1, 1 do for dk = -1, 1 do
+                if di ~= 0 or dj ~= 0 or dk ~= 0 then
+                    local i, j, k = nd.i + di, nd.j + dj, nd.k + dk
+                    if math.abs(i) < 1000 and math.abs(j) < 1000 and math.abs(k) < 1000 then
+                        local id = key(i, j, k)
+                        local ex = nodes[id]
+                        if not (ex and ex.closed) then
+                            local extra = nodeCost(i, j, k)
+                            if extra then
+                                local pb = pos(i, j, k)
+                                local len = math.sqrt((di * cell) ^ 2 + (dj * cell) ^ 2 + (dk * vcell) ^ 2)
+                                local g2 = nd.g + len * (1 + extra) + (o.visit and o.visit(i, j, k) or 0)
+                                if not ex or g2 < ex.g then
+                                    if edgeFree(pa, pb, top[2], id) then
+                                        nodes[id] = { i = i, j = j, k = k, g = g2, parent = top[2] }
+                                        push(g2 + hOf(i, j, k) * w, id)
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end end end
+        end
+    end
+    local endId = reachedId or bestId
+    local path, id = {}, endId
+    while id do
+        local nd = nodes[id]
+        table.insert(path, 1, pos(nd.i, nd.j, nd.k))
+        id = nd.parent
+    end
+    return { path = path, reached = reachedId ~= nil, expanded = expanded, best = bestH }
+end
+
+-- shortcut a path: from each point jump to the farthest later point that can be reached in one swept move
+function Pure.smoothPath(path, edgeFree)
+    if #path <= 2 then return path end
+    local out, i = { path[1] }, 1
+    while i < #path do
+        local j = #path
+        while j > i + 1 and not edgeFree(path[i], path[j]) do j = j - 1 end
+        out[#out + 1] = path[j]
+        i = j
+    end
+    return out
+end
+
+-- Monte Carlo fallback: n random rollouts of up to `segs` swept moves (half of them aimed at the goal +-40 deg, half anywhere); the rollout
+-- that ends closest to the goal (minus a revisit penalty) wins. rand() -> [0,1). Returns the point list or nil when nothing got 10 studs closer.
+local atan2 = math.atan2 or function(y, x) return math.atan(y, x) end -- Luau has atan2, Lua 5.4+ takes two arguments in atan
+function Pure.mcRollout(o)
+    local n, segs = o.n or 64, o.segs or 5
+    local sx, sy, sz = o.start.x, o.start.y, o.start.z
+    local base = flat(o.start, o.goal)
+    local bestPath, bestScore
+    for _ = 1, n do
+        local cur, path = { x = sx, y = sy, z = sz }, { { x = sx, y = sy, z = sz } }
+        local toGoal = atan2(o.goal.z - sz, o.goal.x - sx)
+        for _ = 1, segs do
+            local ang = (o.rand() < 0.5) and (toGoal + (o.rand() - 0.5) * math.rad(80)) or (o.rand() * 2 * math.pi)
+            local len = 25 + o.rand() * 40
+            local dy = (o.rand() - 0.5) * 24
+            local nxt = { x = cur.x + math.cos(ang) * len, y = cur.y + dy, z = cur.z + math.sin(ang) * len }
+            if o.free and not o.free(nxt) then break end
+            if not o.segFree(cur, nxt) then break end
+            path[#path + 1] = nxt
+            cur = nxt
+            toGoal = atan2(o.goal.z - cur.z, o.goal.x - cur.x)
+        end
+        local score = flat(cur, o.goal) + (o.visit and o.visit(cur) or 0)
+        if #path > 1 and (not bestScore or score < bestScore) then bestPath, bestScore = path, score end
+    end
+    if bestPath and flat(bestPath[#bestPath], o.goal) < base - 10 then return bestPath end
+    return nil
+end
+
 -- remaining seconds -> "m:ss"
 function Pure.etaText(sec)
     if type(sec) ~= 'number' or sec ~= sec or sec == math.huge then return '--:--' end
@@ -2084,6 +2240,161 @@ local function buildEngine(C)
         return false
     end
 
+    -- ---- planned flight: 3D weighted A* on a lattice, re-planned as you go (receding horizon) ----
+    -- The world is probed with real engine queries: a node needs a floor 3..13 studs below it (raycast down, else the wave surface) and an edge
+    -- needs a swept 4.5 stud block (Blockcast, Spherecast as fallback) that touches nothing. Tunnels, arches, doorways and gaps are simply free
+    -- lattice nodes, a wall is a missing edge, so the search goes through them. Shapecasts ignore parts they start inside (the engine's
+    -- default), so edges only start at nodes that were already tested. When the strict floor limit gives no way on, a second search allows
+    -- up to 40 studs over the floor with a cost per stud, to climb over a facade (brief, the server flags only sustained height).
+    local function floorUnder(x, y, z)
+        navRay.FilterDescendantsInstances = navFilter()
+        local ok, hit = pcall(function() return workspace:Raycast(Vector3.new(x, y, z), Vector3.new(0, -60, 0), navRay) end)
+        if ok and hit then return hit.Position.Y end
+        local wy = GPOSafe.wave({ x = x, y = 0, z = z })
+        if wy and y - wy < 60 then return wy end
+        return nil
+    end
+    local function sweptFree(a, b)
+        navRay.FilterDescendantsInstances = navFilter()
+        local from, d = Vector3.new(a.x, a.y, a.z), Vector3.new(b.x - a.x, b.y - a.y, b.z - a.z)
+        if d.Magnitude < 0.5 then return true end
+        local ok, hit = pcall(function() return workspace:Blockcast(CFrame.new(from), Vector3.new(4.5, 4.5, 4.5), d, navRay) end)
+        if not ok then ok, hit = pcall(function() return workspace:Spherecast(from, 3, d, navRay) end) end
+        if not ok then return true end
+        if hit and hit.Normal.Y > 0.75 and hit.Position.Y <= math.min(a.y, b.y) - 0.5 then return true end -- the floor under a low move, not a wall
+        return hit == nil
+    end
+    local function planSearch(cur, ux, uz, horizon, maxAbove, visits, budget)
+        local g = { x = cur.x + ux * horizon, z = cur.z + uz * horizon }
+        local floorCache = {}
+        return Pure.astar3d({
+            start = { x = cur.x, y = cur.y, z = cur.z }, goal = g, cell = 8, vcell = 6, weight = 1.6, budget = budget,
+            nodeCost = function(x, y, z)
+                local k = math.floor(x / 4) .. ':' .. math.floor(z / 4) .. ':' .. math.floor(y / 6)
+                local f = floorCache[k]
+                if f == nil then f = floorUnder(x, y, z) or false floorCache[k] = f end
+                if not f then return nil end
+                local hgt = y - f
+                if hgt < 3 or hgt > maxAbove then return nil end
+                return 0.35 * math.max(0, hgt - 8) / 8 + (hgt > 13 and 1.5 or 0)
+            end,
+            edgeFree = sweptFree,
+            visit = function(i, j, k) return 0 end,
+            yield = function() local hh = C.root() if hh then C.placeAt(C.toPos(hh.Position)) end RunService.Heartbeat:Wait() end,
+        })
+    end
+    local function planLeg(pt, alive, timeout, label)
+        local t0 = os.clock()
+        local speed = math.min(optv('GPOSpeed', 44), optv('GAIslandSeaSpeed', 46))
+        local visits = {}
+        local trouble, failStreak = 0, 0
+        local orbitAt, orbitD = os.clock(), nil
+        local lastLog, lastVisit = 0, 0
+        local rng = Random.new(os.time())
+        do -- after a fight you can be 100+ studs up (the skill lift): come down to 8 over the floor first, the lattice only has nodes 3 to 13 over it
+            local h0 = C.root()
+            local p0 = h0 and C.toPos(h0.Position)
+            local f0 = p0 and floorUnder(p0.x, p0.y, p0.z)
+            if f0 and p0.y - f0 > 14 then
+                C.log(string.format('travel %s: %.0f studs over the floor, descending first', label or '?', p0.y - f0))
+                C.glideRaw({ x = p0.x, y = f0 + 8, z = p0.z }, alive, 12)
+            end
+        end
+        while alive() do
+            local h = C.root()
+            if not h then return false end
+            local cur = C.toPos(h.Position)
+            local d = Pure.flatDist(cur, pt)
+            if d < 8 then return true end
+            if timeout and os.clock() - t0 > timeout then return false end
+            local now = os.clock()
+            orbitD = orbitD or d
+            if now - orbitAt > 25 then
+                local noGain = d > orbitD - 40
+                orbitAt, orbitD = now, d
+                if noGain then
+                    trouble = trouble + 1
+                    C.log(string.format('travel %s: no progress toward the goal in 25 s at (%.0f, %.0f, %.0f), %.0f studs left (trouble %d)', label or '?', cur.x, cur.y, cur.z, d, trouble))
+                    visits = {}
+                    if trouble >= 4 then return false end
+                end
+            end
+            local ux, uz = (pt.x - cur.x) / d, (pt.z - cur.z) / d
+            local horizon = math.min(d, 240)
+            local tPlan = os.clock()
+            local res = planSearch(cur, ux, uz, horizon, 13, visits, 700)
+            local mode = 'strict'
+            local progress = res.path[1] and Pure.flatDist(res.path[1], pt) - Pure.flatDist(res.path[#res.path], pt) or 0
+            if not res.reached and progress < 16 then
+                res = planSearch(cur, ux, uz, horizon, 40, visits, 900)
+                mode = 'climb'
+                progress = res.path[1] and Pure.flatDist(res.path[1], pt) - Pure.flatDist(res.path[#res.path], pt) or 0
+            end
+            local path = res.path
+            if not res.reached and progress < 16 then
+                -- Monte Carlo fallback
+                local mc = Pure.mcRollout({
+                    start = cur, goal = { x = cur.x + ux * horizon, z = cur.z + uz * horizon }, n = 80, segs = 5, rand = function() return rng:NextNumber() end,
+                    segFree = sweptFree,
+                    free = function(p) local f = floorUnder(p.x, p.y, p.z) return f ~= nil and p.y - f >= 3 and p.y - f <= 13 end,
+                    visit = function(p) return 6 * (visits[hugCell(p.x, p.z)] or 0) end,
+                })
+                if mc then path, mode = mc, 'monte carlo' progress = Pure.flatDist(mc[1], pt) - Pure.flatDist(mc[#mc], pt) else path = nil end
+            end
+            C.log(string.format('travel %s: planned %s from (%.0f, %.0f, %.0f): %s, %d expansions, %.2f s, %d points, %.0f studs closer%s', label or '?', mode, cur.x, cur.y, cur.z,
+                res.reached and 'reaches the horizon' or 'partial', res.expanded, os.clock() - tPlan, path and #path or 0, progress, path and '' or ' (no way found)'))
+            if not path or #path < 2 then
+                failStreak = failStreak + 1
+                trouble = trouble + 1
+                if failStreak >= 2 or trouble >= 4 then
+                    C.log('travel ' .. (label or '?') .. ': the planner found nothing twice, falling back to the reactive flight for 20 s')
+                    return hugLeg(pt, alive, 20, label) or false
+                end
+                task.wait(0.2)
+            else
+                failStreak = 0
+                if mode ~= 'monte carlo' then path = Pure.smoothPath(path, sweptFree) end
+                -- fly it: up to 150 studs or 6 s, then plan again from where we are (the world is streamed in as we move)
+                local flown, legStart, wp = 0, os.clock(), 2
+                local last = cur
+                local lastCheck = 0
+                while alive() and wp <= #path and flown < 150 and os.clock() - legStart < 6 do
+                    local hh = C.root()
+                    if not hh then return false end
+                    local dt = RunService.Heartbeat:Wait()
+                    local c2 = C.toPos(hh.Position)
+                    local tgt = path[wp]
+                    if Pure.dist(c2, tgt) < 4 then wp = wp + 1
+                    else
+                        local nxt = GPOSafe.step(c2, tgt, speed, dt)
+                        if not C.placeAt(nxt, { x = tgt.x, y = nxt.y, z = tgt.z }) then return false end
+                        flown = flown + Pure.dist(last, c2)
+                        last = c2
+                        local t = os.clock()
+                        if t - lastCheck > 0.2 then
+                            lastCheck = t
+                            if not sweptFree(c2, { x = c2.x + (tgt.x - c2.x) / math.max(Pure.dist(c2, tgt), 1) * 14, y = c2.y + (tgt.y - c2.y) / math.max(Pure.dist(c2, tgt), 1) * 14, z = c2.z + (tgt.z - c2.z) / math.max(Pure.dist(c2, tgt), 1) * 14 }) then
+                                C.log(string.format('travel %s: something is in the way ahead at (%.0f, %.0f, %.0f), re-planning', label or '?', c2.x, c2.y, c2.z))
+                                break
+                            end
+                        end
+                        if t - lastVisit > 0.5 then
+                            lastVisit = t
+                            local k = hugCell(c2.x, c2.z)
+                            visits[k] = math.min((visits[k] or 0) + 1, 8)
+                        end
+                        if t - lastLog > 5 then
+                            lastLog = t
+                            local fl = floorUnder(c2.x, c2.y, c2.z)
+                            C.log(string.format('travel %s: at (%.0f, %.0f, %.0f), %.0f studs left, waypoint %d/%d, %s over the floor', label or '?', c2.x, c2.y, c2.z, Pure.flatDist(c2, pt), wp, #path, fl and string.format('%.1f', c2.y - fl) or '?'))
+                        end
+                    end
+                end
+            end
+        end
+        return false
+    end
+
     -- Travel to goal (a position table). Short trips (under 150 studs) use the normal smart glide. Anything longer is flown by hugLeg: it
     -- never uses pathfinding or noclip. Between islands the route is shore point, sea waypoints round every other island box, shore point,
     -- goal (Pure.seaRoute). Box edges are only a guess for the shore, so the legs on land follow the terrain by raycast, not a straight line in the air.
@@ -2116,7 +2427,7 @@ local function buildEngine(C)
             local tmo = timeout and math.min(timeout, legTimeout(cur, p)) or legTimeout(cur, p)
             local legOk = true
             if Pure.flatDist(cur, p) > 25 then
-                legOk = hugLeg(p, alive, tmo, label)
+                legOk = planLeg(p, alive, tmo, label)
             end
             if legOk and i == #pts then
                 legOk = C.glideRaw(goal, alive, 25) -- the last stretch is short and straight: no pathfinding, no noclip
