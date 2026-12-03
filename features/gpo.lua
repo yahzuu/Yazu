@@ -2117,7 +2117,13 @@ local function buildEngine(C)
                     local hrp0 = C.root()
                     local y0 = hrp0 and hrp0.Position.Y
                     C.log(y0 and string.format('skill hover: holding Y=%.1f', y0) or 'skill hover: no character')
-                    while y0 and not finished and os.clock() - started < total + 0.8 do
+                    -- Log 6222557f: the hold kept restoring Y for ~10 s after the hold was released (60 studs up, 4 Greater Flight Strikes) and
+                    -- it undid the server's door teleport (X/Z moved, Y put back to 493). It ends on release, and on any teleport/check hold.
+                    local function teleported()
+                        local ch = C.character()
+                        return os.clock() < (C.acHoldUntil or 0) or (ch and (ch:GetAttribute('TPBypass') ~= nil or ch:GetAttribute('TeleportID') ~= nil))
+                    end
+                    while y0 and not finished and not releasedAt and os.clock() - started < total + 0.8 and not teleported() do
                         local hrp = C.root()
                         if hrp and os.clock() - C.inFight > 0.25 then
                             local v = hrp.AssemblyLinearVelocity
@@ -2131,7 +2137,7 @@ local function buildEngine(C)
                     -- the game ends its platform-stand when the skill ends: come down at a steady pace to 8 above the
                     -- floor instead of falling the whole way (no fight placing us)
                     local t1 = os.clock()
-                    while y0 and os.clock() - t1 < 4 and os.clock() - C.inFight > 0.25 do
+                    while y0 and os.clock() - t1 < 4 and os.clock() - C.inFight > 0.25 and not teleported() do
                         local hrp = C.root()
                         if not hrp then break end
                         local fl = GPOSafe.floorY(C.toPos(hrp.Position))
@@ -2488,6 +2494,7 @@ local function buildEngine(C)
             local char, hum, hrp = C.character(), C.humanoid(), C.root()
             if not char or not hum or not hrp or hum.Health <= 0 then return end
             local now = os.clock()
+            if now < (C.acHoldUntil or 0) then return end -- a teleport or check note: the game takes over, we touch nothing
             local floor = GPOSafe.floorY(C.toPos(hrp.Position))
             local h = floor and hrp.Position.Y - floor
             if not h or h <= 6 then return end
@@ -5047,7 +5054,7 @@ local function buildRaid(C)
             return
         end
         local now = os.clock()
-        if Toggles.GPORaidLava.Value then
+        if Toggles.GPORaidLava.Value and not raid.ignoreLava then
             local gap = (now - raid.lavaNote < 90) and 1 or 4
             if now >= scanAt then scanAt = now + gap scanLava() end
         else
@@ -5260,14 +5267,28 @@ local function buildRaid(C)
         if not ch then return end
         C.conns[#C.conns + 1] = ch:GetAttributeChangedSignal('TPBypass'):Connect(function()
             local v = ch:GetAttribute('TPBypass')
-            if type(v) ~= 'string' or os.clock() - (raid.destroyedAt or -1e9) > 8 then return end
-            local x, y, z = v:match('(%-?[%d%.]+), (%-?[%d%.]+), (%-?[%d%.]+)')
-            x, y, z = tonumber(x), tonumber(y), tonumber(z)
-            local hrp = C.root()
-            if not (x and y and z and hrp) then C.log('raid: TPBypass could not be parsed: ' .. tostring(v)) return end
-            hrp.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
-            hrp.CFrame = CFrame.new(x, y, z)
-            C.log(string.format('raid: applied the server teleport target (%.1f, %.1f, %.1f) so we stand at the door', x, y, z))
+            if v == nil or os.clock() - (raid.destroyedAt or -1e9) > 8 then return end
+            local x, y, z
+            if typeof(v) == 'Vector3' then x, y, z = v.X, v.Y, v.Z -- log 6222557f: the attribute is a Vector3, not a string
+            elseif type(v) == 'string' then
+                x, y, z = v:match('(%-?[%d%.]+), (%-?[%d%.]+), (%-?[%d%.]+)')
+                x, y, z = tonumber(x), tonumber(y), tonumber(z)
+            end
+            if not (x and y and z) then C.log('raid: TPBypass could not be parsed: ' .. tostring(v)) return end
+            -- The game teleports X/Z but our Y was kept by our own hold in the logs; check shortly after the game's own move and
+            -- only correct what is still wrong, so the game stays in charge of the teleport.
+            task.delay(0.35, function()
+                local hrp = C.root()
+                if not hrp then return end
+                local far = (Vector3.new(hrp.Position.X, hrp.Position.Y, hrp.Position.Z) - Vector3.new(x, y, z)).Magnitude
+                if far > 12 then
+                    hrp.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+                    hrp.CFrame = CFrame.new(x, y, z)
+                    C.log(string.format('raid: still %.0f studs from the server teleport target, placed at (%.1f, %.1f, %.1f)', far, x, y, z))
+                else
+                    C.log(string.format('raid: the game teleport landed (%.0f studs from its target), not touched', far))
+                end
+            end)
         end)
     end
     watchTeleport(C.character())
@@ -5436,14 +5457,42 @@ local function buildRaid(C)
                 end
                 if target then
                     if phase ~= raid.phaseLogged then raid.phaseLogged = phase C.log('raid phase: ' .. phase .. ' (' .. #pool .. ' live)') end
-                    -- the staircase is the only link between the floors: take the recorded route instead of fighting the wall
+                    -- STRICT RULE (log 6222557f, user): never attack a target that is above you. The staircase is the only link
+                    -- between the floors: walk to the start of the recorded route (landing first), replay it up, and only fight once
+                    -- we are level with or above the target. If that fails twice, the gated noclip inside pathTo is the last resort.
                     local me = C.root()
-                    local thr = raid.lastSplit
-                    if me and raid.route and target.pos.y > me.Position.Y + 25 and os.clock() - (raid.floorWalkAt or -1e9) > 6 then
-                        raid.floorWalkAt = os.clock()
-                        C.setStatus(string.format('Law raid: taking the route to the target level (Y %.0f)', target.pos.y))
-                        raid.walkRoute(alive, true, target.pos)
+                    local above = me and target.pos.y > me.Position.Y + 20
+                    if above then
+                        if raid.route and os.clock() - (raid.floorWalkAt or -1e9) > 6 then
+                            raid.floorWalkAt = os.clock()
+                            local here = C.toPos(me.Position)
+                            local nd = math.huge
+                            for _, pt in ipairs(raid.route) do nd = math.min(nd, Pure.dist(here, pt)) end
+                            if nd > 60 then
+                                local st = raid.route[1]
+                                C.setStatus('Law raid: target is above, going to the start of the staircase route')
+                                C.pathTo({ x = st.x, y = st.y + 3, z = st.z }, alive, 60)
+                            end
+                            C.setStatus(string.format('Law raid: taking the route up to the target level (Y %.0f)', target.pos.y))
+                            raid.walkRoute(alive, true, target.pos)
+                        end
+                        me = C.root()
+                        above = me and target.pos.y > me.Position.Y + 20
+                        if above then
+                            raid.upFails = (raid.upFails or 0) + 1
+                            if raid.upFails >= 3 then
+                                raid.upFails = 0
+                                C.log('raid: still below the target after the route, trying pathTo (noclip only if the anti-cheat count allows)')
+                                C.pathTo({ x = target.pos.x, y = target.pos.y + 3, z = target.pos.z }, alive, 60)
+                            else
+                                C.setStatus(string.format('Law raid: waiting to get above the target (Y %.0f vs %.0f)', me.Position.Y, target.pos.y))
+                                task.wait(0.5)
+                            end
+                        else
+                            raid.upFails = 0
+                        end
                     end
+                    if not above then
                     -- Law and everything in stage 3 (the Devil Fruit users) hit harder: hover a little higher, still under the Flight Strike limit
                     local high = isLaw(target) or raid.stage == 3 -- stage 3 as a whole: the Devil Fruit Scientists' names are not known
                     if C.fight(target, alive, C.fightOptions('boss', { height = high and optv('GPORaidHighHover', 20) or nil, label = 'Law raid (' .. tostring(target.floor) .. ' floor): ', nextList = function()
@@ -5453,6 +5502,7 @@ local function buildRaid(C)
                         C.bump('Raid kills')
                         if C.webhook then C.webhook('raid', 'Law raid: killed ' .. target.name) end
                     end
+                    end -- not above
                 elseif coreTime then
                     local hrp = C.root()
                     -- "destroyed" ends the trip at once (the core stand point is no longer a destination)
