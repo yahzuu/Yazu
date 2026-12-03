@@ -2496,11 +2496,14 @@ local function buildEngine(C)
             local idle = now - (C.inFight or -1e9) > 1.5 and now >= C.skillBusyUntil and not GPOMove.velocityOwned()
                 and now - (C.navAt or -1e9) > 0.6 and now - (C.fightAt or -1e9) > 1.5
             if idle then
-                local drop = math.min(25 * dt, h - 7)
-                if drop > 0 then hrp.CFrame = hrp.CFrame - Vector3.new(0, drop, 0) hrp.AssemblyLinearVelocity = Vector3.zero end
+                -- Log 14dea576: a 486 stud descent written as CFrame moves at 25 studs/s with zero velocity read as hovering: "Greater
+                -- Flight Strike" every 2 s, AntiCheatTriggers 5 -> 10, kick. A real downward velocity is an ordinary fall (the game
+                -- itself never flagged the guarded falls of earlier logs); it eases off near the ground to stay under fall damage.
+                local vy = -math.clamp(h * 0.9, 10, 40)
+                hrp.AssemblyLinearVelocity = Vector3.new(0, vy, 0)
                 if now - (C.idleLandLogged or -1e9) > 4 then
                     C.idleLandLogged = now
-                    C.log(string.format('idle landing: %.0f studs above the floor, sinking to 7', h))
+                    C.log(string.format('idle landing: %.0f studs above the floor, falling at %.0f studs/s', h, -vy))
                 end
             end
         end)
@@ -4757,6 +4760,7 @@ local function buildRaid(C)
         if not (lava and lava:IsA('BasePart')) then return false end
         local y = lava.Position.Y
         if not raid.lavaBase or y < raid.lavaBase then raid.lavaBase = y end
+        if raid.ignoreLava then return false end -- the stage is over: the lava stays high after the core dies
         return y > raid.lavaBase + 3
     end
     function raid.doorPoint() return raid.door or factoryPoint('FactoryEntrence') end
@@ -4912,7 +4916,7 @@ local function buildRaid(C)
         local i, step = bi, toEnd and 1 or -1
         while alive() and ((toEnd and i <= endIdx) or (not toEnd and i >= endIdx)) do
             local pt = r[i]
-            local legEnd = os.clock() + 4
+            local legEnd = os.clock() + 3
             while alive() and os.clock() < legEnd do
                 if os.clock() < (C.acHoldUntil or 0) then task.wait(0.1) legEnd = legEnd + 0.1 -- a check note just fired: stand still
                 else
@@ -4920,8 +4924,10 @@ local function buildRaid(C)
                     if not h2 then return false end
                     local dt = RunService.Heartbeat:Wait()
                     local pos = C.toPos(h2.Position)
-                    if Pure.dist(pos, pt) <= 3 then break end
-                    local np = GPOSafe.step(pos, pt, speed, dt)
+                    -- Log 14dea576: the character floats ~4.4 studs over the crumb's height, a 3D arrival test never passed and every
+                    -- crumb cost its whole timeout ("inching", 33 s to cross the first 40 studs). Sideways distance decides.
+                    if math.sqrt((pos.x - pt.x) ^ 2 + (pos.z - pt.z) ^ 2) <= 3.5 and math.abs(pos.y - pt.y) <= 9 then break end
+                    local np = GPOSafe.step(pos, { x = pt.x, y = pt.y + 2, z = pt.z }, speed, dt)
                     if not C.placeAt(np, nil) then return false end
                 end
             end
@@ -5173,9 +5179,23 @@ local function buildRaid(C)
                     raid.bigSeen = true
                     C.log(string.format('raid: big target "%s" maxHP %.0f at %.0f %.0f %.0f', m.name, m.hum.MaxHealth, m.pos.x, m.pos.y, m.pos.z))
                 end
-                if Pure.matchesAny(m.name, pats) or big then
+                -- Log 14dea576: two ground-floor units were never targeted although Mob ESP (every Humanoid in workspace.NPCs)
+                -- showed them. Only names containing Scientist/Law/Slime/Core matched. Inside the Factory, every live Humanoid
+                -- counts now; unknown names are treated like Scientists and logged once.
+                local lname = m.name:lower()
+                local isLawName = lname:find('law', 1, true) ~= nil or lname:find('trafalgar', 1, true) ~= nil
+                if big and not isLawName and not lname:find('scientist', 1, true) then
+                    list[#list + 1] = m -- a big-HP target that is not Law: the core-like one
+                else
                     list[#list + 1] = m
-                    if m.name:lower():find('scientist', 1, true) then sci[#sci + 1] = m end
+                    if not isLawName then
+                        sci[#sci + 1] = m
+                        if not lname:find('scientist', 1, true) and not (raid.unknownLogged and raid.unknownLogged[m.name]) then
+                            raid.unknownLogged = raid.unknownLogged or {}
+                            raid.unknownLogged[m.name] = true
+                            C.log(string.format('raid: counting "%s" (not named Scientist) as a Scientist-class enemy, hp %.0f at %.0f %.0f %.0f', m.name, m.hum.MaxHealth, m.pos.x, m.pos.y, m.pos.z))
+                        end
+                    end
                 end
             end
         end
@@ -5217,7 +5237,7 @@ local function buildRaid(C)
     function raid.onNote(text)
         local t = text:lower()
         local function stage(n, why)
-            raid.stage, raid.wasActive, raid.coreVulnerable, raid.noteOpen, raid.between, raid.scoutIdx, raid.bottomCheckedAt = n, true, false, true, false, 0, nil
+            raid.stage, raid.wasActive, raid.coreVulnerable, raid.noteOpen, raid.between, raid.scoutIdx, raid.bottomCheckedAt, raid.ignoreLava = n, true, false, true, false, 0, nil, false
             C.log(string.format('raid stage: %d (%s)', n, why))
             if C.webhook then C.webhook('raid', string.format('Law raid: stage %d (%s)', n, why)) end
         end
@@ -5234,11 +5254,18 @@ local function buildRaid(C)
             local finished = raid.stage == 4
             raid.coreVulnerable, raid.wasActive, raid.noteOpen = false, false, false
             raid.between = not finished -- stages 1-3: the next stage starts by itself; stage 4: the raid is over
+            -- Log 3a69d8e3 / 14dea576: the SERVER now teleports you to the door (attribute TPBypass = the door position). Stop all of
+            -- our movement so we do not hold our old height or fight the teleport (the log shows door x/z at Y 484, then a kick).
+            raid.ignoreLava, raid.destroyedAt = true, os.clock()
+            C.acHoldUntil = os.clock() + 4
+            GPOMove.velAt = 0
             C.log('raid: stage ' .. tostring(raid.stage) .. ' cleared, the slime core was destroyed' .. (finished and ' (raid complete, back outside the door)' or ''))
             if finished then raid.stage = nil end
             if C.webhook then C.webhook('raid', 'Law raid: stage ' .. tostring(raid.stage) .. ' cleared') end
         elseif t:find('filled with lava', 1, true) then
             raid.coreVulnerable, raid.wasActive, raid.noteOpen, raid.between, raid.stage = false, false, false, false, nil
+            raid.ignoreLava, raid.destroyedAt = true, os.clock()
+            C.acHoldUntil = os.clock() + 4
             C.log('raid: FAILED, the factory filled with lava (stage ' .. tostring(raid.stage) .. ')')
             if C.webhook then C.webhook('raid', 'Law raid: failed, the factory filled with lava') end
         elseif t:find('critical state', 1, true) then
@@ -5316,6 +5343,22 @@ local function buildRaid(C)
         d('toCoreStand', raid.coreStand) d('toCoreAim', raid.coreAim)
         parts[#parts + 1] = string.format('returning=%s retreating=%s', tostring(raid.returning), tostring(raid.retreating))
         local list, sci = raidTargets()
+        -- every live Humanoid near the Factory, grouped by name and level (G ground <150, B bridge <250, T floor 2): what exists, not what is targeted
+        do
+            local groups, order = {}, {}
+            local area = factoryPoint('factoryArea')
+            for _, m in ipairs(C.liveMobs(nil)) do
+                if not area or Pure.dist(m.pos, area) <= 600 then
+                    local lv = m.pos.y < 150 and 'G' or (m.pos.y < 250 and 'B' or 'T')
+                    local key = m.name .. '@' .. lv
+                    if not groups[key] then groups[key] = 0 order[#order + 1] = key end
+                    groups[key] = groups[key] + 1
+                end
+            end
+            local bits = {}
+            for _, k in ipairs(order) do bits[#bits + 1] = k .. 'x' .. groups[k] end
+            parts[#parts + 1] = 'alive=[' .. table.concat(bits, ' ') .. ']'
+        end
         local _, phase = raid.pool(list, sci)
         parts[#parts + 1] = string.format('targets=%d scientists=%d stage=%s phase=%s', #list, #sci, tostring(raid.stage), phase)
         if here then
@@ -5363,10 +5406,12 @@ local function buildRaid(C)
                     end
                 elseif coreTime then
                     local hrp = C.root()
+                    -- "destroyed" ends the trip at once (the core stand point is no longer a destination)
+                    local function coreAlive() return alive() and raid.coreVulnerable == true end
                     if hrp and Pure.dist(C.toPos(hrp.Position), raid.coreStand) > 8 then
                         C.setStatus('Law raid: going to the saved core stand point')
-                        if not (raid.route and raid.walkRoute(alive, true, raid.coreStand) and Pure.dist(C.toPos((C.root() or hrp).Position), raid.coreStand) <= 8) then
-                            C.glideTo(raid.coreStand, alive, 40)
+                        if not (raid.route and raid.walkRoute(coreAlive, true, raid.coreStand) and Pure.dist(C.toPos((C.root() or hrp).Position), raid.coreStand) <= 8) then
+                            C.glideTo(raid.coreStand, coreAlive, 40)
                         end
                     else
                         C.setStatus('Law raid: shooting the saved core spot')
@@ -5375,13 +5420,20 @@ local function buildRaid(C)
                     end
                 else
                     local hrp = C.root()
-                    if (raid.noteOpen or raid.lavaRisen()) and #pool == 0 then
+                    if not raid.between and (raid.noteOpen or raid.lavaRisen()) and #pool == 0 then
                         -- nothing loaded: the streaming requests in refreshStream() pull the Factory's three levels in; wait for them
                         C.setStatus(string.format('Law raid: waiting for the next wave (stage %s)', tostring(raid.stage)))
                         task.wait(1.5)
                     elseif raid.between then
-                        C.setStatus('Law raid: stage cleared, waiting for the next stage')
-                        task.wait(1)
+                        -- between stages the server puts you at the door (log 3a69d8e3): wait there for the next stage note
+                        local door = raid.doorPoint()
+                        if door and hrp and Pure.dist(C.toPos(hrp.Position), door) > 40 and os.clock() - (raid.destroyedAt or 0) > 10 then
+                            C.setStatus('Law raid: stage cleared, going to the door to wait for the next stage')
+                            if not C.pathTo({ x = door.x, y = door.y + 3, z = door.z }, alive, 60) then task.wait(3) end
+                        else
+                            C.setStatus('Law raid: stage cleared, waiting at the door for the next stage')
+                            task.wait(1)
+                        end
                     elseif not raid.noteOpen and not raid.lavaRisen() then
                         -- the raid has not opened (or is over): wait OUTSIDE at the door until "the factory has opened", then go in
                         local door = raid.doorPoint()
