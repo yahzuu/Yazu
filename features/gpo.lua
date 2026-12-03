@@ -1936,42 +1936,79 @@ local function buildEngine(C)
         if wy and (not top or wy > top) then top = wy end
         return top
     end
-    -- Free flight distance (studs, up to maxD) of a 5 stud wide body at the current height along the heading `deg` degrees off the line.
-    local function hugFree(cur, ux, uz, deg, maxD)
-        local r = math.rad(deg)
-        local dx, dz = ux * math.cos(r) - uz * math.sin(r), ux * math.sin(r) + uz * math.cos(r)
+    -- ---- environment detection for long legs ----
+    -- Free distance of a 5 stud wide body along (dx, dz) at height y. Floor-like hits (normal up, below the body) are not walls.
+    local function hugCast(x, y, z, dx, dz, maxD)
         navRay.FilterDescendantsInstances = navFilter()
         local ok, hit = pcall(function()
-            return workspace:Spherecast(Vector3.new(cur.x, cur.y, cur.z), 2.5, Vector3.new(dx * maxD, 0, dz * maxD), navRay)
+            return workspace:Spherecast(Vector3.new(x, y, z), 2.5, Vector3.new(dx * maxD, 0, dz * maxD), navRay)
         end)
-        if ok and hit then return hit.Distance or (hit.Position - Vector3.new(cur.x, cur.y, cur.z)).Magnitude, dx, dz end
-        return maxD, dx, dz
+        if not ok or not hit then return maxD end
+        if hit.Normal.Y > 0.75 and hit.Position.Y <= y - 0.5 then return maxD end
+        return hit.Distance or (hit.Position - Vector3.new(x, y, z)).Magnitude, hit.Instance
     end
-    -- Wall following (log 923fda41: choosing the nearest clear side every time flipped between +90 and -90 inside a pocket of buildings for
-    -- minutes). When the line is blocked, pick one side (the one with more room), keep it, and slide along the wall on that side until the
-    -- line to the goal is free again for 60 studs. commit = { side = +1/-1, since = clock }.
-    local function hugHeading(cur, ux, uz, commit, now)
-        local f0, dx0, dz0 = hugFree(cur, ux, uz, 0, 60)
-        if f0 >= 60 then commit.side = nil return dx0, dz0, 0 end
-        if not commit.side then
-            local fl = hugFree(cur, ux, uz, 70, 120)
-            local fr = hugFree(cur, ux, uz, -70, 120)
-            commit.side = (fl >= fr) and 1 or -1
-            commit.since = now
+    local HUG_FAN = { 0, 15, -15, 30, -30, 45, -45, 60, -60, 80, -80, 100, -100, 125, -125, 150, -150, 180 }
+    local function hugCell(x, z) return math.floor(x / 40) .. ':' .. math.floor(z / 40) end
+    -- Heading: the direct line when 70 studs are free; else a fan of 18 headings, each scored by how far it is free, how much of it goes toward
+    -- the goal and how often that cell was already visited (the memory is what breaks the circling of log 13356e64), with a bonus for the
+    -- previous heading so it does not flip. Returns dx, dz, deg, blocker; deg 999 = boxed in (nothing has 30 studs free).
+    local function hugPlan(cur, ux, uz, st, now)
+        local function dirAt(deg)
+            local r = math.rad(deg)
+            return ux * math.cos(r) - uz * math.sin(r), ux * math.sin(r) + uz * math.cos(r)
         end
-        local side = commit.side
-        for _, deg in ipairs({ 30, 50, 70, 90, 115, 140, 165 }) do
-            local f, dx, dz = hugFree(cur, ux, uz, side * deg, 50)
-            if f >= 45 then return dx, dz, side * deg end
+        local f0, blk0 = hugCast(cur.x, cur.y, cur.z, ux, uz, 70)
+        if f0 >= 70 then
+            st.deg = 0
+            st.clearSince = st.clearSince or now
+            if now - st.clearSince > 4 then st.visits = {} end
+            return ux, uz, 0, nil
+        end
+        st.clearSince = nil
+        local bx, bz, bdeg, bscore, bfree
+        for _, deg in ipairs(HUG_FAN) do
+            local dx, dz = dirAt(deg)
+            local f = (deg == 0) and f0 or hugCast(cur.x, cur.y, cur.z, dx, dz, 70)
+            local la = math.min(f, 40)
+            local score = math.min(f, 70) * (0.55 + 0.45 * math.cos(math.rad(deg))) - 18 * (st.visits[hugCell(cur.x + dx * la, cur.z + dz * la)] or 0)
+            if f < 25 then score = score - 40 end
+            if st.deg and math.abs(deg - st.deg) <= 15 then score = score + 12 end
+            if not bscore or score > bscore then bx, bz, bdeg, bscore, bfree = dx, dz, deg, score, f end
+        end
+        if bfree < 30 then return 0, 0, 999, blk0 end
+        st.deg = bdeg
+        return bx, bz, bdeg, blk0
+    end
+    -- height (0..60 above the body) at which the heading is free for 70 studs, or nil
+    local function hugOverHeight(cur, ux, uz)
+        for _, h in ipairs({ 12, 24, 36, 48, 60 }) do
+            if hugCast(cur.x, cur.y + h, cur.z, ux, uz, 70) >= 70 then return h end
         end
         return nil
     end
     local function hugLeg(pt, alive, timeout, label)
         local t0 = os.clock()
-        local cap = optv('GAIslandSeaSpeed', 50)
+        local cap = optv('GAIslandSeaSpeed', 46)
         local lift = math.min(optv('GAIslandSeaLift', 6), 11)
-        local lastLog, winAt, winPos, stuckN, overUntil = 0, os.clock(), nil, 0, 0
-        local commit = {}
+        local st = { visits = {} }
+        local plan = { dx = 0, dz = 0, deg = 0 }
+        local lastLog, lastBlkLog, lastPlanAt, lastVisitAt = 0, 0, -1e9, 0
+        local winAt, winPos = os.clock(), nil
+        local orbitAt, orbitD = os.clock(), nil
+        local trouble, overUntil, overBase = 0, 0, 0
+        local function escalate(why, cur, d)
+            trouble = trouble + 1
+            C.log(string.format('travel %s: %s at (%.0f, %.0f, %.0f), %.0f studs from the leg end (trouble %d)', label or '?', why, cur.x, cur.y, cur.z, d, trouble))
+            if trouble >= 4 then return false end
+            st.visits = {}
+            if trouble % 2 == 1 then
+                overUntil, overBase = os.clock() + 6, cur.y
+                C.log('travel ' .. (label or '?') .. ': going over the obstacle')
+            else
+                st.deg = (st.deg and st.deg >= 0) and -90 or 90 -- the other way round
+            end
+            return true
+        end
         while alive() do
             local h = C.root()
             if not h then return false end
@@ -1981,43 +2018,66 @@ local function buildEngine(C)
             local d = Pure.flatDist(cur, pt)
             if d < 8 then return true end
             local ux, uz = (pt.x - cur.x) / d, (pt.z - cur.z) / d
-            -- less than 15 studs of progress in 5 s: 1st time take the other side of the wall, 2nd time go over it for 4 s (a roof counts as
-            -- floor for the "Distance from Floor" check, so the climb is short), later give the leg up. Never pathfinding, never noclip.
+            if now - lastVisitAt > 0.5 then
+                lastVisitAt = now
+                local k = hugCell(cur.x, cur.z)
+                st.visits[k] = math.min((st.visits[k] or 0) + 1, 8)
+            end
             winPos = winPos or cur
             if now - winAt > 5 then
-                if Pure.flatDist(winPos, cur) < 15 then
-                    stuckN = stuckN + 1
-                    C.log(string.format('travel %s: stuck at (%.0f, %.0f, %.0f) %d time(s), %.0f studs from the leg end', label or '?', cur.x, cur.y, cur.z, stuckN, d))
-                    if stuckN >= 4 then return false end
-                    if stuckN == 1 or stuckN == 3 then commit.side = commit.side and -commit.side or 1 commit.since = now
-                    else overUntil = now + 4 C.log('travel ' .. (label or '?') .. ': trying to go over the obstacle') end
-                end
+                local stuck = Pure.flatDist(winPos, cur) < 15
                 winAt, winPos = now, nil
+                if stuck and not escalate('stuck', cur, d) then return false end
             end
-            local dx, dz, deg
-            local best
-            if now < overUntil then
-                dx, dz, deg = ux, uz, 0
-                best = cur.y + 12 -- climbs 12 studs per step, ground check below keeps it near the roof when there is one
-            else
-                dx, dz, deg = hugHeading(cur, ux, uz, commit, now)
-                if not dx then dx, dz, deg = 0, 0, 999 end
+            orbitD = orbitD or d
+            if now - orbitAt > 20 then
+                local noGain = d > orbitD - 40
+                orbitAt, orbitD = now, d
+                if noGain and not escalate('no progress toward the goal in 20 s (circling)', cur, d) then return false end
             end
+            if now - lastPlanAt >= 0.25 then
+                lastPlanAt = now
+                plan.dx, plan.dz, plan.deg, plan.blk = hugPlan(cur, ux, uz, st, now)
+                if plan.deg == 999 and now >= overUntil then
+                    overUntil, overBase = now + 6, cur.y
+                    C.log(string.format('travel %s: boxed in at (%.0f, %.0f, %.0f), going up', label or '?', cur.x, cur.y, cur.z))
+                end
+                if plan.deg ~= 0 and plan.deg ~= 999 and now - lastBlkLog > 3 then
+                    lastBlkLog = now
+                    C.log(string.format('travel %s: blocked at (%.0f, %.0f, %.0f) by %s, taking %+d deg', label or '?', cur.x, cur.y, cur.z, plan.blk and plan.blk:GetFullName() or '?', plan.deg))
+                end
+            end
+            local dx, dz, deg = plan.dx, plan.dz, plan.deg
+            local want, la
             local top = hugTop(cur.x, cur.z, cur.y)
-            for _, ahead in ipairs({ 15, 30, 45, 60 }) do
-                local t = hugTop(cur.x + dx * ahead, cur.z + dz * ahead, cur.y)
-                if t and (not top or t > top) then top = t end
+            if now < overUntil then
+                -- over: straight up until the line to the goal is free at this height, then forward keeping the extra height
+                dx, dz, deg = ux, uz, 0
+                if hugCast(cur.x, cur.y, cur.z, ux, uz, 30) < 30 and cur.y < overBase + 62 then
+                    want, la = cur.y + 12, 0
+                else
+                    for _, ahead in ipairs({ 15, 30, 45 }) do
+                        local t = hugTop(cur.x + dx * ahead, cur.z + dz * ahead, cur.y)
+                        if t and (not top or t > top) then top = t end
+                    end
+                    want, la = math.max((top or cur.y) + lift, cur.y), math.min(60, d)
+                end
+            elseif deg == 999 then
+                want, la = cur.y + 8, 0
+            else
+                for _, ahead in ipairs({ 15, 30, 45, 60 }) do
+                    local t = hugTop(cur.x + dx * ahead, cur.z + dz * ahead, cur.y)
+                    if t and (not top or t > top) then top = t end
+                end
+                want, la = (top or cur.y) + lift, math.min(60, d)
             end
             top = top or cur.y
-            local want = best or (top + lift)
-            local la = math.min(60, d)
-            if deg == 999 then la = 0 want = cur.y + 8 end
             local goal = { x = cur.x + dx * la, y = math.clamp(want, cur.y - 25, cur.y + 25), z = cur.z + dz * la }
             local nxt = GPOSafe.step(cur, goal, math.min(optv('GPOSpeed', 44), cap), dt)
             if not C.placeAt(nxt, { x = goal.x, y = nxt.y, z = goal.z }) then return false end
             if now - lastLog > 5 then
                 lastLog = now
-                C.log(string.format('travel %s: hug (%.0f, %.0f, %.0f) %.0f studs left, heading %+d deg off the line, ground %.0f, height over it %.1f', label or '?', cur.x, cur.y, cur.z, d, deg, top, cur.y - top))
+                C.log(string.format('travel %s: hug (%.0f, %.0f, %.0f) %.0f studs left, heading %+d deg off the line, ground %.0f, height over it %.1f%s', label or '?', cur.x, cur.y, cur.z, d, deg, top, cur.y - top, now < overUntil and ', over' or ''))
             end
             if timeout and now - t0 > timeout then return false end
         end
@@ -2032,25 +2092,20 @@ local function buildEngine(C)
         if not hrp or not goal then return false end
         local here = C.toPos(hrp.Position)
         label = label or 'Travel'
-        local boxes = C.islandBoxes()
-        local route
-        if Pure.flatDist(here, goal) > 400 and #boxes > 0 and tog('GAIslandSea', true) then
-            route = Pure.seaRoute(boxes, here, goal, 30)
-            if route.startIsland == route.endIsland or route.seaLength < 150 then route = nil end
+        -- Islands you start on or fly to are not obstacles (their boxes are only footprints): only the OTHER islands in the way are routed round.
+        local boxes, others = C.islandBoxes(), {}
+        for _, b in ipairs(boxes) do
+            local function inside(p) return math.abs(p.x - b.x) <= b.hx + 30 and math.abs(p.z - b.z) <= b.hz + 30 end
+            if not inside(here) and not inside(goal) then others[#others + 1] = b end
         end
         local pts, kinds = {}, {}
-        if route then
-            for i, p in ipairs(route.sea) do
-                pts[#pts + 1] = p
-                kinds[#kinds + 1] = (i == 1) and ('to shore of ' .. tostring(route.startIsland)) or ((i == #route.sea) and ('to shore of ' .. tostring(route.endIsland)) or 'round an island')
-            end
-            pts[#pts + 1] = { x = goal.x, z = goal.z }
-            kinds[#kinds + 1] = 'to the point'
-            C.log(string.format('travel %s: %s -> %s, %d sea leg(s), %.0f studs of water', label, tostring(route.startIsland), tostring(route.endIsland), #route.sea - 1, route.seaLength))
-        else
-            pts[1] = { x = goal.x, z = goal.z }
-            kinds[1] = 'travelling'
+        local route = Pure.flatDist(here, goal) > 400 and tog('GAIslandSea', true) and Pure.seaRoute(others, here, goal, 40) or nil
+        if route and #route.sea > 2 then
+            for i = 2, #route.sea - 1 do pts[#pts + 1] = route.sea[i] kinds[#kinds + 1] = 'round an island' end
+            C.log(string.format('travel %s: straight line blocked by %d island(s), %d waypoint(s) round them', label, #route.sea - 2, #route.sea - 2))
         end
+        pts[#pts + 1] = { x = goal.x, z = goal.z }
+        kinds[#kinds + 1] = 'to the point'
         C.tripStart(label, pts)
         local ok = true
         local function legTimeout(a, b) return math.max(30, Pure.flatDist(a, b) / 12 + 15) end
@@ -2060,12 +2115,11 @@ local function buildEngine(C)
             local cur = C.root() and C.toPos(C.root().Position) or here
             local tmo = timeout and math.min(timeout, legTimeout(cur, p)) or legTimeout(cur, p)
             local legOk = true
-            if Pure.flatDist(cur, p) > 150 then
+            if Pure.flatDist(cur, p) > 25 then
                 legOk = hugLeg(p, alive, tmo, label)
             end
             if legOk and i == #pts then
-                legOk = C.glideTo(goal, alive, math.min(60, tmo))
-                if not legOk and alive() then legOk = C.glideRaw(goal, alive, 30) end
+                legOk = C.glideRaw(goal, alive, 25) -- the last stretch is short and straight: no pathfinding, no noclip
             end
             if not legOk then ok = false C.log(string.format('travel %s: leg %d (%s) did not finish', label, i, kinds[i])) break end
         end
@@ -3616,6 +3670,12 @@ local function buildFarms(C)
             Tooltip = 'Looked up in CompassGuider first, then in workspace.Islands (islandPosition).' })
         g:AddSlider('GAJozuRespawn', { Text = 'Jozu respawn (minutes, for the timer)', Default = 15, Min = 5, Max = 30, Rounding = 0 })
         g:AddToggle('GAJozuPoster', { Text = "Grab Juzo's bounty poster when it is there", Default = true })
+        g:AddToggle('GAJozuHome', { Text = 'Wait at Impel Down, go when the board shows Juzo', Default = true,
+            Tooltip = "Juzo's poster only appears on the Impel Down board while he is alive (BountyCharacters). The farm waits at the board, takes the poster, then flies to him." })
+        g:AddToggle('GAJozuDrown', { Text = 'After the kill: drown to respawn at Impel Down', Default = true,
+            Tooltip = 'Needs your spawn point set at Impel Down (Robo NPC). Flies out to the drown spot and sinks; the shark executes you and the game respawns you at your spawn. If you respawn anywhere else, it flies back and stops using this.' })
+        g:AddInput('GAJozuDrownSpot', { Text = 'Drown spot (x, z)', Default = '2362, -10399', Placeholder = 'x, z',
+            Tooltip = 'Open deep water near Turtleback Cove (from your recording: the splash at 2362, -5, -10399).' })
     end
     local function posterCount()
         local n, LPx = 0, C.LocalPlayer
@@ -3707,13 +3767,108 @@ local function buildFarms(C)
         end
         return false
     end
+    -- ---------- Impel Down board (recording gpo_1796332209 + the game's BountyHuntingClient Board/Poster scripts) ----------
+    -- Clicking Juzo's poster on the board calls ReplicatedStorage.BountyHunting.Remotes.Interact:FireServer({ ID = board:GetAttribute("ID"),
+    -- Board = <the Board part>, Wanted = <the model in workspace.BountyCharacters> }); the client refuses it from 25 studs or more, so the
+    -- farm stands next to the board first. The model exists in BountyCharacters only while Juzo is alive.
+    local IMPEL_FALLBACK = { x = 5925, y = 6, z = -9485 } -- where the recording fired Interact (player position), used until the board is streamed in
+    local function juzoPatterns() return Pure.splitList(Options.GAJozuNames.Value) end
+    local function bountyJuzo()
+        local bc = workspace:FindFirstChild('BountyCharacters')
+        for _, m in ipairs(bc and bc:GetChildren() or {}) do
+            if Pure.matchesAny(m.Name, juzoPatterns()) then return m end
+        end
+        return nil
+    end
+    local function findBoard()
+        local boards = workspace:FindFirstChild('Boards')
+        local best
+        for _, grp in ipairs(boards and boards:GetChildren() or {}) do
+            local part = grp:FindFirstChild('Board') or (grp:IsA('BasePart') and grp) or nil
+            if part and part:IsA('BasePart') then
+                if grp.Name:lower():find('impel', 1, true) then return part end
+                best = best or part
+            end
+        end
+        return nil
+    end
+    local function hasJuzoPoster()
+        local LPx = C.LocalPlayer
+        for _, holder in ipairs({ LPx:FindFirstChildOfClass('Backpack'), LPx.Character }) do
+            for _, t in ipairs(holder and holder:GetChildren() or {}) do
+                local n = t.Name:lower()
+                if t:IsA('Tool') and n:find('poster', 1, true) and Pure.matchesAny(t.Name, juzoPatterns()) then return true end
+            end
+        end
+        return false
+    end
+    local function homePoint()
+        local board = findBoard()
+        if board then
+            local bp = C.toPos(board.Position)
+            return { x = bp.x, y = IMPEL_FALLBACK.y, z = bp.z }, board
+        end
+        return IMPEL_FALLBACK, nil
+    end
+    local function takeJuzoPoster(alive)
+        local model, board = bountyJuzo(), findBoard()
+        if not model then return false, 'Juzo is not on the board (not spawned)' end
+        if not board then return false, 'the Impel Down board is not streamed in yet' end
+        local id = board:GetAttribute('ID')
+        if id == nil then return false, 'the board has no ID attribute' end
+        local hrp = C.root()
+        if hrp and (hrp.Position - board.Position).Magnitude >= 22 then return false, 'too far from the board (' .. math.floor((hrp.Position - board.Position).Magnitude) .. ' studs, the game wants under 25)' end
+        local remotes = RS:FindFirstChild('BountyHunting') and RS.BountyHunting:FindFirstChild('Remotes')
+        local interact = remotes and remotes:FindFirstChild('Interact')
+        if not interact then return false, 'BountyHunting.Remotes.Interact not found' end
+        for try = 1, 3 do
+            if not alive() then return false, 'stopped' end
+            local ok, err = C.callRemote('fire', interact, { ID = id, Board = board, Wanted = model })
+            C.log(string.format('poster: Interact fired for "%s" (try %d, ok=%s, board ID %s)%s', model.Name, try, tostring(ok), tostring(id), ok and '' or (' error ' .. tostring(err))))
+            task.wait(1.2)
+            if hasJuzoPoster() then return true, 'poster in the backpack' end
+        end
+        return false, 'fired Interact 3 times, no Juzo poster showed up in the backpack'
+    end
+    -- sink at sea so the shark executes you and the game respawns you at your spawn point (devil fruit users cannot swim)
+    local function drownToSpawn(alive)
+        local x, z = tostring(Options.GAJozuDrownSpot.Value or ''):match('^%s*(-?[%d%.]+)%s*,%s*(-?[%d%.]+)%s*$')
+        x, z = tonumber(x), tonumber(z)
+        if not x then C.log('jozu: the drown spot is not written "x, z"') return false end
+        local wy = GPOSafe.wave({ x = x, y = 0, z = z }) or 0
+        setStatus('Jozu: flying out to deep water to drown and respawn at the spawn point')
+        if not C.travelTo({ x = x, y = wy + 3, z = z }, alive, 300, 'Jozu: drown spot') or not alive() then return false end
+        local startChar, t0 = C.character(), os.clock()
+        C.drowning = true
+        C.log(string.format('jozu: at the drown spot (%.0f, %.0f), letting go', x, z))
+        local respawned = false
+        while alive() and os.clock() - t0 < 90 do
+            task.wait(0.5)
+            local ch, hum = C.character(), C.humanoid()
+            if ch and ch ~= startChar and C.root() and hum and hum.Health > 0 then respawned = true break end
+            setStatus(string.format('Jozu: drowning, waiting for the respawn (%.0f s)', os.clock() - t0))
+        end
+        C.drowning = false
+        if respawned then
+            task.wait(2)
+            local hp = C.root() and C.toPos(C.root().Position)
+            C.log(string.format('jozu: respawned after %.0f s at (%.0f, %.0f, %.0f)', os.clock() - t0, hp and hp.x or 0, hp and hp.y or 0, hp and hp.z or 0))
+            if hp and Pure.flatDist(hp, IMPEL_FALLBACK) > 250 then
+                C.log('jozu: that is NOT Impel Down: set your spawn there (Robo NPC) or turn the drown off; flying back and not drowning again')
+                juzo.drownOff = true
+            end
+            return true
+        end
+        C.log('jozu: no respawn within 90 s, flying back instead')
+        return false
+    end
     job('GAAutoJozu', function(alive)
-        local nextPosterAt, lastStream = 0, 0
+        local nextPosterAt, lastStream, deadSince, failedTrips = 0, 0, nil, 0
         while alive() do
             local reason = C.pauseReason('boss')
             if reason then setStatus('paused: ' .. reason) task.wait(1)
             else
-                local patterns = Pure.splitList(Options.GAJozuNames.Value)
+                local patterns = juzoPatterns()
                 local matches = {}
                 for _, b in ipairs(C.liveBosses()) do
                     if Pure.matchesAny(b.name, patterns) then matches[#matches + 1] = b end
@@ -3721,24 +3876,84 @@ local function buildFarms(C)
                 if #matches == 0 then matches = C.liveMobs(patterns) end -- not listed under Replication.Bosses
                 local target = C.nearestOf(matches)
                 if target then
+                    deadSince = nil
                     if not juzo.lastSeen or os.clock() - juzo.lastSeen > 60 then C.log(string.format('jozu: "%s" is live at (%.0f, %.0f, %.0f)', target.name, target.pos.x, target.pos.y, target.pos.z)) end
                     juzo.lastSeen = os.clock()
                     if bossFight(target, alive, 'Jozu: ') then
                         C.bump('Jozu')
-                        juzo.lastKill, juzo.killPos = os.clock(), target.pos
-                        C.log('jozu: killed, looking for the bounty poster')
+                        juzo.lastKill, juzo.killPos, juzo.needReturn = os.clock(), target.pos, true
+                        C.log('jozu: killed')
                         if C.webhook then C.webhook('notes', 'Jozu: killed ' .. target.name) end
-                        if tog('GAJozuPoster', true) then posterSweep(alive, target.pos, 200, 25) end
                     end
                 else
                     local goal, where, src = jozuLocation()
                     local spot = waitSpot()
-                    local hrp = C.root()
                     local dest = spot or goal
+                    local hrp = C.root()
+                    local home, board = homePoint()
+                    local homeMode = tog('GAJozuHome', true)
+                    local here = hrp and C.toPos(hrp.Position)
+                    local board_juzo = bountyJuzo()
                     if not dest then
                         setStatus('Jozu: island "' .. tostring(Options.GAJozuIsland.Value) .. '" not found: set a wait spot (Bosses tab)')
                         task.wait(2)
-                    elseif hrp and Pure.flatDist(C.toPos(hrp.Position), dest) > 150 then
+                    elseif not here then
+                        task.wait(1)
+                    elseif homeMode and juzo.needReturn then
+                        -- after a kill: drown to respawn at the spawn point, or fly back to Impel Down
+                        local done = false
+                        if tog('GAJozuDrown', true) and not juzo.drownOff then done = drownToSpawn(alive) end
+                        if not done and alive() and Pure.flatDist(C.toPos((C.root() or hrp).Position), home) > 60 then
+                            setStatus('Jozu: flying back to Impel Down')
+                            if not C.travelTo(home, alive, 900, 'Jozu: back to Impel Down') and alive() then
+                                C.log('jozu: the trip back failed, waiting 20 s')
+                                task.wait(20)
+                            end
+                        end
+                        if alive() then juzo.needReturn = false deadSince = nil juzo.posterAt = nil end
+                    elseif homeMode and not board_juzo and Pure.flatDist(here, home) > 60 and Pure.flatDist(here, dest) > 400 then
+                        -- not at the board and Juzo is not spawned: go to the board and wait there
+                        setStatus('Jozu: going to the Impel Down board to wait for Juzo to spawn')
+                        if not C.travelTo(home, alive, 900, 'Jozu: Impel Down') and alive() then
+                            failedTrips = failedTrips + 1
+                            C.log(string.format('jozu: the trip to Impel Down failed (%d), waiting 20 s', failedTrips))
+                            task.wait(20)
+                        else
+                            failedTrips = 0
+                        end
+                    elseif homeMode and not board_juzo and Pure.flatDist(here, dest) > 400 then
+                        -- at Impel Down: wait for the board to show him
+                        local eta = ''
+                        if juzo.lastKill then
+                            local left = optv('GAJozuRespawn', 15) * 60 - (os.clock() - juzo.lastKill)
+                            eta = left > 0 and ('  (about ' .. Pure.etaText(left) .. ' until the next spawn)') or '  (spawn is due)'
+                        end
+                        setStatus('Jozu: waiting at the Impel Down board for Juzo to spawn' .. eta)
+                        task.wait(1)
+                    elseif homeMode and board_juzo and Pure.flatDist(here, dest) > 400 then
+                        -- he is alive: poster first (needs the board within 25 studs), then the trip
+                        if tog('GAJozuPoster', true) and not hasJuzoPoster() and (juzo.posterAt == nil or os.clock() - juzo.posterAt > 60) then
+                            if Pure.flatDist(here, home) > 14 then
+                                setStatus('Jozu: Juzo is on the board, going next to it for the poster')
+                                C.glideRaw({ x = home.x, y = here.y, z = home.z }, alive, 30)
+                            end
+                            juzo.posterAt = os.clock()
+                            local got, why = takeJuzoPoster(alive)
+                            C.log('poster: ' .. (got and 'GOT IT, ' or 'not taken, ') .. tostring(why))
+                            if got and C.webhook then C.webhook('notes', "Jozu: took Juzo's bounty poster at Impel Down") end
+                        end
+                        if alive() then
+                            setStatus('Jozu: Juzo is alive, flying to him')
+                            if not juzo.locLogged then juzo.locLogged = true C.log(string.format('jozu: waiting place %s from %s', where or 'wait spot', src or 'wait spot')) end
+                            if not C.travelTo(dest, alive, 900, 'Jozu: ' .. (where or 'wait spot')) and alive() then
+                                failedTrips = failedTrips + 1
+                                C.log(string.format('jozu: the trip failed (%d), waiting 20 s before trying again from where I stand', failedTrips))
+                                task.wait(20)
+                            else
+                                failedTrips = 0
+                            end
+                        end
+                    elseif Pure.flatDist(here, dest) > 150 then
                         if not juzo.locLogged then juzo.locLogged = true C.log(string.format('jozu: waiting place %s from %s', where or 'wait spot', src or 'wait spot')) end
                         setStatus('Jozu: travelling to ' .. (where or 'the wait spot'))
                         if not C.travelTo(dest, alive, 900, 'Jozu: ' .. (where or 'wait spot')) and alive() then
@@ -3746,17 +3961,22 @@ local function buildFarms(C)
                             task.wait(20)
                         end
                     else
-                        local eta = ''
-                        if juzo.lastKill then
-                            local left = optv('GAJozuRespawn', 15) * 60 - (os.clock() - juzo.lastKill)
-                            eta = left > 0 and ('  (about ' .. Pure.etaText(left) .. ' until the next spawn)') or '  (spawn is due)'
-                        end
-                        setStatus('Jozu: waiting at ' .. tostring(where or 'the wait spot') .. eta)
+                        -- at Turtleback: he is not streamed in yet, or he is dead
+                        setStatus('Jozu: at ' .. tostring(where or 'the wait spot') .. ', waiting for Juzo to stream in')
                         if os.clock() - lastStream > 4 then
                             lastStream = os.clock()
                             C.streamAround(dest, 3) -- he is not streamed in while you are far; this asks the engine for the area
                         end
-                        if tog('GAJozuPoster', true) and os.clock() >= nextPosterAt then
+                        if homeMode then
+                            if board_juzo then deadSince = nil
+                            else
+                                deadSince = deadSince or os.clock()
+                                if os.clock() - deadSince > 25 then
+                                    C.log('jozu: Juzo left the board while I was at Turtleback (someone else killed him?), going back')
+                                    juzo.needReturn = true
+                                end
+                            end
+                        elseif tog('GAJozuPoster', true) and os.clock() >= nextPosterAt then
                             nextPosterAt = os.clock() + 12
                             local seen = findPosters(dest, 400)
                             if #seen > 0 then posterSweep(alive, dest, 400, 6) end
@@ -4118,7 +4338,7 @@ local function buildTools(C)
         Tooltip = 'Between islands: to the shore, over the sea hugging the wave surface and round other islands, then to the point. Off = the old straight glide.' })
     ui.travel:AddSlider('GAIslandSeaLift', { Text = 'Height over the water (studs)', Default = 5, Min = 2, Max = 12, Rounding = 0,
         Tooltip = 'The server flags "Greater Flight Strike ... Distance from Floor: >15". Over water the floor is the wave surface.' })
-    ui.travel:AddSlider('GAIslandSeaSpeed', { Text = 'Speed over the water (studs/s)', Default = 50, Min = 20, Max = 120, Rounding = 0 })
+    ui.travel:AddSlider('GAIslandSeaSpeed', { Text = 'Speed over the water (studs/s)', Default = 46, Min = 20, Max = 120, Rounding = 0 })
     ui.travel:AddButton({ Text = 'Travel', Func = function()
         local f = RS:FindFirstChild(CFG.COMPASS)
         local v = f and Options.GAIsland.Value and f:FindFirstChild(Options.GAIsland.Value)
@@ -5694,7 +5914,7 @@ local function buildRaid(C)
         if not hrp or not hum or hum.Health <= 0 or raid.returning then return end
         local frac = Pure.healthFraction(hum.Health, hum.MaxHealth) or 1
         local limit = Options.GPORaidHP.Value / 100
-        if not raid.retreating and frac < limit and now >= (raid.retreatCoolUntil or 0) then
+        if not raid.retreating and frac < limit and now >= (raid.retreatCoolUntil or 0) and not C.drowning and Toggles.GALawRaid and Toggles.GALawRaid.Value then
             raid.retreating = true
             -- the server flags "Greater Flight Strike ... Distance from Floor: >15" (a few are survivable, dying is not): climb well above the enemies
             local floorY = GPOSafe.floorY(C.toPos(hrp.Position))
