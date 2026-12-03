@@ -5570,7 +5570,20 @@ local function buildRaid(C)
         end
         -- Log 620a6b3a: after dying, the returning walk was clamped above the (rising) lava top, 28 studs over the floor: 8 Greater Flight
         -- Strikes and a kick. Walking back from the spawn there is no lava to avoid.
-        if raid.returning then Guard.minY = nil end
+        if raid.returning or raid.holdOutside or raid.ignoreLava then Guard.minY = nil end
+        -- Log f507e200: after the 3-deaths give-up the lava clamp (minY = lava top + 12, lava rising to 470) stayed on at the CAFE, 1000 studs
+        -- from the Factory: it lifted the character to 200 studs over the floor and held it there for 2 hours (AntiCheatTriggers 12, a storm of
+        -- "OverlapHead Noclip Detection" from the lift into buildings). The clamp only belongs to a character inside the Factory.
+        if Guard.minY then
+            local h0, area = C.root(), factoryPoint('factoryArea')
+            if h0 and area then
+                local p0 = C.toPos(h0.Position)
+                local outside = math.sqrt((p0.x - area.x) ^ 2 + (p0.z - area.z) ^ 2) > 650
+                local door = raid.doorPoint()
+                if door and math.sqrt((p0.x - door.x) ^ 2 + (p0.z - door.z) ^ 2) <= 60 and p0.y < door.y + 40 then outside = true end
+                if outside then Guard.minY = nil end
+            end
+        end
         local hrp, hum = C.root(), C.humanoid()
         if not hrp or not hum or hum.Health <= 0 or raid.returning then return end
         local frac = Pure.healthFraction(hum.Health, hum.MaxHealth) or 1
