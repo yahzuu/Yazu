@@ -4847,7 +4847,9 @@ local function buildRaid(C)
         Tooltip = 'Enemies at or below this height are the ground floor and are cleared first (ground ~66, bridge ~206).' })
     g:AddSlider('GPORaidFloorSplit', { Text = 'Bridge / floor 2 split (Y)', Default = 250, Min = 100, Max = 400, Rounding = 0,
         Tooltip = 'Scientists at or below this height (ground and the bridge) are cleared before any above it. Logs: ground ~66, bridge ~206, floor 2 ~290.' })
-    g:AddSlider('GPORaidHighHover', { Text = 'Hover over Law / Fruit Scientists (studs)', Default = 28, Min = 8, Max = 30, Rounding = 0,
+    g:AddSlider('GPORaidRagdollLift', { Text = 'While ragdolled: climb back to (studs over floor)', Default = 40, Min = 10, Max = 80, Rounding = 0,
+        Tooltip = 'Devil Fruit moves stun and ragdoll you and you fall next to the enemies. While RagdollTrigger is set during a raid the character is pushed up to this height.' })
+    g:AddSlider('GPORaidHighHover', { Text = 'Hover over Law / Fruit Scientists (studs)', Default = 45, Min = 8, Max = 80, Rounding = 0,
         Tooltip = 'Used for Law and for every target while the raid is in stage 3. Other stages use the usual hover. The hover trial was clean up to about 20 above the floor and noted ("Greater Flight Strike") at 30.' })
     g:AddButton({ Text = 'Log what is near the core (scan)', Func = function() raid.coreScan('button') end })
     g:AddToggle('GPORaidBottomFirst', { Text = 'Bottom floor enemies first', Default = true,
@@ -5094,11 +5096,23 @@ local function buildRaid(C)
             raid.retreating = true
             -- the server flags "Greater Flight Strike ... Distance from Floor: >15" (a few are survivable, dying is not): climb well above the enemies
             local floorY = GPOSafe.floorY(C.toPos(hrp.Position))
-            raid.retreatY = (floorY and floorY + 40) or (hrp.Position.Y + 40) -- log 620a6b3a: 13 over the floor was inside the Scientists' reach, died
+            raid.retreatY = (floorY and floorY + 60) or (hrp.Position.Y + 60) -- log 620a6b3a: 13 over the floor was inside the Scientists' reach, died
             C.log(string.format('raid retreat: HP %.0f%%, moving to Y=%.0f', frac * 100, raid.retreatY))
         elseif raid.retreating and frac >= math.max(limit + 0.2, 0.8) then
             raid.retreating = false
             C.log('raid retreat over: HP back to ' .. math.floor(frac * 100) .. '%')
+        end
+        -- Log e4f104cc: "gripped" is the execution of a knocked (HP ~0) character. Record every knock with who is next to you.
+        if hum.Health <= 5 and now - (raid.knockLoggedAt or -1e9) > 15 then
+            raid.knockLoggedAt = now
+            local here, bits = C.toPos(hrp.Position), {}
+            local okM, mobs = pcall(C.liveMobs, nil)
+            if okM and type(mobs) == 'table' then
+                table.sort(mobs, function(a, b) return Pure.dist(a.pos, here) < Pure.dist(b.pos, here) end)
+                for i = 1, math.min(4, #mobs) do bits[#bits + 1] = string.format('%s d=%.0f', mobs[i].name, Pure.dist(here, mobs[i].pos)) end
+            end
+            C.log(string.format('KNOCKED: HP %d at (%.0f, %.0f, %.0f), %.0f above the floor | nearest: %s', hum.Health, here.x, here.y, here.z,
+                here.y - (GPOSafe.floorY(here) or here.y), table.concat(bits, '; ')))
         end
         local below = Guard.minY and hrp.Position.Y < Guard.minY - 2
         if raid.retreating or below then
@@ -5115,6 +5129,30 @@ local function buildRaid(C)
         end
     end)
 
+    -- Log e4f104cc + user: the Devil Fruit Scientists' long-range moves stun and ragdoll you (attribute RagdollTrigger = true, humanoid
+    -- Physics, the server hands out FlyBypass/NoclipBypass at that moment), you drop to the floor next to the enemies, get knocked and
+    -- executed. While ragdolled during a raid we push upward every frame, back toward the fight height, and log it.
+    do
+        local ragLoggedAt = -1e9
+        C.onHeartbeat(function()
+            if C.unloaded or raid.returning then return end
+            if not (raid.noteOpen or raid.between == false and raid.lavaRisen()) then return end
+            local ch, hrp, hum = C.character(), C.root(), C.humanoid()
+            if not ch or not hrp or not hum or hum.Health <= 0 then return end
+            if ch:GetAttribute('RagdollTrigger') ~= true then return end
+            local floorY = GPOSafe.floorY(C.toPos(hrp.Position))
+            local want = optv('GPORaidRagdollLift', 40)
+            if not floorY or hrp.Position.Y - floorY >= want then return end
+            local v = hrp.AssemblyLinearVelocity
+            hrp.AssemblyLinearVelocity = Vector3.new(v.X * 0.5, 45, v.Z * 0.5)
+            GPOMove.velAt = os.clock()
+            if os.clock() - ragLoggedAt > 3 then
+                ragLoggedAt = os.clock()
+                C.log(string.format('ragdoll recovery: stunned %.0f above the floor, pushing up to %d', hrp.Position.Y - floorY, want))
+            end
+        end)
+    end
+
     -- ---------- return after dying ----------
     local returnGen = 0
     function C.raidReturn()
@@ -5123,6 +5161,25 @@ local function buildRaid(C)
         end
         if not (raid.noteOpen or raid.between or raid.isActive(0)) then
             return C.log('raid return: skipped, no raid has been seen running this session')
+        end
+        -- Log e4f104cc: after "filled with lava" the return still walked the route into the flooded Factory (Greater Flight Strikes, kick).
+        if raid.ignoreLava and not raid.noteOpen and not raid.between then
+            return C.log('raid return: skipped, the raid is over (lava filled it or the last core fell); waiting at the door instead')
+        end
+        do
+            local now = os.clock()
+            raid.returnTimes = raid.returnTimes or {}
+            local keep = {}
+            for _, t in ipairs(raid.returnTimes) do if now - t < 200 then keep[#keep + 1] = t end end
+            keep[#keep + 1] = now
+            raid.returnTimes = keep
+            if #keep >= 3 then
+                raid.holdOutside = true
+                C.log(string.format('raid return: %d returns in 200 s, each ended dead: not going back in, waiting at the door for the next raid', #keep))
+                C.notify('Law raid: died 3 times in a row, waiting outside for the next raid.')
+                if C.webhook then C.webhook('raid', 'Law raid: died 3 times in a row, waiting outside for the next raid.') end
+                return
+            end
         end
         returnGen = returnGen + 1
         local mine, travel = returnGen, C.travelGen
@@ -5317,6 +5374,27 @@ local function buildRaid(C)
             end)
         end)
     end
+    -- Log e4f104cc: right after the door (and while retreating) the character got a "gripped"/"gripweld" BoolValue, sat in FallingDown with
+    -- an upward velocity but did not move, and drowned. Who holds you is not known: log the nearest live enemies each time.
+    local function watchGrip(ch)
+        if not ch then return end
+        C.conns[#C.conns + 1] = ch.ChildAdded:Connect(function(c)
+            if c.Name ~= 'gripped' and c.Name ~= 'gripweld' then return end
+            local hrp = C.root()
+            local bits = {}
+            if hrp then
+                local here = C.toPos(hrp.Position)
+                local ok, mobs = pcall(C.liveMobs, nil)
+                if ok and type(mobs) == 'table' then
+                    table.sort(mobs, function(a, b) return Pure.dist(a.pos, here) < Pure.dist(b.pos, here) end)
+                    for i = 1, math.min(4, #mobs) do bits[#bits + 1] = string.format('%s d=%.0f hp=%d', mobs[i].name, Pure.dist(here, mobs[i].pos), mobs[i].hum.Health) end
+                end
+                C.log(string.format('GRIPPED (%s) at (%.1f, %.1f, %.1f) | nearest: %s', c.Name, here.x, here.y, here.z, #bits > 0 and table.concat(bits, '; ') or 'none loaded'))
+            end
+        end)
+    end
+    watchGrip(C.character())
+    C.conns[#C.conns + 1] = C.LocalPlayer.CharacterAdded:Connect(function(ch) watchGrip(ch) end)
     watchTeleport(C.character())
     C.conns[#C.conns + 1] = C.LocalPlayer.CharacterAdded:Connect(function(ch) watchTeleport(ch) end)
 
@@ -5325,6 +5403,7 @@ local function buildRaid(C)
         local function stage(n, why)
             raid.stage, raid.wasActive, raid.coreVulnerable, raid.noteOpen, raid.between, raid.scoutIdx, raid.bottomCheckedAt, raid.ignoreLava = n, true, false, true, false, 0, nil, false
             raid.waveSeenAt = nil
+            if n == 1 then raid.holdOutside, raid.returnTimes = false, {} end
             raid.lowSeenAt = os.clock() -- a new stage: hold the top floor back for a few seconds while the bottom spawns and streams in
             C.log(string.format('raid stage: %d (%s)', n, why))
             if C.webhook then C.webhook('raid', string.format('Law raid: stage %d (%s)', n, why)) end
@@ -5475,6 +5554,16 @@ local function buildRaid(C)
             if reason then
                 C.setStatus('paused: ' .. reason)
                 task.wait(0.5)
+            elseif raid.holdOutside then
+                -- Log e4f104cc: 11 returns in a row ended gripped at the door and drowned in the rising lava. Wait outside for the next raid.
+                local door, hrp = raid.doorPoint(), C.root()
+                if door and hrp and Pure.dist(C.toPos(hrp.Position), door) > 25 then
+                    C.setStatus('Law raid: gave up after repeated deaths, going to the door to wait for the next raid')
+                    if not C.pathTo({ x = door.x, y = door.y + 3, z = door.z }, alive, 60) then task.wait(3) end
+                else
+                    C.setStatus('Law raid: gave up after repeated deaths, waiting outside for the next raid')
+                    task.wait(1)
+                end
             else
                 raid.refreshStream()
                 local list, sci = raidTargets()
@@ -5550,7 +5639,7 @@ local function buildRaid(C)
                     if not above then
                     -- Law and everything in stage 3 (the Devil Fruit users) hit harder: hover a little higher, still under the Flight Strike limit
                     local high = isLaw(target) or raid.stage == 3 or target.name:lower():find('devil fruit', 1, true) ~= nil -- stage 3 as a whole: the Devil Fruit Scientists' names are not known
-                    if C.fight(target, alive, C.fightOptions('boss', { height = high and optv('GPORaidHighHover', 28) or nil, label = 'Law raid (' .. tostring(target.floor) .. ' floor): ', nextList = function()
+                    if C.fight(target, alive, C.fightOptions('boss', { height = high and optv('GPORaidHighHover', 45) or nil, label = 'Law raid (' .. tostring(target.floor) .. ' floor): ', nextList = function()
                         local l, sc = raidTargets()
                         return (raid.pool(l, sc))
                     end })) then
