@@ -595,9 +595,15 @@ function Pure.astar3d(o)
     local budget = o.budget or 600
     local function key(i, j, k) return ((i + 1024) * 2048 + (j + 1024)) * 2048 + (k + 1024) end
     local function pos(i, j, k) return { x = sx + i * cell, y = sy + k * vcell, z = sz + j * cell } end
-    local function hOf(i, j, k)
+    local gy = o.goal.y -- optional: a goal height makes the search climb or descend to it
+    local function flatOf(i, j)
         local dx, dz = sx + i * cell - gx, sz + j * cell - gz
         return math.sqrt(dx * dx + dz * dz)
+    end
+    local function hOf(i, j, k)
+        local h = flatOf(i, j)
+        if gy then h = h + 0.5 * math.abs(sy + k * vcell - gy) end
+        return h
     end
     local heap, n = {}, 0
     local function push(f, id)
@@ -660,7 +666,7 @@ function Pure.astar3d(o)
             if o.yield and expanded % 60 == 0 then o.yield() end
             local h = hOf(nd.i, nd.j, nd.k)
             if h < bestH then bestH, bestId = h, top[2] end
-            if h <= reachR then reachedId = top[2] break end
+            if flatOf(nd.i, nd.j) <= reachR and (not gy or math.abs(sy + nd.k * vcell - gy) <= vcell * 3) then reachedId = top[2] break end
             local pa = pos(nd.i, nd.j, nd.k)
             for di = -1, 1 do for dj = -1, 1 do for dk = -1, 1 do
                 if di ~= 0 or dj ~= 0 or dk ~= 0 then
@@ -1329,6 +1335,8 @@ local function buildLayout(C)
     -- ---------- General Settings > Move ----------
     ui.gMove:AddDropdown('GPOMoveMode', { Text = 'Mover', Values = { 'Geppo / Sky Walk', 'Velocity', 'Body velocity', 'Glide', 'Cyborg Flight' }, Default = 2,
         Tooltip = 'Velocity: sets the character velocity toward the goal. Body velocity: the same, through a BodyVelocity named geppo like the game makes. Glide: small CFrame steps. Geppo / Sky Walk: far trips are the game\'s own hops. Cyborg Flight: the game\'s own T flight (Cyborg only), so the server sees real flight; you hover at any height. Whatever else you pick, the Geppo skill remote is fired while you move (next toggle).' })
+    ui.gMove:AddToggle('GPOPlanner', { Text = '3D route planner (A*, tunnels, arches, over walls)', Default = true,
+        Tooltip = 'Used by every travel and by all farms through the smart path. Off = the old pathfinding.' })
     ui.gMove:AddToggle('GPOSmartPath', { Text = 'Smart pathfinding (route around walls)', Default = true,
         Tooltip = 'Travel and mob / boss approaches test the straight line first. If a wall is in the way it finds a route with PathfindingService and follows it, cutting corners only where it can see. Stuck three times: noclip for 5 s (next toggle).' })
     ui.gMove:AddToggle('GPOPathNoclip', { Text = 'Noclip when stuck (last resort)', Default = true,
@@ -1661,6 +1669,7 @@ local function buildEngine(C)
     end
     local function setNoclip(on) if C.setNoclip then C.setNoclip(on) else C.log('navigate: noclip not available') end end
     function C.navigate(goal, alive, timeout, lookAt)
+        if C.planTo and tog('GPOPlanner', true) then return C.planTo(goal, alive, timeout, lookAt) end -- the 3D route search (defined further down)
         local t0 = os.clock()
         local wps, wi, goalAt = nil, 1, nil
         local checkAt, checkPos, stuck, ncUntil = os.clock(), nil, 0, 0
@@ -2249,8 +2258,9 @@ local function buildEngine(C)
     local function floorUnder(x, y, z)
         navRay.FilterDescendantsInstances = navFilter()
         local ok, hit = pcall(function() return workspace:Raycast(Vector3.new(x, y, z), Vector3.new(0, -60, 0), navRay) end)
-        if ok and hit then return hit.Position.Y end
         local wy = GPOSafe.wave({ x = x, y = 0, z = z })
+        -- the sea surface is a floor too: a seabed part 11 studs down must not let the planner sink you (log 1f868e02: it did, and you drowned)
+        if ok and hit then return (wy and wy > hit.Position.Y) and wy or hit.Position.Y end
         if wy and y - wy < 60 then return wy end
         return nil
     end
@@ -2264,8 +2274,8 @@ local function buildEngine(C)
         if hit and hit.Normal.Y > 0.75 and hit.Position.Y <= math.min(a.y, b.y) - 0.5 then return true end -- the floor under a low move, not a wall
         return hit == nil
     end
-    local function planSearch(cur, ux, uz, horizon, maxAbove, visits, budget)
-        local g = { x = cur.x + ux * horizon, z = cur.z + uz * horizon }
+    local function planSearch(cur, ux, uz, horizon, maxAbove, visits, budget, goalY)
+        local g = { x = cur.x + ux * horizon, z = cur.z + uz * horizon, y = goalY }
         local floorCache = {}
         return Pure.astar3d({
             start = { x = cur.x, y = cur.y, z = cur.z }, goal = g, cell = 8, vcell = 6, weight = 1.6, budget = budget,
@@ -2305,8 +2315,19 @@ local function buildEngine(C)
             if not h then return false end
             local cur = C.toPos(h.Position)
             local d = Pure.flatDist(cur, pt)
-            if d < 8 then return true end
+            if d < 8 and (not pt.y or math.abs(cur.y - pt.y) < 20) then return true end
             if timeout and os.clock() - t0 > timeout then return false end
+            do -- the lattice only holds nodes 3..13 over the floor (the sea counts): get back into that band first
+                local fl = floorUnder(cur.x, cur.y, cur.z)
+                if fl and (cur.y - fl < 2.5 or cur.y - fl > 15) then
+                    C.log(string.format('travel %s: %.1f over the floor/sea at (%.0f, %.0f, %.0f), moving into the flight band', label or '?', cur.y - fl, cur.x, cur.y, cur.z))
+                    C.glideRaw({ x = cur.x, y = fl + ((cur.y - fl < 2.5) and 5 or 8), z = cur.z }, alive, 6)
+                    h = C.root()
+                    if not h then return false end
+                    cur = C.toPos(h.Position)
+                    d = Pure.flatDist(cur, pt)
+                end
+            end
             local now = os.clock()
             orbitD = orbitD or d
             if now - orbitAt > 25 then
@@ -2319,14 +2340,15 @@ local function buildEngine(C)
                     if trouble >= 4 then return false end
                 end
             end
-            local ux, uz = (pt.x - cur.x) / d, (pt.z - cur.z) / d
+            local ux, uz = (pt.x - cur.x) / math.max(d, 0.001), (pt.z - cur.z) / math.max(d, 0.001)
             local horizon = math.min(d, 240)
             local tPlan = os.clock()
-            local res = planSearch(cur, ux, uz, horizon, 13, visits, 700)
+            local gY = (horizon >= d - 1) and pt.y or nil
+            local res = planSearch(cur, ux, uz, horizon, 13, visits, 700, gY)
             local mode = 'strict'
             local progress = res.path[1] and Pure.flatDist(res.path[1], pt) - Pure.flatDist(res.path[#res.path], pt) or 0
             if not res.reached and progress < 16 then
-                res = planSearch(cur, ux, uz, horizon, 40, visits, 900)
+                res = planSearch(cur, ux, uz, horizon, 40, visits, 900, gY)
                 mode = 'climb'
                 progress = res.path[1] and Pure.flatDist(res.path[1], pt) - Pure.flatDist(res.path[#res.path], pt) or 0
             end
@@ -2393,6 +2415,13 @@ local function buildEngine(C)
             end
         end
         return false
+    end
+
+    -- the planner as the general travel: same signature as C.navigate (goal with y, alive, timeout, lookAt). Final metres are a straight glide.
+    function C.planTo(goal, alive, timeout, lookAt)
+        local ok = planLeg({ x = goal.x, y = goal.y, z = goal.z }, alive, timeout or 90, 'path')
+        if not ok then return false end
+        return C.glideRaw(goal, alive, 12, lookAt)
     end
 
     -- Travel to goal (a position table). Short trips (under 150 studs) use the normal smart glide. Anything longer is flown by hugLeg: it
