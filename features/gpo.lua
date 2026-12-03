@@ -4806,7 +4806,11 @@ local function buildRaid(C)
             end
         end)
     end })
-    g:AddSlider('GPORaidFloorSplit', { Text = 'Bottom / floor 2 split (Y)', Default = 250, Min = 100, Max = 400, Rounding = 0,
+    g:AddInput('GPORaidIgnore', { Text = 'Never target (quest NPC names)', Default = 'Warren, Jackson', Placeholder = 'comma separated',
+        Tooltip = 'Quest givers near the Factory door. Any name that contains one of these is skipped by the Law raid farm.' })
+    g:AddSlider('GPORaidGroundSplit', { Text = 'Ground / bridge split (Y)', Default = 150, Min = 80, Max = 220, Rounding = 0,
+        Tooltip = 'Enemies at or below this height are the ground floor and are cleared first (ground ~66, bridge ~206).' })
+    g:AddSlider('GPORaidFloorSplit', { Text = 'Bridge / floor 2 split (Y)', Default = 250, Min = 100, Max = 400, Rounding = 0,
         Tooltip = 'Scientists at or below this height (ground and the bridge) are cleared before any above it. Logs: ground ~66, bridge ~206, floor 2 ~290.' })
     g:AddSlider('GPORaidHighHover', { Text = 'Hover over Law / Fruit Scientists (studs)', Default = 20, Min = 8, Max = 30, Rounding = 0,
         Tooltip = 'Used for Law and for every target while the raid is in stage 3. Other stages use the usual hover. The hover trial was clean up to about 20 above the floor and noted ("Greater Flight Strike") at 30.' })
@@ -5184,7 +5188,15 @@ local function buildRaid(C)
                 -- counts now; unknown names are treated like Scientists and logged once.
                 local lname = m.name:lower()
                 local isLawName = lname:find('law', 1, true) ~= nil or lname:find('trafalgar', 1, true) ~= nil
-                if big and not isLawName and not lname:find('scientist', 1, true) then
+                -- Warren is the quest giver who stands outside, at the door start: never an enemy (by name, and anything that is
+                -- not a Scientist/Law standing within 25 studs of the door)
+                local doorPt = raid.doorPoint()
+                local ignoreNames = Pure.splitList(Options.GPORaidIgnore and Options.GPORaidIgnore.Value or 'Warren, Jackson')
+                local isWarren = Pure.matchesAny(m.name, ignoreNames)
+                    or (doorPt and not isLawName and not lname:find('scientist', 1, true) and Pure.dist(m.pos, doorPt) <= 25)
+                if isWarren then
+                    -- skipped
+                elseif big and not isLawName and not lname:find('scientist', 1, true) then
                     list[#list + 1] = m -- a big-HP target that is not Law: the core-like one
                 else
                     list[#list + 1] = m
@@ -5200,19 +5212,20 @@ local function buildRaid(C)
             end
         end
         -- bottom floor first: a second floor above the first cannot be reached cleanly while enemies below are still shooting
-        -- Levels (logs 3a69d8e3, e480f02a): Scientists spawn on the ground (Y~66), on a bridge (Y~206, still the bottom floor)
-        -- and on floor 2 (Y~290). Everything at or under the split is "bottom" and is cleared before any floor-2 target;
-        -- Law is always kept. The split is a setting (default 250).
+        -- Levels (your words): ground floor (Y~66) first, then the bridge (bottom floor, near floor 2, Y~206), then floor 2 (Y~290).
+        -- Only the lowest level that still has a live enemy is kept (Law always is). Splits are sliders.
         if tog('GPORaidBottomFirst', true) then
-            local split = optv('GPORaidFloorSplit', 250)
+            local gsplit, bsplit = optv('GPORaidGroundSplit', 150), optv('GPORaidFloorSplit', 250)
+            local function tier(y) return y <= gsplit and 1 or (y <= bsplit and 2 or 3) end
             local base = #sci > 0 and sci or list
-            local anyBottom = false
-            for _, m in ipairs(base) do if m.pos.y <= split then anyBottom = true break end end
-            if anyBottom then
+            local low = 4
+            for _, m in ipairs(base) do low = math.min(low, tier(m.pos.y)) end
+            if low <= 3 then
                 local nl, ns = {}, {}
-                for _, m in ipairs(list) do if m.pos.y <= split or m.name:lower():find('law', 1, true) then nl[#nl + 1] = m end end
-                for _, m in ipairs(sci) do if m.pos.y <= split then ns[#ns + 1] = m end end
+                for _, m in ipairs(list) do if tier(m.pos.y) <= low or m.name:lower():find('law', 1, true) then nl[#nl + 1] = m end end
+                for _, m in ipairs(sci) do if tier(m.pos.y) <= low then ns[#ns + 1] = m end end
                 list, sci = nl, ns
+                if raid.tierLogged ~= low then raid.tierLogged = low C.log('raid: clearing level ' .. ({ 'ground', 'bridge', 'floor 2' })[low]) end
             end
         end
         return list, sci
