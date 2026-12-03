@@ -2490,16 +2490,19 @@ local function buildEngine(C)
             local now = os.clock()
             local floor = GPOSafe.floorY(C.toPos(hrp.Position))
             local h = floor and hrp.Position.Y - floor
-            if not h or h <= 13 then return end
+            if not h or h <= 6 then return end
             if C.noclipOn or GPOMove.flying() or (GPOMove.flightActive and GPOMove.flightActive()) then return end
-            GPOMove.pulse() -- rate-limited and stamina-gated inside; blocked while a charge skill runs
             local idle = now - (C.inFight or -1e9) > 1.5 and now >= C.skillBusyUntil and not GPOMove.velocityOwned()
                 and now - (C.navAt or -1e9) > 0.6 and now - (C.fightAt or -1e9) > 1.5
-            if idle then
+            if not idle then
+                if h > 13 then GPOMove.pulse() end -- rate-limited and stamina-gated inside; blocked while a charge skill runs
+            else
+                -- Log 9aa7951d: pulse() before landing is a Geppo UPWARD boost; at the door it threw the character up again and again
+                -- (vel +43 / -18, 20 studs above the floor for 30 s: ac 7 -> 10, kick). While idle we only fall, never pulse.
                 -- Log 14dea576: a 486 stud descent written as CFrame moves at 25 studs/s with zero velocity read as hovering: "Greater
                 -- Flight Strike" every 2 s, AntiCheatTriggers 5 -> 10, kick. A real downward velocity is an ordinary fall (the game
                 -- itself never flagged the guarded falls of earlier logs); it eases off near the ground to stay under fall damage.
-                local vy = -math.clamp(h * 0.9, 10, 40)
+                local vy = -math.clamp(h * 0.9, 6, 40)
                 hrp.AssemblyLinearVelocity = Vector3.new(0, vy, 0)
                 if now - (C.idleLandLogged or -1e9) > 4 then
                     C.idleLandLogged = now
@@ -5250,6 +5253,26 @@ local function buildRaid(C)
         return list, 'other'
     end
     -- The raid announces itself (log 3a69d8e3): these server notes are the authoritative stage markers.
+    -- Log 9aa7951d: after the core dies the game sets the character attribute TPBypass (the door position) and corrects the
+    -- position, but our height stayed at Y 492 ("Too far from YAxis.TPBTooFar2 Mag:415", ac 8). We apply the game's own
+    -- teleport target ourselves, only within 8 s of a "destroyed" or "lava" note, so we stand where the server expects us.
+    local function watchTeleport(ch)
+        if not ch then return end
+        C.conns[#C.conns + 1] = ch:GetAttributeChangedSignal('TPBypass'):Connect(function()
+            local v = ch:GetAttribute('TPBypass')
+            if type(v) ~= 'string' or os.clock() - (raid.destroyedAt or -1e9) > 8 then return end
+            local x, y, z = v:match('(%-?[%d%.]+), (%-?[%d%.]+), (%-?[%d%.]+)')
+            x, y, z = tonumber(x), tonumber(y), tonumber(z)
+            local hrp = C.root()
+            if not (x and y and z and hrp) then C.log('raid: TPBypass could not be parsed: ' .. tostring(v)) return end
+            hrp.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+            hrp.CFrame = CFrame.new(x, y, z)
+            C.log(string.format('raid: applied the server teleport target (%.1f, %.1f, %.1f) so we stand at the door', x, y, z))
+        end)
+    end
+    watchTeleport(C.character())
+    C.conns[#C.conns + 1] = C.LocalPlayer.CharacterAdded:Connect(function(ch) watchTeleport(ch) end)
+
     function raid.onNote(text)
         local t = text:lower()
         local function stage(n, why)
