@@ -489,6 +489,92 @@ function Pure.smallServers(list, currentJobId, maxPlayers, limit)
     while limit and #ok > limit do table.remove(ok) end
     return ok
 end
+
+-- ---------- sea travel (island to island, hugging the water) ----------
+-- boxes = { { name=, x=, z=, hx=, hz= } } island footprints (islandPosition / islandSize / 2). Pure, XZ only.
+local function flat(a, b) return math.sqrt((a.x - b.x) ^ 2 + (a.z - b.z) ^ 2) end
+Pure.flatDist = flat
+-- does the segment a->c touch the box grown by m? returns hit, tEnter, tExit
+function Pure.segHitsBox(a, c, b, m)
+    local hx, hz = b.hx + m, b.hz + m
+    local dx, dz = c.x - a.x, c.z - a.z
+    local t0, t1 = 0, 1
+    local function slab(p, d, lo, hi)
+        if math.abs(d) < 1e-9 then return p >= lo and p <= hi end
+        local ta, tb = (lo - p) / d, (hi - p) / d
+        if ta > tb then ta, tb = tb, ta end
+        if ta > t0 then t0 = ta end
+        if tb < t1 then t1 = tb end
+        return t0 <= t1
+    end
+    if not slab(a.x, dx, b.x - hx, b.x + hx) then return false end
+    if not slab(a.z, dz, b.z - hz, b.z + hz) then return false end
+    return true, t0, t1
+end
+local function inBox(b, p, m) return math.abs(p.x - b.x) <= b.hx + m and math.abs(p.z - b.z) <= b.hz + m end
+-- Route from `from` to `to`: shore point S (where the straight line leaves the island you stand on), sea waypoints that go
+-- round every other island box (grown by margin), shore point E (where it enters the destination island). Points are {x,z}.
+-- Returns { S=, E=, via={...}, sea={S, via..., E}, seaLength=, startIsland=, endIsland= }.
+function Pure.seaRoute(boxes, from, to, margin)
+    margin = margin or 30
+    local function smallestContaining(p)
+        local best, area
+        for _, b in ipairs(boxes or {}) do
+            if inBox(b, p, 0) then
+                local a = b.hx * b.hz
+                if not area or a < area then best, area = b, a end
+            end
+        end
+        return best
+    end
+    local sb, eb = smallestContaining(from), smallestContaining(to)
+    local d = { x = to.x - from.x, z = to.z - from.z }
+    local S = { x = from.x, z = from.z }
+    if sb then
+        local hit, _, t1 = Pure.segHitsBox(from, to, sb, margin)
+        if hit then S = { x = from.x + d.x * t1, z = from.z + d.z * t1 } end
+    end
+    local E = { x = to.x, z = to.z }
+    if eb then
+        local hit, t0 = Pure.segHitsBox(from, to, eb, margin)
+        if hit then E = { x = from.x + d.x * t0, z = from.z + d.z * t0 } end
+    end
+    if flat(from, S) + flat(S, E) + flat(E, to) > flat(from, to) * 3 + 2000 then E = { x = to.x, z = to.z } end
+    local path = { S }
+    local blockers = {}
+    for _, b in ipairs(boxes or {}) do if b ~= sb and b ~= eb then blockers[#blockers + 1] = b end end
+    for _ = 1, 10 do
+        local last = path[#path]
+        local firstB, firstT
+        for _, b in ipairs(blockers) do
+            local hit, t0 = Pure.segHitsBox(last, E, b, margin - 1)
+            if hit and (not firstT or t0 < firstT) then firstB, firstT = b, t0 end
+        end
+        if not firstB then break end
+        local m2 = margin + 1
+        local best, bestLen
+        for _, sx in ipairs({ -1, 1 }) do
+            for _, sz in ipairs({ -1, 1 }) do
+                local c = { x = firstB.x + sx * (firstB.hx + m2), z = firstB.z + sz * (firstB.hz + m2) }
+                local len = flat(last, c) + flat(c, E)
+                if flat(last, c) > 1 and not Pure.segHitsBox(last, c, firstB, margin - 1) and (not bestLen or len < bestLen) then best, bestLen = c, len end
+            end
+        end
+        if not best then break end
+        path[#path + 1] = best
+    end
+    path[#path + 1] = E
+    local len = 0
+    for i = 2, #path do len = len + flat(path[i - 1], path[i]) end
+    return { S = S, E = E, sea = path, seaLength = len, startIsland = sb and sb.name, endIsland = eb and eb.name }
+end
+
+-- remaining seconds -> "m:ss"
+function Pure.etaText(sec)
+    if type(sec) ~= 'number' or sec ~= sec or sec == math.huge then return '--:--' end
+    sec = math.max(0, math.floor(sec + 0.5))
+    return string.format('%d:%02d', math.floor(sec / 60), sec % 60)
+end
 -- <<< PURE
 
 -- ================================================================
@@ -1152,6 +1238,8 @@ local function buildLayout(C)
         Tooltip = 'Appends every log line to GPO_log.txt once a second, so the file is complete up to a kick or crash.' })
     ui.status:AddToggle('GPOLog', { Text = 'Record debug log', Default = true,
         Tooltip = 'Keeps the last 500 lines: skill casts, holds and releases, M1 state changes, server notes, mover trials.' })
+    ui.status:AddToggle('GPOLogHumanoids', { Text = 'Log every nearby humanoid (xyz, hp)', Default = true,
+        Tooltip = 'Every 3 s: up to 14 nearest NPCs and players within 350 studs with position, health and distance. About 0.5 MB of log per hour.' })
     ui.status:AddButton({ Text = 'Log combat snapshot', Tooltip = 'Writes stamina, canuse, M1 readiness, stun / block flags and leftover overrides into the log. Press it while the attack is stuck.', Func = function() if C.snapshot then C.log('snapshot: ' .. C.snapshot()) C.notify('Snapshot added to the log.') end end })
     ui.status:AddButton({ Text = 'Copy log', Func = function() C.copyLog() end })
     ui.status:AddButton({ Text = 'Save log to file', Func = function() C.saveLog() end })
@@ -1669,6 +1757,218 @@ local function buildEngine(C)
     end
     function C.streamAround(pos, timeout)
         pcall(function() LP:RequestStreamAroundAsync(Vector3.new(pos.x, pos.y, pos.z), timeout or 4) end)
+    end
+
+    -- ---------- trip display + island travel ----------
+    -- C.trip = { label, pts = { {x,z}... }, idx, startAt, total } is shown as a small bar at the top of the screen: what, which leg,
+    -- studs left and an estimate from the speed actually measured over the last 3 s (the configured speed until we moved).
+    C.trip = nil
+    do
+        local gui, frame, title, fill, sub
+        local samples = {}
+        local function ensureGui()
+            if gui and gui.Parent then return true end
+            local ok = pcall(function()
+                gui = Instance.new('ScreenGui')
+                gui.Name = 'GPOTrip'
+                gui.ResetOnSpawn = false
+                gui.DisplayOrder = 50
+                local parent = (type(gethui) == 'function' and gethui()) or game:GetService('CoreGui')
+                gui.Parent = parent
+                frame = Instance.new('Frame')
+                frame.AnchorPoint = Vector2.new(0.5, 0)
+                frame.Position = UDim2.new(0.5, 0, 0, 84)
+                frame.Size = UDim2.new(0, 340, 0, 50)
+                frame.BackgroundColor3 = Color3.fromRGB(18, 18, 24)
+                frame.BackgroundTransparency = 0.15
+                frame.BorderSizePixel = 0
+                frame.Parent = gui
+                local corner = Instance.new('UICorner') corner.CornerRadius = UDim.new(0, 8) corner.Parent = frame
+                title = Instance.new('TextLabel')
+                title.BackgroundTransparency = 1
+                title.Position = UDim2.new(0, 10, 0, 4)
+                title.Size = UDim2.new(1, -20, 0, 18)
+                title.Font = Enum.Font.GothamBold
+                title.TextSize = 13
+                title.TextColor3 = Color3.fromRGB(240, 240, 250)
+                title.TextXAlignment = Enum.TextXAlignment.Left
+                title.Parent = frame
+                sub = Instance.new('TextLabel')
+                sub.BackgroundTransparency = 1
+                sub.Position = UDim2.new(0, 10, 0, 22)
+                sub.Size = UDim2.new(1, -20, 0, 14)
+                sub.Font = Enum.Font.Gotham
+                sub.TextSize = 12
+                sub.TextColor3 = Color3.fromRGB(190, 190, 210)
+                sub.TextXAlignment = Enum.TextXAlignment.Left
+                sub.Parent = frame
+                local back = Instance.new('Frame')
+                back.Position = UDim2.new(0, 10, 1, -10)
+                back.Size = UDim2.new(1, -20, 0, 4)
+                back.BackgroundColor3 = Color3.fromRGB(50, 50, 64)
+                back.BorderSizePixel = 0
+                back.Parent = frame
+                fill = Instance.new('Frame')
+                fill.Size = UDim2.new(0, 0, 1, 0)
+                fill.BackgroundColor3 = Color3.fromRGB(120, 200, 255)
+                fill.BorderSizePixel = 0
+                fill.Parent = back
+            end)
+            return ok and gui ~= nil
+        end
+        local function remaining()
+            local t, hrp = C.trip, C.root()
+            if not t or not hrp then return nil end
+            local here = C.toPos(hrp.Position)
+            local left = Pure.flatDist(here, t.pts[t.idx] or here)
+            for i = t.idx + 1, #t.pts do left = left + Pure.flatDist(t.pts[i - 1], t.pts[i]) end
+            return left, here
+        end
+        function C.tripStart(label, pts)
+            local hrp = C.root()
+            if not hrp or #pts == 0 then C.trip = nil return end
+            local here = C.toPos(hrp.Position)
+            local total = Pure.flatDist(here, pts[1])
+            for i = 2, #pts do total = total + Pure.flatDist(pts[i - 1], pts[i]) end
+            C.trip = { label = label, pts = pts, idx = 1, startAt = os.clock(), total = math.max(total, 1), legNames = {} }
+            samples = {}
+            C.log(string.format('trip start: %s, %d leg(s), %.0f studs', label, #pts, total))
+        end
+        function C.tripLeg(i, name) if C.trip then C.trip.idx = i C.trip.leg = name end end
+        function C.tripEnd(ok)
+            local t = C.trip
+            if t then C.log(string.format('trip end: %s %s after %.0f s', t.label, ok and 'arrived' or 'stopped', os.clock() - t.startAt)) end
+            C.trip = nil
+            if frame then frame.Visible = false end
+        end
+        task.spawn(function()
+            while not C.unloaded do
+                task.wait(0.25)
+                local t = C.trip
+                if not t then
+                    if frame then frame.Visible = false end
+                elseif ensureGui() then
+                    local left, here = remaining()
+                    if left then
+                        local now = os.clock()
+                        samples[#samples + 1] = { at = now, x = here.x, z = here.z }
+                        while #samples > 1 and now - samples[1].at > 3 do table.remove(samples, 1) end
+                        local speed = optv('GPOSpeed', 44)
+                        if #samples >= 2 then
+                            local a, b = samples[1], samples[#samples]
+                            local m = Pure.flatDist(a, b) / math.max(b.at - a.at, 0.1)
+                            if m > 8 then speed = m end
+                        end
+                        local eta = left / math.max(speed, 8)
+                        frame.Visible = true
+                        title.Text = string.format('%s  -  %s', t.label, t.leg or 'travelling')
+                        sub.Text = string.format('%.0f studs left   ETA %s   %.0f studs/s   leg %d/%d', left, Pure.etaText(eta), speed, t.idx, #t.pts)
+                        fill.Size = UDim2.new(math.clamp(1 - left / t.total, 0, 1), 0, 1, 0)
+                        t.eta, t.left = eta, left
+                    end
+                end
+            end
+        end)
+        C.onCleanup(function() C.trip = nil if gui then pcall(function() gui:Destroy() end) end end)
+    end
+
+    local islandCache, islandCacheAt = {}, -1e9
+    function C.islandBoxes()
+        if os.clock() - islandCacheAt < 30 and #islandCache > 0 then return islandCache end
+        local out = {}
+        local f = workspace:FindFirstChild('Islands')
+        for _, m in ipairs(f and f:GetChildren() or {}) do
+            local p, sz = m:GetAttribute('islandPosition'), m:GetAttribute('islandSize')
+            if typeof(p) == 'Vector3' and typeof(sz) == 'Vector3' then
+                out[#out + 1] = { name = m.Name, x = p.X, z = p.Z, hx = sz.X / 2, hz = sz.Z / 2, y = p.Y }
+            end
+        end
+        islandCache, islandCacheAt = out, os.clock()
+        return out
+    end
+    -- the island whose name contains `pattern` (case-insensitive), as a footprint, or nil
+    function C.findIsland(pattern)
+        local pat = tostring(pattern or ''):lower()
+        if pat == '' then return nil end
+        for _, b in ipairs(C.islandBoxes()) do
+            if b.name:lower():find(pat, 1, true) then return b end
+        end
+        return nil
+    end
+
+    -- A leg over open water at `lift` studs above the wave surface (the server flags "Distance from Floor: >15"; the sea counts as floor).
+    local function seaLeg(pt, alive, timeout)
+        local t0 = os.clock()
+        local cap = optv('GAIslandSeaSpeed', 60)
+        local lift = optv('GAIslandSeaLift', 5)
+        while alive() do
+            local h = C.root()
+            if not h then return false end
+            local dt = RunService.Heartbeat:Wait()
+            local cur = C.toPos(h.Position)
+            local wy = GPOSafe.wave(cur) or cur.y
+            local nxt, arrived = GPOSafe.step(cur, { x = pt.x, y = wy + lift, z = pt.z }, math.min(optv('GPOSpeed', 44), cap), dt)
+            if not C.placeAt(nxt, { x = pt.x, y = nxt.y, z = pt.z }) then return false end
+            if arrived or Pure.flatDist(cur, pt) < 6 then return true end
+            if timeout and os.clock() - t0 > timeout then return false end
+        end
+        return false
+    end
+
+    -- Travel to goal (a position table). Short trips and trips inside one island are the normal glide. Between islands: walk/fly to the
+    -- shore of the island you are on, cross the open water hugging the surface and going round every other island's footprint, then
+    -- walk/fly from the other shore to the goal. Island footprints are the boxes in workspace.Islands (islandPosition / islandSize);
+    -- real terrain inside a box is NOT known, so the shore legs use the normal smart glide (it sees solid parts) with a raw glide as fallback.
+    function C.travelTo(goal, alive, timeout, label)
+        local hrp = C.root()
+        if not hrp or not goal then return false end
+        local here = C.toPos(hrp.Position)
+        label = label or 'Travel'
+        local boxes = C.islandBoxes()
+        local route
+        if Pure.flatDist(here, goal) > 400 and #boxes > 0 and tog('GAIslandSea', true) then
+            route = Pure.seaRoute(boxes, here, goal, 30)
+            if route.startIsland == route.endIsland or route.seaLength < 150 then route = nil end
+        end
+        local lift = optv('GAIslandSeaLift', 5)
+        local function seaPoint(p) return { x = p.x, y = (GPOSafe.wave({ x = p.x, y = 0, z = p.z }) or here.y) + lift, z = p.z } end
+        local pts, kinds = {}, {}
+        if route then
+            for i, p in ipairs(route.sea) do
+                pts[#pts + 1] = p
+                kinds[#kinds + 1] = (i == 1) and ('to shore of ' .. tostring(route.startIsland)) or ((i == #route.sea) and ('to shore of ' .. tostring(route.endIsland)) or 'round an island')
+            end
+            -- the sea part is the S..E points; leg 1 is the walk to S, the last leg the walk from E to the goal
+            pts[#pts + 1] = { x = goal.x, z = goal.z }
+            kinds[#kinds + 1] = 'to the point'
+            C.log(string.format('travel %s: %s -> %s, %d sea leg(s), %.0f studs of water', label, tostring(route.startIsland), tostring(route.endIsland), #route.sea - 1, route.seaLength))
+        else
+            pts[1] = { x = goal.x, z = goal.z }
+            kinds[1] = 'travelling'
+        end
+        C.tripStart(label, pts)
+        local ok = true
+        local function legTimeout(a, b) return math.max(30, Pure.flatDist(a, b) / 15 + 15) end
+        for i, p in ipairs(pts) do
+            if not alive() then ok = false break end
+            C.tripLeg(i, kinds[i])
+            local cur = C.root() and C.toPos(C.root().Position) or here
+            local tmo = timeout and math.min(timeout, legTimeout(cur, p)) or legTimeout(cur, p)
+            local legOk
+            if route and i > 1 and i < #pts then
+                legOk = seaLeg(seaPoint(p), alive, tmo)
+            else
+                local target = (i == #pts) and goal or seaPoint(p)
+                legOk = C.glideTo(target, alive, tmo)
+                if not legOk and alive() then
+                    C.log(string.format('travel %s: smart glide failed on leg %d, flying it raw', label, i))
+                    legOk = C.glideRaw(target, alive, tmo)
+                end
+            end
+            if not legOk then ok = false C.log(string.format('travel %s: leg %d (%s) did not finish', label, i, kinds[i])) break end
+        end
+        C.tripEnd(ok)
+        return ok
     end
 
     function C.bossFolder()
@@ -3197,8 +3497,165 @@ local function buildFarms(C)
     job('GAAutoBaal', function(alive)
         bossLoop(alive, function() return Pure.splitList(Options.GABaalNames.Value) end, "Ba'al")
     end, true)
+    -- ---------- Auto Jozu: Juzo the Diamondback at Turtleback Cove ----------
+    -- Spawn place and the ~15 minute respawn are from the user, not from a dump: the name patterns, the island pattern and the
+    -- respawn minutes are inputs. Juzo may not be streamed in while you are away: the farm waits at the island and asks the engine to
+    -- stream the area (Player:RequestStreamAroundAsync). A Bounty Poster pickup is not in any dump we have: it looks for a part named
+    -- "...Poster..." near the island / the kill, tries its ProximityPrompt, ClickDetector or touch, and logs what it found.
+    local juzo = { lastSeen = nil, lastKill = nil, killPos = nil, posterTries = 0 }
+    do
+        local g = B
+        g:AddInput('GAJozuIsland', { Text = 'Jozu island (name contains)', Default = 'Turtleback', Placeholder = 'Turtleback',
+            Tooltip = 'Looked up in CompassGuider first, then in workspace.Islands (islandPosition).' })
+        g:AddSlider('GAJozuRespawn', { Text = 'Jozu respawn (minutes, for the timer)', Default = 15, Min = 5, Max = 30, Rounding = 0 })
+        g:AddToggle('GAJozuPoster', { Text = "Grab Juzo's bounty poster when it is there", Default = true })
+    end
+    local function posterCount()
+        local n, LPx = 0, C.LocalPlayer
+        for _, holder in ipairs({ LPx:FindFirstChildOfClass('Backpack'), LPx.Character }) do
+            for _, t in ipairs(holder and holder:GetChildren() or {}) do
+                if t:IsA('Tool') and t.Name:lower():find('bounty poster', 1, true) then n = n + 1 end
+            end
+        end
+        return n
+    end
+    local function jozuLocation()
+        local pat = tostring(Options.GAJozuIsland.Value or ''):lower()
+        if pat == '' then return nil end
+        local f = RS:FindFirstChild(CFG.COMPASS)
+        for _, v in ipairs(f and f:GetChildren() or {}) do
+            if v:IsA('Vector3Value') and v.Name:lower():find(pat, 1, true) then
+                return Pure.arrivalPoint(C.toPos(v.Value), 8), v.Name, 'CompassGuider'
+            end
+        end
+        local b = C.findIsland(pat)
+        if b then return { x = b.x, y = b.y + 40, z = b.z }, b.name, 'workspace.Islands (centre of the footprint: a guess, set a wait spot to be exact)' end
+        return nil
+    end
+    local function findPosters(center, radius)
+        local found, seen = {}, {}
+        local ok, parts = pcall(function()
+            local op = OverlapParams.new()
+            op.FilterType = Enum.RaycastFilterType.Exclude
+            op.FilterDescendantsInstances = { C.character() }
+            op.MaxParts = 4000
+            return workspace:GetPartBoundsInRadius(Vector3.new(center.x, center.y, center.z), radius, op)
+        end)
+        if not ok or type(parts) ~= 'table' then return found end
+        for _, part in ipairs(parts) do
+            local root, chain = part, part.Name:lower()
+            local par = part.Parent
+            if par and par ~= workspace then chain = chain .. ' ' .. par.Name:lower() end
+            if chain:find('poster', 1, true) then
+                if par and par ~= workspace and (par:IsA('Model') or par:IsA('Tool')) then root = par end
+                if not seen[root] then
+                    seen[root] = true
+                    found[#found + 1] = { root = root, part = part, named = (chain:find('juzo', 1, true) or chain:find('jozu', 1, true) or chain:find('diamondback', 1, true)) ~= nil }
+                end
+            end
+        end
+        return found
+    end
+    local function tryPoster(p, alive)
+        local part = p.part
+        if not part or not part.Parent then return false end
+        local before = posterCount()
+        local pos = C.toPos(part.Position)
+        C.log(string.format('poster: found "%s" (%s) at (%.0f, %.0f, %.0f), named for Juzo: %s', p.root.Name, part.ClassName, pos.x, pos.y, pos.z, tostring(p.named)))
+        C.glideTo({ x = pos.x, y = pos.y + 3, z = pos.z }, alive, 40)
+        local prompt = p.root:FindFirstChildWhichIsA('ProximityPrompt', true) or (part.Parent and part.Parent:FindFirstChildWhichIsA('ProximityPrompt', true))
+        local click = p.root:FindFirstChildWhichIsA('ClickDetector', true)
+        local how
+        if prompt and type(fireproximityprompt) == 'function' then
+            how = 'ProximityPrompt "' .. tostring(prompt.ActionText) .. '"'
+            pcall(fireproximityprompt, prompt)
+            task.wait(math.max(0.5, (prompt.HoldDuration or 0) + 0.4))
+        elseif click and type(fireclickdetector) == 'function' then
+            how = 'ClickDetector'
+            pcall(fireclickdetector, click)
+        elseif type(firetouchinterest) == 'function' and C.root() then
+            how = 'touch'
+            pcall(function() firetouchinterest(C.root(), part, 0) task.wait(0.15) firetouchinterest(C.root(), part, 1) end)
+        else
+            C.log('poster: no way to pick it up here (no ProximityPrompt / ClickDetector found and the executor lacks fireproximityprompt / fireclickdetector / firetouchinterest)')
+            return false
+        end
+        task.wait(1)
+        local got = posterCount() > before
+        C.log(string.format('poster: tried %s -> %s (posters carried %d -> %d)', how, got and 'GOT IT' or 'nothing new in the backpack', before, posterCount()))
+        if got and C.webhook then C.webhook('notes', "Jozu: got Juzo's bounty poster") end
+        return got
+    end
+    local function posterSweep(alive, center, radius, seconds)
+        local untilT = os.clock() + seconds
+        local tried = {}
+        while alive() and os.clock() < untilT do
+            for _, p in ipairs(findPosters(center, radius)) do
+                if not tried[p.root] and (p.named or Pure.dist(C.toPos(p.part.Position), center) < 80) then
+                    tried[p.root] = true
+                    if tryPoster(p, alive) then return true end
+                end
+            end
+            task.wait(1.5)
+        end
+        return false
+    end
     job('GAAutoJozu', function(alive)
-        bossLoop(alive, function() return Pure.splitList(Options.GAJozuNames.Value) end, 'Jozu')
+        local nextPosterAt, lastStream = 0, 0
+        while alive() do
+            local reason = C.pauseReason('boss')
+            if reason then setStatus('paused: ' .. reason) task.wait(1)
+            else
+                local patterns = Pure.splitList(Options.GAJozuNames.Value)
+                local matches = {}
+                for _, b in ipairs(C.liveBosses()) do
+                    if Pure.matchesAny(b.name, patterns) then matches[#matches + 1] = b end
+                end
+                if #matches == 0 then matches = C.liveMobs(patterns) end -- not listed under Replication.Bosses
+                local target = C.nearestOf(matches)
+                if target then
+                    if not juzo.lastSeen or os.clock() - juzo.lastSeen > 60 then C.log(string.format('jozu: "%s" is live at (%.0f, %.0f, %.0f)', target.name, target.pos.x, target.pos.y, target.pos.z)) end
+                    juzo.lastSeen = os.clock()
+                    if bossFight(target, alive, 'Jozu: ') then
+                        C.bump('Jozu')
+                        juzo.lastKill, juzo.killPos = os.clock(), target.pos
+                        C.log('jozu: killed, looking for the bounty poster')
+                        if C.webhook then C.webhook('notes', 'Jozu: killed ' .. target.name) end
+                        if tog('GAJozuPoster', true) then posterSweep(alive, target.pos, 200, 25) end
+                    end
+                else
+                    local goal, where, src = jozuLocation()
+                    local spot = waitSpot()
+                    local hrp = C.root()
+                    local dest = spot or goal
+                    if not dest then
+                        setStatus('Jozu: island "' .. tostring(Options.GAJozuIsland.Value) .. '" not found: set a wait spot (Bosses tab)')
+                        task.wait(2)
+                    elseif hrp and Pure.flatDist(C.toPos(hrp.Position), dest) > 150 then
+                        if not juzo.locLogged then juzo.locLogged = true C.log(string.format('jozu: waiting place %s from %s', where or 'wait spot', src or 'wait spot')) end
+                        setStatus('Jozu: travelling to ' .. (where or 'the wait spot'))
+                        C.travelTo(dest, alive, 900, 'Jozu: ' .. (where or 'wait spot'))
+                    else
+                        local eta = ''
+                        if juzo.lastKill then
+                            local left = optv('GAJozuRespawn', 15) * 60 - (os.clock() - juzo.lastKill)
+                            eta = left > 0 and ('  (about ' .. Pure.etaText(left) .. ' until the next spawn)') or '  (spawn is due)'
+                        end
+                        setStatus('Jozu: waiting at ' .. tostring(where or 'the wait spot') .. eta)
+                        if os.clock() - lastStream > 4 then
+                            lastStream = os.clock()
+                            C.streamAround(dest, 3) -- he is not streamed in while you are far; this asks the engine for the area
+                        end
+                        if tog('GAJozuPoster', true) and os.clock() >= nextPosterAt then
+                            nextPosterAt = os.clock() + 12
+                            local seen = findPosters(dest, 400)
+                            if #seen > 0 then posterSweep(alive, dest, 400, 6) end
+                        end
+                        task.wait(1)
+                    end
+                end
+            end
+        end
     end, true)
     job('GABossLoop', function(alive)
         bossLoop(alive, function()
@@ -3257,7 +3714,7 @@ local function buildFarms(C)
                     local v = compassValue(w.island)
                     if v then
                         setStatus('going to ' .. w.island .. ' for ' .. w.name)
-                        C.glideTo(Pure.arrivalPoint(C.toPos(v.Value), 8), alive, 120)
+                        C.travelTo(Pure.arrivalPoint(C.toPos(v.Value), 8), alive, 600, w.name)
                         setStatus(w.name .. ' not loaded yet at ' .. w.island)
                         task.wait(2)
                     else
@@ -3547,6 +4004,11 @@ local function buildTools(C)
     ui.travel:AddDropdown('GAIsland', { Text = 'Location', Values = compassNames, Default = nil, AllowNull = true,
         Tooltip = 'ReplicatedStorage.CompassGuider (20 Vector3Values: islands, Traveling Merchant, Impel Base ...).' })
     ui.travel:AddSlider('GAIslandLift', { Text = 'Arrive height above point', Default = 8, Min = 2, Max = 16, Rounding = 0 })
+    ui.travel:AddToggle('GAIslandSea', { Text = 'Cross open water low (island to island)', Default = true,
+        Tooltip = 'Between islands: to the shore, over the sea hugging the wave surface and round other islands, then to the point. Off = the old straight glide.' })
+    ui.travel:AddSlider('GAIslandSeaLift', { Text = 'Height over the water (studs)', Default = 5, Min = 2, Max = 12, Rounding = 0,
+        Tooltip = 'The server flags "Greater Flight Strike ... Distance from Floor: >15". Over water the floor is the wave surface.' })
+    ui.travel:AddSlider('GAIslandSeaSpeed', { Text = 'Speed over the water (studs/s)', Default = 60, Min = 20, Max = 120, Rounding = 0 })
     ui.travel:AddButton({ Text = 'Travel', Func = function()
         local f = RS:FindFirstChild(CFG.COMPASS)
         local v = f and Options.GAIsland.Value and f:FindFirstChild(Options.GAIsland.Value)
@@ -3555,8 +4017,8 @@ local function buildTools(C)
         local mine = C.travelGen
         task.spawn(function()
             setStatus('travelling to ' .. v.Name)
-            local ok = C.glideTo(Pure.arrivalPoint(C.toPos(v.Value), Options.GAIslandLift.Value),
-                function() return C.travelGen == mine end, 300)
+            local ok = C.travelTo(Pure.arrivalPoint(C.toPos(v.Value), Options.GAIslandLift.Value),
+                function() return C.travelGen == mine end, 600, v.Name)
             setStatus(ok and ('arrived at ' .. v.Name) or 'travel stopped')
         end)
     end })
@@ -5723,6 +6185,8 @@ local function buildWebhook(C)
             if okR and type(text) == 'string' then saved = text:match('^%s*(.-)%s*$') or '' end
         end
     end
+    -- The user's own webhook, used when GPO_webhook.txt has nothing saved. It is a secret: do not share this file.
+    if saved == '' then saved = 'https://discord.com/api/webhooks/1324701716465061950/meOo2qaYrtXZJIDPRUi_7k-dzW7X7C5w0LtPKDT_McUPJvxWq5JCRf9ATco75x9X5e2Z' end
     g:AddDivider()
     g:AddLabel('Discord webhook')
     g:AddInput('GPOWebhookURL', { Text = 'Webhook URL', Default = saved, Finished = true, Placeholder = 'https://discord.com/api/webhooks/...',
@@ -5963,11 +6427,42 @@ local function buildTelemetry(C)
                     if r2 and (r2.Position - hrp.Position).Magnitude <= 120 then nearP = nearP + 1 end
                 end
                 parts[#parts + 1] = 'players<=120=' .. nearP
+                if C.trip then parts[#parts + 1] = string.format('trip=%s leg=%s %d/%d left=%.0f eta=%s', C.trip.label, tostring(C.trip.leg), C.trip.idx, #C.trip.pts, C.trip.left or -1, Pure.etaText(C.trip.eta)) end
             else
                 parts[#parts + 1] = 'no character'
             end
             C.lastState = table.concat(parts, ' | ')
             C.log(C.lastState)
+        end
+        -- every Humanoid near you with its position and health, every 3 s: NPCs from the engine's live list and other players.
+        if now >= (C.nextHumLog or 0) and tog('GPOLogHumanoids', true) then
+            C.nextHumLog = now + 3
+            local hrp = C.root()
+            if hrp then
+                local here, rows = C.toPos(hrp.Position), {}
+                local okM, mobs = pcall(C.liveMobs, nil)
+                if okM and type(mobs) == 'table' then
+                    for _, m in ipairs(mobs) do
+                        local d = Pure.dist(here, m.pos)
+                        if d <= 350 then rows[#rows + 1] = { d = d, text = string.format('%s (%.0f,%.0f,%.0f) hp %d/%d d%.0f', m.name, m.pos.x, m.pos.y, m.pos.z, m.hum.Health, m.hum.MaxHealth, d) } end
+                    end
+                end
+                for _, p in ipairs(Players:GetPlayers()) do
+                    local c2 = p ~= LP and p.Character
+                    local r2 = c2 and c2:FindFirstChild('HumanoidRootPart')
+                    local h2 = c2 and c2:FindFirstChildOfClass('Humanoid')
+                    if r2 and h2 then
+                        local d = (r2.Position - hrp.Position).Magnitude
+                        if d <= 350 then rows[#rows + 1] = { d = d, text = string.format('[player %s] (%.0f,%.0f,%.0f) hp %d/%d d%.0f', p.Name, r2.Position.X, r2.Position.Y, r2.Position.Z, h2.Health, h2.MaxHealth, d) } end
+                    end
+                end
+                table.sort(rows, function(a, b) return a.d < b.d end)
+                if #rows > 0 then
+                    local out = {}
+                    for i = 1, math.min(14, #rows) do out[#out + 1] = rows[i].text end
+                    C.log(string.format('humanoids (%d within 350, nearest %d): %s', #rows, #out, table.concat(out, ' ; ')))
+                end
+            end
         end
         if now >= nextRaid and C.raid and C.raid.describe and ((Toggles.GALawRaid and Toggles.GALawRaid.Value) or C.raid.returning) then
             nextRaid = now + 3
