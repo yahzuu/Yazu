@@ -1,229 +1,5729 @@
 -- ================================================================
---  Yazu | main.lua  —  THE ONLY FILE USERS EXECUTE
---  All other files are loaded from your GitHub repo below.
+--  Yazu | features/gpo.lua   (Grand Piece Online, ONE file for the whole GPO tab)
+--  PlaceId 7465136166, GameId 648454481, dump PlaceVersion 1662, Potassium v2.7.0.
+--  features/gpo_record.lua stays a separate file (the Record button).
+--
+--  LAYOUT OF THIS FILE (top to bottom)
+--    1. PURE      math, parsing, planning. No Roblox globals, checked by tests/gpo_test.py.
+--    2. CORE      the game's _G, input guard, safe stepping, and GPOMove (the Geppo / Sky Walk mover).
+--    3. BUILDERS  one local function per area. Each gets the shared context C and is pcall-wrapped
+--                 at the bottom, so one failing cannot stop the others:
+--                   layout    every group on the GPO tab, plus ALL general settings
+--                   engine    shared helpers: character, mobs, bosses, skills, one fight routine, job runner
+--                   farms     Auto Level, Target, Mob, Aura, Factory, Bounty, Merchant, bosses, world boss, gun aura
+--                   tools     stats, Buso, hitbox, mob ESP, fruit, travel, ship, server alerts, rejoin
+--                   visuals   ESP, boss tracker, island names, streamer mode, servers, performance
+--                   movement  anti-stun, jump, speed, fly, water walk, sprint
+--
+--  SETTINGS: every setting that more than one feature reads lives in General Settings
+--  (movement, positions, safety) or Combat (weapon, attack mode, skills). A farm only keeps the
+--  controls that are about that one farm (names to hunt, ranges, lists).
+--
+--  Where each fact comes from: runtime paths, remotes and argument layouts are from the universal dump
+--  (scripts/..., remotes.json, tree.json) and the two Record sessions of Robloxianklerde. Anything the
+--  server decides (TP Check thresholds, Geppo budget in combat) is an OBSERVED trigger point, not a
+--  known limit. Nothing here has been run in the game.
 -- ================================================================
 
-local repo = 'https://raw.githubusercontent.com/yahzuu/Yazu/main/'
+-- >>> PURE  (no Roblox globals; tests/gpo_test.py)
+local Pure = {}
 
-local function load(path)
-    return loadstring(game:HttpGet(repo .. path))()
+local function finite(n) return type(n) == 'number' and n == n and n > -1e9 and n < 1e9 end
+local function clamp(x, lo, hi) if x < lo then return lo elseif x > hi then return hi end return x end
+
+-- ---------- geometry ----------
+function Pure.validPos(p)
+    return type(p) == 'table' and finite(p.x) and finite(p.y) and finite(p.z)
 end
 
--- ── 1. UI Library ─────────────────────────────────────────────
-local libRepo      = 'https://raw.githubusercontent.com/violin-suzutsuki/LinoriaLib/main/'
-local Library      = loadstring(game:HttpGet(libRepo .. 'Library.lua'))()
-local ThemeManager = loadstring(game:HttpGet(libRepo .. 'addons/ThemeManager.lua'))()
-local SaveManager  = loadstring(game:HttpGet(libRepo .. 'addons/SaveManager.lua'))()
-
--- ── 2. Services & shared state ────────────────────────────────
-local Services = load('core/services.lua')
-local State    = load('core/state.lua')
-
--- ── 3. Window ─────────────────────────────────────────────────
-local RunService       = Services.RunService
-local UserInputService = Services.UserInputService
-
-local Window = Library:CreateWindow({ Title = 'Yazu 0.0126 ', Center = true, AutoShow = true })
-
-UserInputService.MouseIcon = ''
-RunService.RenderStepped:Connect(function()
-    if UserInputService.MouseIcon ~= '' then UserInputService.MouseIcon = '' end
-end)
-
--- ── 4. Tabs ───────────────────────────────────────────────────
-local placeId = game.PlaceId
-
-local Tabs = {
-    Aimbot = Window:AddTab('Aimbot'),
-    ESP    = Window:AddTab('ESP'),
-    Misc   = Window:AddTab('Misc'),
-    Dumper = Window:AddTab('Dumper'),
-    
-}
-
--- Place-specific tabs added BEFORE UI Settings
-if placeId == 185655149 then
-    Tabs.BXBRG = Window:AddTab('BXBRG')
+function Pure.dist(a, b)
+    local dx, dy, dz = a.x - b.x, a.y - b.y, a.z - b.z
+    return math.sqrt(dx * dx + dy * dy + dz * dz)
 end
 
-if placeId == 6137321701 then
-    Tabs.blair = Window:AddTab('blair')
+function Pure.stepToward(cur, goal, speed, dt)
+    local d = Pure.dist(cur, goal)
+    local maxStep = speed * dt
+    if d <= maxStep or d < 1e-6 then return { x = goal.x, y = goal.y, z = goal.z }, true end
+    local k = maxStep / d
+    return { x = cur.x + (goal.x - cur.x) * k, y = cur.y + (goal.y - cur.y) * k,
+        z = cur.z + (goal.z - cur.z) * k }, false
 end
 
-if placeId == 6348640020 then
-    Tabs.blair = Window:AddTab('blair')
+-- clamp the vertical part of one step: at most maxUp studs/s up, maxDown studs/s down
+function Pure.limitVertical(cur, nxt, dt, maxUp, maxDown)
+    local dy = nxt.y - cur.y
+    local up, down = maxUp * dt, maxDown * dt
+    local y = nxt.y
+    if dy > up then y = cur.y + up elseif dy < -down then y = cur.y - down end
+    return { x = nxt.x, y = y, z = nxt.z }
 end
 
-if placeId == 10266164381 then
-    Tabs.bloodlines = Window:AddTab('bloodlines')
+-- never ask for more than maxH above the floor; no floor known = no cap
+function Pure.capHeight(y, floorY, maxH)
+    if type(floorY) ~= 'number' or type(maxH) ~= 'number' then return y end
+    if y > floorY + maxH then return floorY + maxH end
+    return y
 end
 
--- Basketball: two place ids from the user; GameId 7529591378 is the universe of
--- place 119587547774646 (dump manifest), so every subplace of that game matches.
-local BASKETBALL_PLACES = { [80681221431821] = true, [119587547774646] = true }
-local BASKETBALL_GAME_ID = 7529591378
-local isBasketball = BASKETBALL_PLACES[placeId] == true or game.GameId == BASKETBALL_GAME_ID
-if isBasketball then
-    Tabs.Basketball = Window:AddTab('Basketball')
+-- Swim.lua (SwimClientV2) puts you in the water when HumanoidRootPart.Y + 1 < wave height
+-- (it uses -1 once already swimming). Standing height is hip height + half root height.
+function Pure.waterStand(wave, hrpY, stand)
+    return { top = wave, standY = wave + stand, swimming = hrpY + 1 < wave, lift = math.max(0, wave + stand - hrpY) }
 end
 
--- Murder mystery: PlaceId 142823291, GameId 66654135 (dump manifest).
-local isMM2 = placeId == 142823291 or game.GameId == 66654135
-if isMM2 then
-    Tabs.MM2 = Window:AddTab('MM2')
+function Pure.nearest(items, from)
+    local best, bestD
+    for _, it in ipairs(items) do
+        if Pure.validPos(it.pos) then
+            local d = Pure.dist(it.pos, from)
+            if not bestD or d < bestD then best, bestD = it, d end
+        end
+    end
+    return best, bestD
 end
--- Ragdoll Football: PlaceId 81469298413354, GameId 10766921988 (dump manifest).
-local isRagdoll = placeId == 81469298413354 or game.GameId == 10766921988
-if isRagdoll then
-    Tabs.Ragdoll = Window:AddTab('Ragdoll')
-end
--- Ultimate Football: PlaceIds 4940687511 (dump) and 2338325648 (user), GameId 184199275.
-local isUltimate = placeId == 4940687511 or placeId == 2338325648 or game.GameId == 184199275
-if isUltimate then
-    Tabs.UltimateFootball = Window:AddTab('Football')
-end
--- Half Punch: PlaceId 73547227876007, GameId 10773149360 (dump manifest).
-local isHalfPunch = placeId == 73547227876007 or game.GameId == 10773149360
-if isHalfPunch then
-    Tabs.HalfPunch = Window:AddTab('Half Punch')
-end
--- Grand Piece Online: PlaceId 7465136166, GameId 648454481 (dump manifest, placeVersion 1662).
-local isGPO = placeId == 7465136166 or game.GameId == 648454481
-if isGPO then
-    Tabs.GPO = Window:AddTab('GPO')
-end
--- Titan / ODM-gear game: gameId 4658598196, mission place 13379349730, lobby place 14916516914 (dump manifests).
-local isAOT = placeId == 13379349730 or placeId == 14916516914 or game.GameId == 4658598196
-if isAOT then
-    Tabs.AOT = Window:AddTab('AOT')
-end
--- UI Settings must always be last
-Tabs['UI Settings'] = Window:AddTab('UI Settings')
 
--- ── 5. Features ───────────────────────────────────────────────
--- Each feature is wrapped in pcall so one failing cannot block the others
+-- unit vector in the XZ plane (look = {x=, z=}); falls back to +Z when degenerate
+function Pure.horizontalUnit(look)
+    local x, z = look and look.x or 0, look and look.z or 1
+    local len = math.sqrt(x * x + z * z)
+    if len < 1e-4 then return { x = 0, z = 1 } end
+    return { x = x / len, z = z / len }
+end
 
-local function safeLoad(path)
-    local ok, err = pcall(function()
-        load(path)(State, Tabs, Services, Library)
+function Pure.hoverPoint(target, height)
+    return { x = target.x, y = target.y + height, z = target.z }
+end
+
+-- circle in the horizontal plane around target, y up, angle in radians
+function Pure.orbitPoint(target, radius, angle, height)
+    return { x = target.x + math.cos(angle) * radius, y = target.y + height, z = target.z + math.sin(angle) * radius }
+end
+
+-- Roblox right vector for a look vector with y up is (-lz, 0, lx)
+function Pure.attachPoint(target, look, side, dist, hip)
+    local u = Pure.horizontalUnit(look)
+    local dx, dz
+    if side == 'Front' then dx, dz = u.x, u.z
+    elseif side == 'Left' then dx, dz = u.z, -u.x
+    elseif side == 'Right' then dx, dz = -u.z, u.x
+    else dx, dz = -u.x, -u.z end -- 'Behind' (default)
+    return { x = target.x + dx * dist, y = target.y + hip, z = target.z + dz * dist }
+end
+
+-- stand `standoff` studs from the target on the side you are already on
+function Pure.approachPoint(target, from, standoff, height)
+    local dx, dz = from.x - target.x, from.z - target.z
+    local len = math.sqrt(dx * dx + dz * dz)
+    if len < 1e-3 then dx, dz, len = 0, 1, 1 end
+    return { x = target.x + dx / len * standoff, y = target.y + height, z = target.z + dz / len * standoff }
+end
+
+-- ONE position rule for every farm. style: Above | Beside | Behind | Front | Left | Right | Orbit
+function Pure.fightGoal(style, tp, look, from, dist, height, angle)
+    if style == 'Above' then return Pure.hoverPoint(tp, height) end
+    if style == 'Orbit' then return Pure.orbitPoint(tp, dist, angle or 0, height) end
+    if style == 'Beside' then return Pure.approachPoint(tp, from, dist, height) end
+    return Pure.attachPoint(tp, look, style, dist, height)
+end
+
+-- height used while fighting. dive = "stay high between attacks" applies, striking = an attack is about to land.
+function Pure.fightHeight(dive, striking, hover, strike)
+    if dive and striking then return strike end
+    return hover
+end
+
+-- never aim lower than minY (above a lava surface). minY nil = no limit.
+function Pure.clampMinY(goal, minY)
+    if type(minY) ~= 'number' or goal.y >= minY then return goal end
+    return { x = goal.x, y = minY, z = goal.z }
+end
+
+-- speed limit learned from a server note ("TP Check: 126 your Threshold: 97"): cap = threshold * margin until capUntil
+function Pure.adaptiveCap(speed, cap, now, capUntil)
+    if type(cap) ~= 'number' or now >= capUntil then return speed end
+    return math.min(speed, cap)
+end
+
+-- densest group of points: for each point count the others within `radius` (flat distance); the best group wins, ties go to
+-- the one closest to `prefer`. Returns the group's average position and its size, or nil for an empty list.
+function Pure.clusterCenter(points, radius, prefer)
+    local bestN, bestCenter, bestD = 0, nil, math.huge
+    for _, a in ipairs(points) do
+        local n, sx, sy, sz = 0, 0, 0, 0
+        for _, b in ipairs(points) do
+            local dx, dz = a.x - b.x, a.z - b.z
+            if dx * dx + dz * dz <= radius * radius then n = n + 1 sx = sx + b.x sy = sy + b.y sz = sz + b.z end
+        end
+        local center = { x = sx / n, y = sy / n, z = sz / n }
+        local d = prefer and ((center.x - prefer.x) ^ 2 + (center.z - prefer.z) ^ 2) or 0
+        if n > bestN or (n == bestN and d < bestD) then bestN, bestCenter, bestD = n, center, d end
+    end
+    return bestCenter, bestN
+end
+
+-- arrive above a compass point
+function Pure.arrivalPoint(p, lift) return { x = p.x, y = p.y + lift, z = p.z } end
+
+-- ---------- small helpers ----------
+function Pure.healthFraction(h, maxH)
+    if not finite(h) or not finite(maxH) or maxH <= 0 then return nil end
+    return math.max(0, math.min(1, h / maxH))
+end
+
+function Pure.pct(h, maxH)
+    local f = Pure.healthFraction(h, maxH)
+    return f and math.floor(f * 100 + 0.5) or nil
+end
+
+-- first skill in order whose ready-time has passed (readyAt[name] = os.clock value)
+function Pure.nextReady(order, readyAt, now)
+    for _, name in ipairs(order) do
+        if (readyAt[name] or 0) <= now then return name end
+    end
+    return nil
+end
+
+function Pure.nextIndex(i, n)
+    if n < 1 then return 0 end
+    return (i % n) + 1
+end
+
+function Pure.rejoinDue(startedAt, now, hours)
+    if type(hours) ~= 'number' or hours <= 0 then return false end
+    return now - startedAt >= hours * 3600
+end
+
+function Pure.counterText(label, n)
+    return string.format('%s: %d', label or 'Loops', math.floor(n or 0))
+end
+
+function Pure.splitPoints(points, names, weights)
+    local out, total = {}, 0
+    if type(points) ~= 'number' or points < 1 then return out end
+    for _, n in ipairs(names) do total = total + math.max(0, weights[n] or 0) end
+    if total <= 0 then return out end
+    local used = 0
+    for _, n in ipairs(names) do
+        local share = math.floor(points * math.max(0, weights[n] or 0) / total)
+        if share > 0 then out[n] = share; used = used + share end
+    end
+    if used < points and names[1] then out[names[1]] = (out[names[1]] or 0) + (points - used) end
+    return out
+end
+
+-- ---------- names ----------
+-- lowercase, drop apostrophes (straight and curly), spaces, underscores, dots
+function Pure.norm(s)
+    if type(s) ~= 'string' then return '' end
+    s = s:lower():gsub("\226\128\152", ''):gsub("\226\128\153", ''):gsub("[%s_%.'`]", '')
+    return s
+end
+
+-- patterns: array of strings; true when the normalised name contains any normalised pattern
+function Pure.matchesAny(name, patterns)
+    local n = Pure.norm(name)
+    if n == '' or type(patterns) ~= 'table' then return false end
+    for _, p in ipairs(patterns) do
+        local q = Pure.norm(p)
+        if q ~= '' and n:find(q, 1, true) then return true end
+    end
+    return false
+end
+
+function Pure.splitList(text)
+    local out = {}
+    if type(text) ~= 'string' then return out end
+    for piece in text:gmatch('[^,;\n]+') do
+        local t = piece:match('^%s*(.-)%s*$')
+        if t ~= '' then out[#out + 1] = t end
+    end
+    return out
+end
+
+-- "Enum.KeyCode.R" (the buttonKey attribute KeySetup writes) -> "R"
+function Pure.parseKeyAttr(attr)
+    if type(attr) ~= 'string' then return nil end
+    return attr:match('^Enum%.KeyCode%.(%w+)$')
+end
+
+-- ---------- quests (Auto Level) ----------
+function Pure.candidates(route, level, skipMobs)
+    local out = {}
+    if type(route) ~= 'table' or type(level) ~= 'number' then return out end
+    for _, e in ipairs(route) do
+        if type(e) == 'table' and type(e.QuestName) == 'string' and type(e.MobName) == 'string'
+            and type(e.NPC) == 'string' and type(e.LevelRequirement) == 'number'
+            and not e.HoldUntilComplete and not e.AppliesUntilQuestCompleted
+            and not (skipMobs and skipMobs[e.MobName])
+            and level >= e.LevelRequirement
+            and (e.UntilLevel == nil or level < e.UntilLevel) then
+            out[#out + 1] = e
+        end
+    end
+    table.sort(out, function(a, b) return a.LevelRequirement > b.LevelRequirement end)
+    return out
+end
+
+function Pure.findByQuestName(route, name)
+    if type(route) ~= 'table' then return nil end
+    for _, e in ipairs(route) do
+        if type(e) == 'table' and e.QuestName == name then return e end
+    end
+    return nil
+end
+
+-- ---------- Geppo / Sky Walk (Backpack.InputCallbacks.Geppo, tryGeppo) ----------
+-- Which Events.Skill name the game itself sends for your fighting style.
+function Pure.geppoSkill(style, skyWalkOwned)
+    if style == 'Rokushiki' then return 'Geppo' end
+    if style == 'BlackLeg' then return 'Sky Walk' end
+    if style == 'Kamishiki' then return 'KamishikiGeppo' end
+    if skyWalkOwned == true then return 'Sky Walk2' end
+    return nil
+end
+
+-- the game returns early below these mastery values (Skills.Rokushiki < 4, Skills.BlackLeg < 3)
+function Pure.geppoMasteryOk(style, m)
+    m = m or {}
+    if style == 'Rokushiki' then return (tonumber(m.Rokushiki) or 0) >= 4 end
+    if style == 'BlackLeg' then return (tonumber(m.BlackLeg) or 0) >= 3 end
+    return true
+end
+
+-- BodyVelocity horizontal speed: ScaleWithHP(_G.running and 75 or 50); upward part ScaleWithHP(25)
+function Pure.hopSpeed(running) return running and 75 or 50 end
+
+-- Velocity of one hop toward goal. The game adds a fixed upward part to the move direction; with no
+-- move direction it goes straight up at the horizontal speed (Geppo2 animation). Here the upward part
+-- is only as large as the goal needs, never above `up`, never negative.
+function Pure.hopVelocity(cur, goal, hSpeed, up, hopTime, minHoriz)
+    local dx, dz = goal.x - cur.x, goal.z - cur.z
+    local len = math.sqrt(dx * dx + dz * dz)
+    if len < (minHoriz or 2) then
+        return { x = 0, y = hSpeed, z = 0 }, true
+    end
+    local vy = clamp((goal.y - cur.y) / hopTime, 0, up)
+    return { x = dx / len * hSpeed, y = vy, z = dz / len * hSpeed }, false
+end
+
+-- Combat budget: in combat the game blocks the 6th hop until you stand on the ground (one hop back per
+-- second on the ground, or all at once when ReplicatedStorage.reservedCode has InstantGeppoLandingReset).
+function Pure.newBudget() return { hops = 0, ground = 0 } end
+function Pure.budgetCanHop(b, inCombat) return not (inCombat and b.hops >= 5) end
+function Pure.budgetOnHop(b, inCombat)
+    if inCombat then b.hops = b.hops + 1 else b.hops = 0 end
+    b.ground = 0
+end
+function Pure.budgetTick(b, grounded, dt, instant)
+    if b.hops <= 0 or not grounded then return end
+    if instant then b.hops = 0 b.ground = 0 return end
+    b.ground = b.ground + dt
+    if b.ground >= 1 then
+        b.hops = math.max(0, math.min(b.hops, 5) - 1)
+        b.ground = 0
+    end
+end
+
+-- ---------- server notes (Events.note) ----------
+function Pure.stripTags(s)
+    if type(s) ~= 'string' then return '' end
+    s = s:gsub('<[^>]*>', '')
+    s = s:gsub('^%s+', '')
+    s = s:gsub('%s+$', '')
+    return s
+end
+
+-- Returns kind, a, b.  Wording comes from the Record sessions (Events.note) and the on-screen alerts
+-- quoted in the thread.  tpcheck: a = your speed, b = the threshold.  arrived: a = who, b = where.
+function Pure.parseNote(text)
+    local s = Pure.stripTags(text)
+    if s == '' then return nil end
+    local v, th = s:match('^TP Check:%s*(%d+)%s+your Threshold:%s*(%d+)')
+    if v then return 'tpcheck', tonumber(v), tonumber(th) end
+    if s:find('Axis too fast', 1, true) then return 'axis' end
+    if s:find('Flight Strike', 1, true) then return 'flight' end
+    if s:find('Noclip Detection', 1, true) then return 'noclip' end
+    local who, where = s:match('^(.-) has arrived at (.-)!?$')
+    if who and where and who ~= '' and where ~= '' then return 'arrived', who, where end
+    local dead = s:match('^(.-) has been defeated!?$')
+    if dead and dead ~= '' then return 'defeated', dead end
+    if s:find('DEVIL FRUIT DROP', 1, true) then return 'fruitdrop' end
+    if s:find('LAVA HAS STARTED RISING', 1, true) then return 'lava' end
+    if s:find('SOUL KING PERFORMS', 1, true) then return 'soulking' end
+    return nil
+end
+
+-- movement back-off after a server check note: 15 % slower each time (floor 50 %), +1 % per second back
+function Pure.scaleAfterAlert(scale) return math.max(0.5, scale * 0.85) end
+function Pure.scaleRecover(scale, dt) return math.min(1, scale + 0.01 * dt) end
+
+-- ---------- visuals / info ----------
+-- islands = { { name=, pos={x,y,z}, size={x,y,z} } } from workspace.Islands attributes islandPosition / islandSize.
+-- Returns the smallest island box that holds p, or else the nearest island centre and its distance.
+function Pure.islandAt(islands, p)
+    local inside, insideVol, near, nearD
+    for _, isl in ipairs(islands or {}) do
+        local c, s = isl.pos, isl.size
+        if c and s then
+            local dx, dy, dz = math.abs(p.x - c.x), math.abs(p.y - c.y), math.abs(p.z - c.z)
+            if dx <= s.x / 2 and dy <= s.y / 2 + 150 and dz <= s.z / 2 then
+                local vol = s.x * s.y * s.z
+                if not insideVol or vol < insideVol then inside, insideVol = isl.name, vol end
+            end
+            local d = math.sqrt(dx * dx + dz * dz)
+            if not nearD or d < nearD then near, nearD = isl.name, d end
+        end
+    end
+    if inside then return inside, 0 end
+    return near, nearD
+end
+
+function Pure.where(islands, p)
+    local name, d = Pure.islandAt(islands, p)
+    if not name then return 'open sea' end
+    if d == 0 then return name end
+    if d < 2500 then return 'near ' .. name end
+    return 'open sea'
+end
+
+function Pure.fmtNum(n)
+    n = tonumber(n) or 0
+    local a = math.abs(n)
+    if a >= 1e9 then return string.format('%.2fB', n / 1e9) end
+    if a >= 1e6 then return string.format('%.2fM', n / 1e6) end
+    if a >= 1e4 then return string.format('%.1fK', n / 1e3) end
+    return tostring(math.floor(n + 0.5))
+end
+
+-- "1,234,567", "$1.2M", "Bounty: 50K" -> number (nil when none)
+function Pure.parseBounty(text)
+    if type(text) == 'number' then return text end
+    if type(text) ~= 'string' then return nil end
+    local s = text:gsub(',', '')
+    local num, suf = s:match('(%d+%.?%d*)%s*([KkMmBb]?)')
+    num = tonumber(num)
+    if not num then return nil end
+    local mult = ({ k = 1e3, m = 1e6, b = 1e9 })[suf:lower()] or 1
+    return math.floor(num * mult + 0.5)
+end
+
+function Pure.fmtSec(s)
+    s = math.max(0, math.floor(tonumber(s) or 0))
+    if s >= 3600 then return string.format('%dh%02dm', s // 3600, (s % 3600) // 60) end
+    if s >= 60 then return string.format('%dm%02ds', s // 60, s % 60) end
+    return s .. 's'
+end
+
+-- Mirrors Backpack.InputCallbacks.Buso.PC_Activate:
+-- needs a Tool out, BusoMastery > 0, BusoBar >= 10% of max, not already on,
+-- the game's own 2 s gate, and _G.canuse when we can read it.
+-- s = { tool, active, mastery, bar, maxBar, now, last, cooldown, canuse }
+function Pure.shouldBuso(s)
+    if s.active then return false, 'already on' end
+    if not s.tool then return false, 'no tool out' end
+    if (tonumber(s.mastery) or 0) <= 0 then return false, 'no buso mastery' end
+    local maxBar = tonumber(s.maxBar) or 0
+    if maxBar <= 0 or (tonumber(s.bar) or 0) < maxBar * 0.1 then return false, 'bar under 10%' end
+    if s.canuse == false then return false, 'game says busy' end
+    if s.last and s.now - s.last < math.max(2.1, s.cooldown or 0) then return false, 'cooldown' end
+    return true, 'ready'
+end
+
+-- before/after = { [key] = name }. Returns sorted name lists.
+function Pure.diff(before, after)
+    local added, removed = {}, {}
+    for k, n in pairs(after) do if before[k] == nil then added[#added + 1] = n end end
+    for k, n in pairs(before) do if after[k] == nil then removed[#removed + 1] = n end end
+    table.sort(added); table.sort(removed)
+    return added, removed
+end
+
+-- rows = { { name=, hp=, max=, dist=, where= } } -> sorted lines, nearest first
+function Pure.bossLines(rows)
+    table.sort(rows, function(a, b)
+        local da, db = a.dist or math.huge, b.dist or math.huge
+        if da ~= db then return da < db end
+        return a.name < b.name
     end)
-    if not ok then
-        warn('[Yazu] Failed to load ' .. path .. ': ' .. tostring(err))
+    local out = {}
+    for i, r in ipairs(rows) do
+        local p = (r.max and r.max > 0) and math.floor(100 * (r.hp or 0) / r.max + 0.5) or nil
+        out[i] = string.format('%s  %s  %s%s', r.name, p and (p .. '%') or '?',
+            r.where or '?', r.dist and string.format('  %dm', math.floor(r.dist)) or '')
+    end
+    return out
+end
+
+-- "Juzo the Diamondback's Bounty Poster" -> "Juzo the Diamondback"
+function Pure.posterTarget(toolName)
+    if type(toolName) ~= 'string' then return nil end
+    return toolName:match("^(.-)'s Bounty Poster$")
+end
+
+-- Pick who gets the limited Highlights (Roblox caps them near 31).
+-- items = { { key=, dist=, prio= } }, higher prio first, then nearest.
+function Pure.pickHighlights(items, cap)
+    table.sort(items, function(a, b)
+        if (a.prio or 0) ~= (b.prio or 0) then return (a.prio or 0) > (b.prio or 0) end
+        return (a.dist or math.huge) < (b.dist or math.huge)
+    end)
+    local keep = {}
+    for i = 1, math.min(cap, #items) do keep[items[i].key] = true end
+    return keep
+end
+
+function Pure.smallServers(list, currentJobId, maxPlayers, limit)
+    local ok = {}
+    for _, s in ipairs(list or {}) do
+        if type(s) == 'table' and s.id ~= currentJobId and type(s.playing) == 'number'
+            and type(s.maxPlayers) == 'number' and s.playing < s.maxPlayers
+            and (maxPlayers == nil or s.playing <= maxPlayers) then
+            ok[#ok + 1] = s
+        end
+    end
+    table.sort(ok, function(a, b)
+        if a.playing ~= b.playing then return a.playing < b.playing end
+        return (tonumber(a.ping) or 9999) < (tonumber(b.ping) or 9999)
+    end)
+    while limit and #ok > limit do table.remove(ok) end
+    return ok
+end
+-- <<< PURE
+
+-- ================================================================
+--  CORE: the game's _G, option readers, input guard, safe stepping, the Geppo mover
+-- ================================================================
+
+-- The game's _G (StamCheck, canuse, getWavePosition, SeaLevel ...) is getrenv()._G. The executor's own _G is a
+-- different table, which is why Jesus Mode could not see getWavePosition.
+local GG = (function()
+    local ok, r = pcall(function() return getrenv()._G end)
+    if ok and type(r) == 'table' then return r end
+    return _G
+end)()
+local GG_READABLE = rawequal(GG, _G) == false
+
+-- option readers that survive a control that was not built (returns the default)
+local function optv(id, default)
+    local O = getgenv().Options
+    local o = O and O[id]
+    if o and o.Value ~= nil then return o.Value end
+    return default
+end
+local function tog(id, default)
+    local T = getgenv().Toggles
+    local t = T and T[id]
+    if t then return t.Value == true end
+    return default == true
+end
+
+-- Server check back-off. A note like "TP Check: 126 your Threshold: 97" scales every speed down for a while.
+local Guard = { scale = 1, alerts = 0, last = '', noHopUntil = 0, fastUntil = 0,
+    cap = nil, capUntil = 0, minY = nil, counts = {}, logFn = nil, pulseBlockUntil = 0 }
+local function glog(msg) if Guard.logFn then Guard.logFn(msg) end end
+
+local GPOInput = { cursorWarp = false, lastWarp = 0, focused = true, down = {} }
+do
+    local UIS = game:GetService('UserInputService')
+    GPOInput.focusConns = {
+        UIS.WindowFocused:Connect(function() GPOInput.focused = true end),
+        UIS.WindowFocusReleased:Connect(function() GPOInput.focused = false end),
+    }
+end
+-- false while the Roblox window is not the active window: every synthetic input stops, so alt-tab / the
+-- Windows key always frees your mouse
+function GPOInput.active()
+    if not GPOInput.focused then return false end
+    if type(isrbxactive) == 'function' then
+        local ok, a = pcall(isrbxactive)
+        if ok and a == false then return false end
+    end
+    return true
+end
+-- moving the real cursor is what locks your mouse: off unless you tick "Move cursor to target"
+function GPOInput.warp(x, y)
+    if not GPOInput.cursorWarp or not GPOInput.active() or type(mousemoveabs) ~= 'function' then return end
+    if os.clock() - GPOInput.lastWarp < 0.2 then return end
+    GPOInput.lastWarp = os.clock()
+    pcall(mousemoveabs, x, y)
+end
+function GPOInput.key(name, hold)
+    local code = Enum.KeyCode[name]
+    if not code or not GPOInput.active() then return false end
+    local VIM = game:GetService('VirtualInputManager')
+    GPOInput.down[code] = true
+    pcall(function() VIM:SendKeyEvent(true, code, false, game) end)
+    task.wait(hold)
+    pcall(function() VIM:SendKeyEvent(false, code, false, game) end)
+    GPOInput.down[code] = nil
+    return true
+end
+local function backpackModule(name)
+    local bp = game:GetService('Players').LocalPlayer:FindFirstChildOfClass('Backpack')
+    local m = bp and bp:FindFirstChild(name)
+    if m and m:IsA('ModuleScript') then
+        local ok, mod = pcall(require, m)
+        if ok and type(mod) == 'table' then return mod end
+    end
+    return nil
+end
+GPOInput.backpackModule = backpackModule
+-- M1 without any input: Backpack.MeleeScript calls InputCallbacks.Callbacks.Attack:PC_Activate() on a mouse press
+-- while InputCallbacks.Utils.canAutoM1() is true. Calling the same two things works with the window tabbed out.
+-- Returns true when handled that way; false means "module not found" and the caller may fall back to a click.
+function GPOInput.m1Direct()
+    local IC = backpackModule('InputCallbacks')
+    local attack = IC and IC.Callbacks and IC.Callbacks.Attack
+    if not attack or type(attack.PC_Activate) ~= 'function' then return false, 'Attack callback not found' end
+    local U = IC.Utils
+    if U and type(U.holdingValidMelee) == 'function' then
+        local ok, v = pcall(U.holdingValidMelee)
+        if ok and v == false then return true, 'no melee tool in hand' end
+    end
+    if U and type(U.canAutoM1) == 'function' then
+        local ok, can = pcall(U.canAutoM1)
+        if ok and can ~= true then return true, 'M1 not ready (cooldown, block or stun)' end
+    end
+    task.spawn(function() pcall(function() attack:PC_Activate() end) end) -- PC_Activate yields
+    return true, 'fired'
+end
+-- true when the game would accept an M1 right now (same test the game's own M1 loop makes)
+function GPOInput.m1Ready()
+    local IC = backpackModule('InputCallbacks')
+    local U = IC and IC.Utils
+    if not U or type(U.canAutoM1) ~= 'function' then return true end
+    local ok, can = pcall(U.canAutoM1)
+    return ok and can == true
+end
+-- returns fired (bool), why
+function GPOInput.click()
+    local handled, why = GPOInput.m1Direct()
+    if handled then return why == 'fired', why end
+    if not GPOInput.active() then return false, 'window not focused and no Attack callback' end
+    local cam = workspace.CurrentCamera
+    if not cam then return false, 'no camera' end
+    local VIM = game:GetService('VirtualInputManager')
+    local vp = cam.ViewportSize
+    GPOInput.down.mouse = true
+    pcall(function() VIM:SendMouseButtonEvent(vp.X / 2, vp.Y / 2, 0, true, game, 0) end)
+    task.wait(0.03 + math.random() * 0.03)
+    pcall(function() VIM:SendMouseButtonEvent(vp.X / 2, vp.Y / 2, 0, false, game, 0) end)
+    GPOInput.down.mouse = nil
+    return true, 'clicked'
+end
+-- release anything still held (panic key, panic button, unload)
+function GPOInput.releaseAll()
+    local VIM = game:GetService('VirtualInputManager')
+    for code in pairs(GPOInput.down) do
+        if code == 'mouse' then
+            local cam = workspace.CurrentCamera
+            local vp = cam and cam.ViewportSize
+            if vp then pcall(function() VIM:SendMouseButtonEvent(vp.X / 2, vp.Y / 2, 0, false, game, 0) end) end
+        else
+            pcall(function() VIM:SendKeyEvent(false, code, false, game) end)
+        end
+        GPOInput.down[code] = nil
     end
 end
 
-safeLoad('features/aimbot.lua')
-safeLoad('features/esp.lua')
--- >>> misc toggle capture
-local togglesBeforeMisc = {}
-for idx in pairs(Toggles) do togglesBeforeMisc[idx] = true end
-safeLoad('features/misc.lua')
--- Every toggle misc.lua just created that starts off. Toggles that start on by design
--- (for example DesyncAutoOff, a safety option) are left alone.
-local MiscToggleIds = {}
-for idx, toggle in pairs(Toggles) do
-    if not togglesBeforeMisc[idx] and toggle.Value == false then MiscToggleIds[#MiscToggleIds + 1] = idx end
+-- ================================================================
+--  GPOSafe: one safe movement step. Thresholds come from alerts the game showed on screen:
+--    "+Y Axis too fast: 34 / 17 | Ground: Not Grounded"  -> vertical limit about 17 studs/s in the air
+--    "Minor Flight Strike ... Distance from Floor: 16.66" -> alert at about 16.7 studs above floor
+--    "OverlapHead Noclip Detection: ...Terrain.Terrain.Part" -> head overlapping terrain
+--    "TP Check: 80 your Threshold: 48" at 70 and 80 studs/s on foot
+--  The checks run on the server and are NOT in the dump: these are observed trigger points, not the
+--  real limits. The sliders in General Settings let you move them.
+-- ================================================================
+local GPOSafe = {}
+function GPOSafe.on() return tog('GASafeMove', false) end
+function GPOSafe.maxVy() return optv('GAMaxVy', 14) * Guard.scale end
+function GPOSafe.maxSpeed() return optv('GAMaxSpeed', 120) * Guard.scale end
+function GPOSafe.maxHeight() return optv('GAMaxHeight', 12) end
+function GPOSafe.wave(pos)
+    local f = GG.getWavePosition -- the game's own sea-surface height (SwimClientV2); a function at runtime
+    if type(f) == 'function' then
+        local ok, y = pcall(f, Vector3.new(pos.x, pos.y, pos.z))
+        if ok and type(y) == 'number' then return y end
+    end
+    if type(GG.SeaLevel) == 'number' then return GG.SeaLevel end
+    return nil
 end
-table.sort(MiscToggleIds)
--- <<< misc toggle capture
-safeLoad('features/dumper.lua')
-safeLoad('features/game_dumper.lua')
-safeLoad('features/universal_dumper.lua')
+local function solidFolders()
+    local inc = {}
+    for _, n in ipairs({ 'Islands', 'Ships' }) do
+        local f = workspace:FindFirstChild(n)
+        if f then inc[#inc + 1] = f end
+    end
+    return inc
+end
+-- ground height below pos (islands / ships / env), else the sea surface, else nil
+function GPOSafe.floorY(pos)
+    local inc = solidFolders()
+    if #inc > 0 then
+        local p = RaycastParams.new()
+        p.FilterType = Enum.RaycastFilterType.Include
+        p.FilterDescendantsInstances = inc
+        local hit = workspace:Raycast(Vector3.new(pos.x, pos.y + 2, pos.z), Vector3.new(0, -300, 0), p)
+        if hit then return hit.Position.Y, 'ground' end
+    end
+    return GPOSafe.wave(pos), 'sea'
+end
+function GPOSafe.headBlocked(pos)
+    local f = workspace:FindFirstChild('Islands')
+    if not f then return false end
+    local p = OverlapParams.new()
+    p.FilterType = Enum.RaycastFilterType.Include
+    p.FilterDescendantsInstances = { f }
+    local ok, parts = pcall(function()
+        return workspace:GetPartBoundsInRadius(Vector3.new(pos.x, pos.y + 1.5, pos.z), 2.4, p)
+    end)
+    return ok and #parts > 0
+end
 
-local placeFeatures = {
-    [185655149] = 'features/bloxburg.lua',
-    [6137321701] = 'features/blair.lua',
-    [6348640020] = 'features/blair.lua',
-    [10266164381] = 'features/bloodlines.lua',
+-- ================================================================
+--  GPOMove: move the way the game's own Geppo / Sky Walk does, so the server sees a real skill use.
+--  Source: Backpack.InputCallbacks.Geppo (tryGeppo) in the dump, and the Record session where 28 hops
+--  were fired with Events.Skill:InvokeServer("Geppo", { char = <character>, cf = <CFrame> }):
+--    hops 0.35 to 0.38 s apart, about 72 studs/s sideways, +7 studs up per hop, server answer
+--    Events.skillManager("Geppo", 0.2) after each. The BodyVelocity runs 0.25 s.
+--  Stamina is charged by the server when the skill remote lands, so it drains like a normal Geppo.
+--  What the server does with the remote is NOT in the dump. In the session the TP Check threshold read
+--  85 to 97 around Geppo chains, against 48 on foot, which is why this is the default mover.
+-- ================================================================
+local HOP = { TIME = 0.25, GAP = 0.11, UP = 25 }
+local GPOMove = { flightUntil = 0, lastHop = -1e9, nextTry = 0, chain = false, anim = 1,
+    budget = Pure.newBudget(), why = 'idle', count = 0, lastTick = nil, sprinting = false,
+    lastPulse = -1e9, pulses = 0, velAt = -1e9, bv = nil }
+
+local function rsvc() return game:GetService('ReplicatedStorage') end
+local function localPlayer() return game:GetService('Players').LocalPlayer end
+
+-- 'hops': the game's own hop (BodyVelocity + remote) for far trips.  'velocity': AssemblyLinearVelocity toward the goal.
+-- 'glide': small CFrame steps.  Velocity and glide fire the skill remote on a timer (GPOMove.pulse).
+function GPOMove.mode()
+    local m = optv('GPOMoveMode', 'Velocity')
+    if m == 'Geppo / Sky Walk' then return 'hops' end
+    if m == 'Glide' then return 'glide' end
+    if m == 'Body velocity' then return 'body' end
+    if m == 'Cyborg Flight' then return 'flight' end
+    return 'velocity'
+end
+function GPOMove.enabled() return GPOMove.mode() == 'hops' end
+-- true while velocity travel owns the character (placeAt must not zero it or teleport)
+function GPOMove.velocityOwned() return os.clock() - GPOMove.velAt < 0.06 end
+function GPOMove.flying() return os.clock() < GPOMove.flightUntil end
+
+-- the Events.Skill name for your fighting style (same choice the game makes)
+function GPOMove.skill()
+    local sf = rsvc():FindFirstChild('Stats' .. localPlayer().Name)
+    if not sf then return nil, 'stats folder not ready' end
+    local st = sf:FindFirstChild('Stats')
+    local style = st and st:FindFirstChild('FightingStyle')
+    local sk = sf:FindFirstChild('Skills')
+    local sw, rok, bl = sk and sk:FindFirstChild('skyWalk'), sk and sk:FindFirstChild('Rokushiki'), sk and sk:FindFirstChild('BlackLeg')
+    local styleName = style and style.Value
+    local name = Pure.geppoSkill(styleName, sw and sw.Value == true)
+    if not name then return nil, 'this style has no Geppo / Sky Walk' end
+    if not Pure.geppoMasteryOk(styleName, { Rokushiki = rok and rok.Value, BlackLeg = bl and bl.Value }) then
+        return nil, 'Geppo mastery too low'
+    end
+    return name, styleName
+end
+
+local function scaleHp(v)
+    if type(GG.ScaleWithHP) == 'function' then
+        local ok, r = pcall(GG.ScaleWithHP, v)
+        if ok and type(r) == 'number' then return r end
+    end
+    return v
+end
+function GPOMove.hopSpeed() return scaleHp(Pure.hopSpeed(GG.running == true)) end
+
+local function inCombat(char)
+    return char:FindFirstChild('inCombat') ~= nil and not localPlayer():GetAttribute('IgnoreGeppoCombatRestriction')
+end
+
+-- the game's own preconditions for a Geppo, in the game's order. Returns true, skillName or false, reason.
+function GPOMove.canHop()
+    if os.clock() < Guard.noHopUntil then return false, 'paused after a server check note' end
+    if not GG_READABLE then return false, 'game _G not readable (getrenv)' end
+    local char = localPlayer().Character
+    local hum = char and char:FindFirstChildOfClass('Humanoid')
+    local hrp = char and char:FindFirstChild('HumanoidRootPart')
+    if not hum or not hrp or hum.Health <= 0 then return false, 'no character' end
+    local name, why = GPOMove.skill()
+    if not name then return false, why end
+    if GG.isCustomHUB ~= false or GG.canGlide ~= true then return false, 'game blocks Geppo right now' end
+    if hum.Sit or hum.PlatformStand or hrp.Anchored or hum:GetState() == Enum.HumanoidStateType.Physics then
+        return false, 'seated, stunned or anchored'
+    end
+    if char:GetAttribute('flyMode') then return false, 'flyMode' end
+    if char:FindFirstChild('Cuffed') then return false, 'cuffed' end
+    local evading = char:GetAttribute('evading') ~= nil
+    if GG.check and type(GG.check.inspect) == 'function' then
+        local ok, good = pcall(function() return GG.check:inspect(char) end)
+        if ok and good == false and not evading and not char:FindFirstChild('ragcarry') then return false, 'stunned' end
+    end
+    if GG.canuse ~= true and not evading then return false, 'game busy (canuse)' end
+    if GG.swimming ~= false then return false, 'swimming' end
+    if not Pure.budgetCanHop(GPOMove.budget, inCombat(char)) then return false, 'combat budget: land to recover hops' end
+    local okS, Skills = pcall(function() return require(rsvc().Modules.Skills) end)
+    if okS and type(Skills) == 'table' and type(Skills.GetM) == 'function' then
+        local okM, m = pcall(Skills.GetM, name)
+        if okM and type(m) == 'table' and m.statreq and type(GG.MeetReq) == 'function' then
+            local okR, met = pcall(GG.MeetReq, m.statreq, nil, true)
+            if okR and met == false then return false, 'stat requirement not met' end
+        end
+    end
+    -- the game checks "Sky Walk2" here for every style (stamina cost comes from that entry)
+    if type(GG.StamCheck) == 'function' then
+        local okC, enough = pcall(GG.StamCheck, 'Sky Walk2', true)
+        if okC and enough ~= true then return false, 'stamina low' end
+    end
+    return true, name
+end
+
+-- one hop with velocity vel = {x,y,z}; vertical = true for the straight-up version. true when launched.
+function GPOMove.launch(vel, vertical)
+    local char = localPlayer().Character
+    local hrp = char and char:FindFirstChild('HumanoidRootPart')
+    local hum = char and char:FindFirstChildOfClass('Humanoid')
+    if not hrp or not hum then return false end
+    local name = GPOMove.skill()
+    if not name then return false end
+    local now = os.clock()
+    local v3 = Vector3.new(vel.x, vel.y, vel.z)
+    local cf = CFrame.lookAt(hrp.Position, v3 + hrp.Position) -- same CFrame the game sends
+    if not vertical then
+        hrp.CFrame = CFrame.lookAt(hrp.Position, hrp.Position + Vector3.new(vel.x, 0, vel.z))
+    end
+    local bv = Instance.new('BodyVelocity')
+    bv.Name = 'geppo'
+    bv.MaxForce = Vector3.new(1000000, 1000000, 1000000)
+    bv.Velocity = v3
+    bv.Parent = hrp
+    game:GetService('Debris'):AddItem(bv, HOP.TIME)
+    hum.AutoRotate = false
+    task.delay(HOP.TIME, function()
+        pcall(function()
+            hum.AutoRotate = true
+            hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+        end)
+    end)
+    task.delay(0.3, function() -- the game also drops a short-lived marker in the root part
+        pcall(function()
+            local b = Instance.new('BoolValue')
+            b.Name = 'geppo'
+            b.Parent = hrp
+            game:GetService('Debris'):AddItem(b, HOP.TIME)
+        end)
+    end)
+    task.spawn(function()
+        local ev = rsvc():FindFirstChild('Events')
+        local r = ev and ev:FindFirstChild('Skill')
+        if r then pcall(function() r:InvokeServer(name, { char = char, cf = cf }) end) end
+    end)
+    pcall(function() -- visuals only: the game's own effect and animation
+        if type(GG.PlayEffect) == 'function' then GG.PlayEffect('Geppo', nil, { char = char, cf = cf }) end
+        local AnimUtil = require(rsvc().Modules.Shared.AnimUtil)
+        local anim = rsvc().Util.Movement[(vertical and 'Geppo2' or 'Geppo') .. GPOMove.anim]
+        local tr = AnimUtil.PlayHeld(hum.Animator, anim, { fadeIn = 0.25, priority = Enum.AnimationPriority.Action, bindTo = char })
+        tr:AdjustWeight(5)
+        tr:AdjustSpeed(2)
+        task.delay(HOP.TIME, function() pcall(function() tr:Release(0.25) end) end)
+    end)
+    GPOMove.anim = GPOMove.anim % 2 + 1
+    Pure.budgetOnHop(GPOMove.budget, inCombat(char))
+    GPOMove.lastHop, GPOMove.flightUntil = now, now + HOP.TIME
+    GPOMove.count = GPOMove.count + 1
+    GPOMove.why = 'hopping (' .. name .. ')'
+    return true
+end
+
+-- Fire the skill remote with no hop, so the server sees a Geppo / Sky Walk use while we move by velocity or glide.
+-- Same call and argument layout as the game's tryGeppo: Events.Skill:InvokeServer(name, { char, cf }).
+-- Interval: Options.GPOPulse (default 0.3 s; the recorded hops were 0.35 s apart), 0.2 s for 6 s after a
+-- server check note. The server charges stamina for each one, as for a real Geppo. Returns true when fired.
+-- Stamina of the local player: Stats<Name>.Stamina and its MaxValue (the HUD shows 0 / 395). nil when unreadable.
+function GPOMove.stamina()
+    local sf = rsvc():FindFirstChild('Stats' .. localPlayer().Name)
+    local v = sf and sf:FindFirstChild('Stamina')
+    if not v then
+        local inner = sf and sf:FindFirstChild('Stats')
+        v = inner and inner:FindFirstChild('Stamina')
+    end
+    if not v or type(v.Value) ~= 'number' then return nil end
+    local mx = v.MaxValue
+    return v.Value, (type(mx) == 'number' and mx > 0) and mx or nil
+end
+
+-- Reserve gate with hysteresis: stop firing below GPOStamFloor percent, resume above floor + 15. Fires cost stamina,
+-- and a bar left at 0 cannot start regenerating while we keep spending it.
+GPOMove.stamLocked = false
+function GPOMove.staminaOk()
+    local v, mx = GPOMove.stamina()
+    if not v or not mx then return true end
+    local pct = v / mx * 100
+    local floor = optv('GPOStamFloor', 20)
+    if GPOMove.stamLocked then
+        if pct >= floor + 15 then GPOMove.stamLocked = false end
+    elseif pct < floor then
+        GPOMove.stamLocked = true
+        glog(string.format('skill fires paused: stamina %.0f / %.0f (%.0f%%)', v, mx, pct))
+    end
+    return not GPOMove.stamLocked
+end
+
+function GPOMove.pulse(dir)
+    if not tog('GPOFireSkill', true) then return false end
+    local now = os.clock()
+    if not GPOMove.staminaOk() then GPOMove.why = 'skill fires paused: stamina reserve' return false end
+    if now < Guard.pulseBlockUntil then return false end -- a charge skill is running: its stamina is not ours to spend
+    local gap = now < Guard.fastUntil and 0.2 or optv('GPOPulse', 0.3)
+    if now - GPOMove.lastPulse < gap then return false end
+    local char = localPlayer().Character
+    local hrp = char and char:FindFirstChild('HumanoidRootPart')
+    local hum = char and char:FindFirstChildOfClass('Humanoid')
+    if not hrp or not hum or hum.Health <= 0 or char:FindFirstChild('Cuffed') then return false end
+    local name, why = GPOMove.skill()
+    if not name then GPOMove.why = 'no skill fire: ' .. tostring(why) return false end
+    if type(GG.StamCheck) == 'function' then
+        local ok, enough = pcall(GG.StamCheck, 'Sky Walk2', true)
+        if ok and enough ~= true then GPOMove.why = 'no skill fire: stamina low' return false end
+    end
+    local ev = rsvc():FindFirstChild('Events')
+    local r = ev and ev:FindFirstChild('Skill')
+    if not r then GPOMove.why = 'no skill fire: Events.Skill missing' return false end
+    local look = hrp.CFrame.LookVector
+    if typeof(dir) == 'Vector3' and dir.Magnitude > 0.01 then look = dir.Unit end
+    local cf = CFrame.lookAt(hrp.Position, hrp.Position + look)
+    GPOMove.lastPulse = now
+    GPOMove.pulses = GPOMove.pulses + 1
+    GPOMove.why = 'skill fire (' .. name .. ') + ' .. GPOMove.mode()
+    task.spawn(function()
+        local okR, res = pcall(function() return r:InvokeServer(name, { char = char, cf = cf }) end)
+        if not okR then glog('pulse ' .. name .. ' failed: ' .. tostring(res)) end
+    end)
+    return true
+end
+
+local function budgetTick()
+    local now = os.clock()
+    local last = GPOMove.lastTick
+    GPOMove.lastTick = now
+    if not last then return end
+    local char = localPlayer().Character
+    local hum = char and char:FindFirstChildOfClass('Humanoid')
+    local rc = rsvc():FindFirstChild('reservedCode')
+    local grounded = hum ~= nil and hum.FloorMaterial ~= Enum.Material.Air
+    Pure.budgetTick(GPOMove.budget, grounded, math.min(now - last, 1),
+        rc ~= nil and rc:GetAttribute('InstantGeppoLandingReset') == true)
+end
+
+-- Called by GPOSafe.step every frame while something is travelling. true = the hop owns this frame
+-- (airborne, the short gap between chained hops, or just launched); false = glide as usual.
+function GPOMove.drive(cur, goal)
+    if not GPOMove.enabled() then GPOMove.chain = false return false end
+    budgetTick()
+    local now = os.clock()
+    if now < GPOMove.flightUntil then return true end
+    if Pure.dist(cur, goal) <= optv('GPOHopMin', 30) then GPOMove.chain = false return false end
+    if now < GPOMove.lastHop + HOP.TIME + HOP.GAP then return GPOMove.chain end
+    if now < GPOMove.nextTry then return false end
+    local ok, why = GPOMove.canHop()
+    if not ok then
+        GPOMove.why, GPOMove.nextTry, GPOMove.chain = 'gliding: ' .. tostring(why), now + 0.6, false
+        return false
+    end
+    local vel, vertical = Pure.hopVelocity(cur, goal, GPOMove.hopSpeed(), scaleHp(HOP.UP), HOP.TIME, 2)
+    GPOMove.chain = GPOMove.launch(vel, vertical)
+    return GPOMove.chain
+end
+
+-- hop along a free 3D direction (Fly in hop mode). dir = Vector3, any length. true when launched.
+function GPOMove.hopDir(dir)
+    if os.clock() < GPOMove.lastHop + HOP.TIME + HOP.GAP then return false end
+    local ok, why = GPOMove.canHop()
+    if not ok then GPOMove.why = 'fly: ' .. tostring(why) return false end
+    local s = GPOMove.hopSpeed()
+    local h = Vector3.new(dir.X, 0, dir.Z)
+    if h.Magnitude < 0.05 then return GPOMove.launch({ x = 0, y = s, z = 0 }, true) end
+    local hu = h.Unit
+    local vy = math.clamp(dir.Y * s, -s, scaleHp(HOP.UP))
+    return GPOMove.launch({ x = hu.X * s, y = vy, z = hu.Z * s }, false)
+end
+
+-- Sprint through the game's own Run callback (what Movements.lua does for AutoRun): hops then use 75, not 50.
+function GPOMove.setSprint(on)
+    local IC = GPOInput.backpackModule('InputCallbacks')
+    local run = IC and IC.Callbacks and IC.Callbacks.Run
+    if not run or type(run.PC_Activate) ~= 'function' then return false end
+    if on and not GPOMove.sprinting then
+        GPOMove.sprinting = true
+        run.HoldingRun = true
+        GG.running = true
+        task.spawn(function() pcall(function() run:PC_Activate() end) end)
+    elseif not on and GPOMove.sprinting then
+        GPOMove.sprinting = false
+        run.HoldingRun = false
+        GG.running = false
+    end
+    return true
+end
+
+-- bounded step: vertical speed, height above floor, never advancing into terrain (Safe movement)
+local function safeStep(cur, goal, speed, dt)
+    if not GPOSafe.on() then return Pure.stepToward(cur, goal, speed, dt) end
+    local maxVy, maxH = GPOSafe.maxVy(), GPOSafe.maxHeight()
+    speed = math.min(speed, GPOSafe.maxSpeed())
+    local g = goal
+    local gFloor = GPOSafe.floorY(goal)
+    if gFloor then g = { x = goal.x, y = Pure.capHeight(goal.y, gFloor, maxH), z = goal.z } end
+    local nxt, arrived = Pure.stepToward(cur, g, speed, dt)
+    nxt = Pure.limitVertical(cur, nxt, dt, maxVy, maxVy * 2.5)
+    local nFloor = GPOSafe.floorY(nxt)
+    if nFloor and nxt.y > nFloor + maxH and nxt.y > cur.y then nxt = { x = nxt.x, y = cur.y, z = nxt.z } end
+    if GPOSafe.headBlocked(nxt) then
+        local cFloor = GPOSafe.floorY(cur)
+        if cFloor and cur.y >= cFloor + maxH then return { x = cur.x, y = cur.y, z = cur.z }, false end -- cannot climb higher: hold
+        return { x = cur.x, y = cur.y + maxVy * dt, z = cur.z }, false
+    end
+    return nxt, arrived
+end
+
+-- one movement step toward goal. Mode 'hops': far trips are hops. Otherwise a velocity or glide step, and the
+-- Geppo skill remote is fired on a timer whenever we move, so the server accepts the movement.
+-- Returns the position to place the character at (velocity travel returns cur: the velocity moves it) and arrived.
+function GPOSafe.step(cur, goal, speed, dt)
+    GPOMove.stepAt = os.clock()
+    if GPOMove.drive(cur, goal) then return { x = cur.x, y = cur.y, z = cur.z }, false end
+    Guard.scale = Pure.scaleRecover(Guard.scale, dt)
+    goal = Pure.clampMinY(goal, Guard.minY) -- lava: never aim below the surface
+    if tog('GPOAdaptiveCap', true) then speed = Pure.adaptiveCap(speed, Guard.cap, os.clock(), Guard.capUntil) end
+    if GPOMove.mode() == 'flight' and GPOMove.flightStep then
+        local fn, fa, handled = GPOMove.flightStep(cur, goal, speed * Guard.scale, dt)
+        if handled then return fn, fa end
+    end
+    local nxt, arrived = safeStep(cur, goal, speed * Guard.scale, dt)
+    local dx, dy, dz = nxt.x - cur.x, nxt.y - cur.y, nxt.z - cur.z
+    if dx * dx + dy * dy + dz * dz < 1e-4 then return nxt, arrived end
+    local dir = Vector3.new(dx, dy, dz)
+    -- only real travel earns a Geppo fire; tiny follow-steps during a fight would drain stamina for nothing
+    if dt > 0 and dir.Magnitude / dt >= 25 then GPOMove.pulse(dir) end
+    local mode = GPOMove.mode()
+    if (mode == 'velocity' or mode == 'body') and not arrived and Pure.dist(nxt, goal) > 3 then
+        local char = localPlayer().Character
+        local hrp = char and char:FindFirstChild('HumanoidRootPart')
+        if hrp and dt > 0 then
+            if mode == 'body' then
+                -- the same object the game's own Geppo makes: BodyVelocity "geppo", MaxForce 1e6
+                local bv = GPOMove.bv
+                if not bv or bv.Parent ~= hrp then
+                    bv = Instance.new('BodyVelocity')
+                    bv.Name = 'geppo'
+                    bv.MaxForce = Vector3.new(1000000, 1000000, 1000000)
+                    bv.Parent = hrp
+                    GPOMove.bv = bv
+                end
+                bv.Velocity = dir / dt
+                game:GetService('Debris'):AddItem(bv, 0.15) -- gone shortly after we stop feeding it
+            else
+                hrp.AssemblyLinearVelocity = dir / dt
+            end
+            GPOMove.velAt = os.clock()
+            return { x = cur.x, y = cur.y, z = cur.z }, false
+        end
+    end
+    GPOMove.velAt = -1e9 -- close to the goal: place exactly (placeAt zeroes the velocity)
+    return nxt, arrived
+end
+
+-- ================================================================
+--  BUILDER layout: every group on the GPO tab, and ALL the general settings
+--  Linoria: Tab:AddLeftTabbox(name) -> :AddTab(name) gives a group that takes the same Add* calls.
+-- ================================================================
+local STYLES = { 'Behind', 'Above', 'Beside', 'Front', 'Left', 'Right', 'Orbit' }
+
+local function buildLayout(C)
+    local Tab = C.Tabs.GPO
+    local ui = C.ui
+
+    -- left column: things you switch on
+    local farm = Tab:AddLeftTabbox('Farm')
+    ui.farmMobs, ui.farmBoss, ui.farmWorld = farm:AddTab('Mobs'), farm:AddTab('Bosses'), farm:AddTab('World')
+    local combat = Tab:AddLeftTabbox('Combat')
+    ui.attack, ui.skills, ui.misc = combat:AddTab('Attack'), combat:AddTab('Skills'), combat:AddTab('Misc')
+    local vis = Tab:AddLeftTabbox('Visuals')
+    ui.esp, ui.bossTrack, ui.streamer = vis:AddTab('ESP'), vis:AddTab('Bosses'), vis:AddTab('Hide')
+
+    -- right column: status and the settings every feature shares
+    ui.status = Tab:AddRightGroupbox('Status')
+    local general = Tab:AddRightTabbox('General Settings')
+    ui.gMove, ui.gPlace, ui.gSafe = general:AddTab('Move'), general:AddTab('Place'), general:AddTab('Safety')
+    local go = Tab:AddRightTabbox('Go')
+    ui.travel, ui.moveTools = go:AddTab('Travel'), go:AddTab('Move tools')
+    local world = Tab:AddRightTabbox('World')
+    ui.ship, ui.servers, ui.perf = world:AddTab('Events'), world:AddTab('Servers'), world:AddTab('Perf')
+    ui.gates = Tab:AddRightGroupbox('Not wired')
+
+    local Options = C.Options
+
+    -- ---------- General Settings > Move ----------
+    ui.gMove:AddDropdown('GPOMoveMode', { Text = 'Mover', Values = { 'Geppo / Sky Walk', 'Velocity', 'Body velocity', 'Glide', 'Cyborg Flight' }, Default = 2,
+        Tooltip = 'Velocity: sets the character velocity toward the goal. Body velocity: the same, through a BodyVelocity named geppo like the game makes. Glide: small CFrame steps. Geppo / Sky Walk: far trips are the game\'s own hops. Cyborg Flight: the game\'s own T flight (Cyborg only), so the server sees real flight; you hover at any height. Whatever else you pick, the Geppo skill remote is fired while you move (next toggle).' })
+    ui.gMove:AddToggle('GPOSmartPath', { Text = 'Smart pathfinding (route around walls)', Default = true,
+        Tooltip = 'Travel and mob / boss approaches test the straight line first. If a wall is in the way it finds a route with PathfindingService and follows it, cutting corners only where it can see. Stuck three times: noclip for 5 s (next toggle).' })
+    ui.gMove:AddToggle('GPOPathNoclip', { Text = 'Noclip when stuck (last resort)', Default = true,
+        Tooltip = 'Only after pathfinding and re-planning failed three times in a row. Noclip is switched off again afterwards.' })
+    ui.gMove:AddToggle('GPOAvoidZipline', { Text = 'Never ride ziplines', Default = true,
+        Tooltip = 'While a farm or travel moves you, the game\'s zipline detection is switched off, and a ride that already started is left the way the jump button does. Restored a few seconds after you stop.' })
+    ui.gMove:AddToggle('GPOFireSkill', { Text = 'Fire Geppo skill while moving', Default = true,
+        Tooltip = 'Events.Skill:InvokeServer(<Geppo / Sky Walk>, { char, cf }) on a timer while any farm, travel or fly moves you. The server charges stamina for each one. If the server still corrects your position, lower the interval.' })
+    ui.gMove:AddSlider('GPOPulse', { Text = 'Skill fire interval (s)', Default = 0.3, Min = 0.2, Max = 0.6, Rounding = 2,
+        Tooltip = 'Recorded Geppo hops were 0.35 s apart; the server answered with a 0.2 s cooldown. It fires every 0.2 s for 6 s after a server check note.' })
+    ui.gMove:AddSlider('GPOStamFloor', { Text = 'Keep stamina above (%)', Default = 20, Min = 0, Max = 60, Rounding = 0,
+        Tooltip = 'Skill fires pause below this percent of your stamina bar and resume 15 points above it, so the bar can regenerate and skills such as Missile Shower have stamina to run on.' })
+    ui.gMove:AddSlider('GPOSpeed', { Text = 'Travel speed (studs/s)', Default = 80, Min = 20, Max = 250, Rounding = 0,
+        Tooltip = 'Used by Velocity and Glide. Geppo hops use the game\'s own 50 / 75.' })
+    ui.gMove:AddSlider('GPOHopMin', { Text = 'Hop when farther than', Default = 30, Min = 10, Max = 150, Rounding = 0,
+        Tooltip = 'Geppo / Sky Walk mover only: closer than this it glides, so fights stay precise.' })
+    ui.gMove:AddToggle('GPOSprint', { Text = 'Sprint while moving', Default = false,
+        Tooltip = 'Runs the game\'s own Run callback. Hops then use 75 studs/s instead of 50 (ScaleWithHP(_G.running and 75 or 50)).' })
+    ui.gMove:AddDivider()
+    ui.gMove:AddToggle('GASafeMove', { Text = 'Limit speed / height (safe movement)', Default = false,
+        Tooltip = 'Caps travel speed, vertical speed and height above floor, and never steps into terrain. Off by default.' })
+    ui.gMove:AddSlider('GAMaxSpeed', { Text = 'Max travel speed', Default = 120, Min = 20, Max = 250, Rounding = 0 })
+    ui.gMove:AddSlider('GAMaxVy', { Text = 'Max vertical speed', Default = 14, Min = 5, Max = 60, Rounding = 0,
+        Tooltip = 'Observed alert before the skill remote was fired: "+Y Axis too fast: 34 / 17".' })
+    ui.gMove:AddSlider('GAMaxHeight', { Text = 'Max height above floor', Default = 12, Min = 3, Max = 60, Rounding = 0,
+        Tooltip = 'Observed alert before the skill remote was fired: Minor Flight Strike at 16.66 above floor.' })
+
+    -- ---------- General Settings > Place ----------
+    ui.gPlace:AddLabel('Mobs (every mob farm)')
+    ui.gPlace:AddDropdown('GPOMobStyle', { Text = 'Stand', Values = STYLES, Default = 2 })
+    ui.gPlace:AddSlider('GPOMobDist', { Text = 'Distance', Default = 4, Min = 1, Max = 20, Rounding = 0 })
+    ui.gPlace:AddSlider('GPOMobHeight', { Text = 'Height (hover height for Above)', Default = 30, Min = -3, Max = 60, Rounding = 0 })
+    ui.gPlace:AddDivider()
+    ui.gPlace:AddLabel('Bosses (every boss farm)')
+    ui.gPlace:AddDropdown('GPOBossStyle', { Text = 'Stand', Values = STYLES, Default = 2 })
+    ui.gPlace:AddSlider('GPOBossDist', { Text = 'Distance / orbit radius', Default = 14, Min = 3, Max = 60, Rounding = 0 })
+    ui.gPlace:AddSlider('GPOBossHeight', { Text = 'Height', Default = 35, Min = 2, Max = 60, Rounding = 0,
+        Tooltip = 'M1 only reaches about 14 studs; use Skills above that. Missile Shower is aimed at the target from up here, so Law raid scientists\' fruit attacks stay below you. Untested height: the server may send a Flight Strike note above ~15 studs of floor distance.' })
+    ui.gPlace:AddDivider()
+    ui.gPlace:AddSlider('GPOTargetBand', { Text = 'Only targets within this height (studs)', Default = 80, Min = 0, Max = 400, Rounding = 0,
+        Tooltip = 'Factory and Law raid farms ignore targets more than this far above or below you (0 = any). The raid platform is about 220 studs above the island Factory, and the Scientists down there are unreachable from it.' })
+    ui.gPlace:AddToggle('GPOCapHover', { Text = 'Cap hover height unless Cyborg Flight', Default = true,
+        Tooltip = 'The server sent "Greater Flight Strike ... Distance from Floor: >15" notes (then a kick) while hovering at 30 with the Velocity mover. With any other mover the hover height is limited to the cap below. The hover trial sets the cap.' })
+    ui.gPlace:AddSlider('GPOHoverCap', { Text = 'Hover cap (studs above floor)', Default = 18, Min = 6, Max = 60, Rounding = 0 })
+    ui.gPlace:AddToggle('GPOStayHigh', { Text = 'Stay high between attacks', Default = true,
+        Tooltip = 'Hover at the Height above, dive to the strike height when an M1 is ready and the target is near, rise again after. Only used when the attack mode includes M1; skill-only fights just hover.' })
+    ui.gPlace:AddToggle('GPOHighMobs', { Text = '  ...on mob farms', Default = true })
+    ui.gPlace:AddToggle('GPOHighBosses', { Text = '  ...on boss farms', Default = true })
+    ui.gPlace:AddSlider('GPOStrikeHeight', { Text = 'Strike height (when attacking)', Default = 6, Min = 0, Max = 20, Rounding = 0 })
+    ui.gPlace:AddSlider('GPOOrbitSpeed', { Text = 'Orbit speed (rad/s)', Default = 1.2, Min = 0.2, Max = 6, Rounding = 1 })
+
+    -- ---------- General Settings > Safety ----------
+    ui.gSafe:AddSlider('GPOMinHealth', { Text = 'Pause below HP %', Default = 40, Min = 5, Max = 90, Rounding = 0 })
+    ui.gSafe:AddSlider('GPOPlayerRadius', { Text = 'Pause if a player is within', Default = 45, Min = 0, Max = 150, Rounding = 0,
+        Tooltip = '0 = never pause for players.' })
+    ui.gSafe:AddToggle('GPOBossIgnorePlayers', { Text = 'Boss fights ignore nearby players', Default = true })
+    ui.gSafe:AddToggle('GPOAdaptiveCap', { Text = 'Cap speed after a TP Check note', Default = true,
+        Tooltip = 'A "TP Check: 126 your Threshold: 97" note caps travel speed at 90% of the named threshold for 15 s, then lets go. It only acts after a note.' })
+    ui.gSafe:AddToggle('BG_AlertWatch', { Text = 'Also slow down after a server check note', Default = false,
+        Tooltip = 'A note like "TP Check: 126 your Threshold: 97" always makes the skill fire every 0.2 s for 6 s. With this on it also cuts every speed by 15% (down to 50%) and pauses hops for 4 s; it recovers by 1% per second.' })
+    ui.gSafe:AddToggle('GAMoveCursor', { Text = 'Move cursor to target (can lock the mouse)', Default = false,
+        Callback = function(v) C.setCursorWarp(v) end })
+    ui.gSafe:AddLabel('Panic key'):AddKeyPicker('GAPanicKey', { Default = 'RightControl', NoUI = true, Mode = 'Hold', Text = 'Panic key' })
+    ui.gSafe:AddToggle('GPOIdleLand', { Text = 'Idle landing + Geppo fire above 13 studs', Default = true,
+        Tooltip = 'When no fight or travel is moving you, sink to 7 above the floor; above 13 it keeps firing the real Geppo / Sky Walk skill remote. Answers "Greater Flight Strike ... >15" notes while standing still in the air.' })
+    ui.gSafe:AddToggle('GPOFallGuard', { Text = 'Fall guard (brake a long fall)', Default = true,
+        Tooltip = 'If you fall faster than 45 studs/s with more than 10 studs of floor under you (knocked out of the air, ragdoll, a failed hop), the downward speed is cut to 20 studs/s and a Geppo fire goes out, so you land without the fall damage. It only ever slows a fall.' })
+    ui.gSafe:AddToggle('GPOAntiAFK', { Text = 'Anti-AFK (no 20 min idle kick)', Default = true,
+        Tooltip = 'Answers Roblox\'s idle event with a virtual click, so a long farm is not kicked for inactivity.' })
+    ui.gSafe:AddToggle('GALoopCounter', { Text = 'Loop counter box', Default = true, Callback = function(v) C.showCounter(v) end })
+    ui.gSafe:AddButton({ Text = 'Reset counter', Func = function() C.resetCounter() end })
+
+    -- ---------- Status ----------
+    C.statusLabel = ui.status:AddLabel('Status: idle', true)
+    ui.status:AddButton({ Text = 'Panic stop', Func = function() C.panicStop() end })
+    ui.status:AddToggle('GPOAutoSaveLog', { Text = 'Write the log to GPO_log.txt as it happens', Default = true,
+        Tooltip = 'Appends every log line to GPO_log.txt once a second, so the file is complete up to a kick or crash.' })
+    ui.status:AddToggle('GPOLog', { Text = 'Record debug log', Default = true,
+        Tooltip = 'Keeps the last 500 lines: skill casts, holds and releases, M1 state changes, server notes, mover trials.' })
+    ui.status:AddButton({ Text = 'Log combat snapshot', Tooltip = 'Writes stamina, canuse, M1 readiness, stun / block flags and leftover overrides into the log. Press it while the attack is stuck.', Func = function() if C.snapshot then C.log('snapshot: ' .. C.snapshot()) C.notify('Snapshot added to the log.') end end })
+    ui.status:AddButton({ Text = 'Copy log', Func = function() C.copyLog() end })
+    ui.status:AddButton({ Text = 'Save log to file', Func = function() C.saveLog() end })
+    ui.status:AddButton({ Text = 'Clear log', Func = function() C.clearLog() end })
+
+    -- ---------- Combat > Attack (settings every fight reads) ----------
+    ui.attack:AddDropdown('GPOWeapon', { Text = 'Weapon', Values = {}, Default = nil, AllowNull = true })
+    ui.attack:AddButton({ Text = 'Refresh weapons', Func = function()
+        local names = {}
+        local bp = C.LocalPlayer:FindFirstChildOfClass('Backpack')
+        if bp then for _, t in ipairs(bp:GetChildren()) do if t:IsA('Tool') then names[#names + 1] = t.Name end end end
+        Options.GPOWeapon:SetValues(names)
+    end })
+    ui.attack:AddDropdown('GPOAttack', { Text = 'Attack mode', Values = { 'M1', 'Skills', 'M1 + Skills' }, Default = 2 })
+    ui.attack:AddToggle('GPOAimLock', { Text = 'Aim camera at target', Default = false,
+        Tooltip = 'Off by default. On: your camera is turned to the target every swing. Skills and the laser aim without it.' })
+
+    -- ---------- Combat > Skills ----------
+    ui.skills:AddDropdown('GPOSkills', { Text = 'Skills to use', Values = C.skillNames(), Multi = true, Default = { ['Missle Shower'] = true },
+        Tooltip = 'Read from PlayerGui.Keys.Frame (KeySetup). Press Refresh after you change style or tool. The game\'s own stamina, cooldown and key bindings still apply.' })
+    ui.skills:AddToggle('GPOSkillHover', { Text = 'Stay in the air while a skill runs', Default = true,
+        Tooltip = 'Holds your height after the Missile Shower lift (and during the laser) so you do not fall. Not used while a fight is placing you.' })
+    ui.skills:AddToggle('GPOChainTargets', { Text = 'Missile Shower moves on to the next target', Default = true,
+        Tooltip = 'When the target dies during a hold, the aim jumps to the nearest live one instead of releasing, so the next cast does not wait out the cooldown. Stops when nothing is left in range.' })
+    ui.skills:AddToggle('GPOClusterAim', { Text = 'Aim at the densest group (mob farms)', Default = true,
+        Tooltip = 'Aims the rain at the middle of the largest cluster of same-name mobs near you, so one hold hits as many as possible. Mobs are not pulled together; this only picks the best spot.' })
+    ui.skills:AddSlider('GPOClusterRadius', { Text = 'Group radius (studs)', Default = 14, Min = 4, Max = 40, Rounding = 0,
+        Tooltip = 'How close mobs must be to count as one group. The real Missile Shower splash radius is not in the dump, so this is a guess; tune it from what you see.' })
+    ui.skills:AddSlider('GPOChainRange', { Text = 'Next-target range (studs)', Default = 120, Min = 30, Max = 400, Rounding = 0 })
+    ui.skills:AddSlider('GPOLaserHold', { Text = 'Laser Pulsar charge (s)', Default = 1.5, Min = 0.5, Max = 10, Rounding = 1,
+        Tooltip = 'Held after a 0.4 s windup. The laser fires on release, along the way your character faces; it is turned to the target while charging.' })
+    ui.skills:AddSlider('GPOMissileHold', { Text = 'Missile Shower hold limit (s)', Default = 13, Min = 2, Max = 14, Rounding = 1,
+        Tooltip = 'Upper limit for the hold. Log 3a69d8e3: the full shower runs about 11 s, and the old 9.1 s hold cut the last ~2 s. The hold now ends when the game removes the CyborgUlting marker from your character, or at this limit.' })
+    ui.skills:AddButton({ Text = 'Refresh skills', Func = function() Options.GPOSkills:SetValues(C.skillNames()) end })
+end
+
+-- ================================================================
+--  BUILDER engine: helpers every farm and tool shares. No UI is made here.
+-- ================================================================
+-- Build-dependent values, all from the dump (placeId 7465136166, placeVersion 1662).
+local CFG = {
+    BUILD = { placeId = 7465136166, gameId = 648454481, placeVersion = 1662 },
+    -- ReplicatedStorage.Replication.Bosses: ObjectValue.Value = boss Humanoid (same filter as BossHPs L1135).
+    BOSS_FOLDER = { 'Replication', 'Bosses' },
+    -- Boss MODEL names are UNCONFIRMED: no boss was spawned in the dumps. Patterns are substrings
+    -- (case, apostrophes and spaces ignored). "Jozu" has no dump hits; "Juzo" is a Bounty Poster tool name.
+    BAAL_PATTERNS = { "Ba'al", 'Baal' },
+    JOZU_PATTERNS = { 'Jozu', 'Juzo', 'Diamondback' },
+    -- Factory quests "Help Warren" / "Help Admiral Jackson": TargetNPC "Scientist" / "Law" (QuestHandle, QuestTracker).
+    FACTORY_PATTERNS = { 'Scientist', 'Law' },
+    BOUNTY_BOSS_DEFAULT = 'Ghost Princess, Ryuma',
+    -- Skills with a direct callback on Backpack.SkillCallbacks.Skills.<STYLE> (Cyborg.lua). Every other skill is
+    -- used through its bound key. hold = how long the game's charge key is held, fallbackKey = its default key.
+    STYLE = 'Cyborg',
+    DIRECT = {
+        ['Machine Gun Blows'] = { cd = 20, hold = 0.06, method = 'MachineGunBlows' },
+        ['Laser Pulsar'] = { cd = 14, hold = 1.5, windup = 0.4, face = true, holdOption = 'GPOLaserHold', fallbackKey = 'R', method = 'LaserPulsar' },
+        -- Cyborg.lua MissleShower: 0.4 s windup, Events.Skill:InvokeServer("Missle Shower", mouseCF), a 0.55 s lift
+        -- (BodyVelocity "geppo", up 60), then a hold on X (up to 10 s) while AimStream.send(..., mouseCF.Position)
+        -- every 0.09 s. lift = seconds from the call until the hold starts; holdOption = the slider that sets the hold.
+        ['Missle Shower'] = { cd = 20, hold = 13, lift = 1.1, cdFromRelease = true, endMarker = 'CyborgUlting', holdOption = 'GPOMissileHold', fallbackKey = 'X', method = 'MissleShower' },
+        ['Self Repair'] = { cd = 25, hold = 1.5, fallbackKey = 'Z', method = 'SelfRepair' },
+    },
+    DEFAULT_SKILLS = { 'Machine Gun Blows', 'Laser Pulsar', 'Missle Shower', 'Self Repair' },
+    KEYS_GUI = 'Keys', -- PlayerGui.Keys.Frame.<skill>:GetAttribute('buttonKey') = "Enum.KeyCode.X" (KeySetup L274-L345)
+    FRUIT_REMOTE = 'FruitStorage', FRUIT_MARKER = 'FruitEater', -- Guis.Core.StoreFruit L51-L90
+    COMPASS = 'CompassGuider', MERCHANT_COMPASS = 'Traveling Merchant',
+    MERCHANT_REMOTE = 'TravelingMerchentRemote', -- the game's own spelling; InvokeServer('OpenShop')
+    HUB_URL = 'https://raw.githubusercontent.com/yahzuu/Yazu/main/main.lua',
 }
 
-if placeFeatures[placeId] then
-    safeLoad(placeFeatures[placeId])
+local function buildEngine(C)
+    local Players, RunService, RS, LP = C.Players, C.RunService, C.RS, C.LocalPlayer
+    local Options, Toggles = C.Options, C.Toggles
+
+    C.CFG = CFG
+    C.status = 'idle'
+    C.conns, C.cleanups, C.hb = {}, {}, {}
+    C.jobs, C.exclusive, C.toggleIds = {}, {}, {}
+    C.world = { boss = nil } -- set by the server-note watcher (tools)
+
+    function C.setStatus(s) C.status = s end
+    function C.notify(msg) pcall(function() C.Library:Notify('[GPO] ' .. msg, 4) end) end
+    function C.onCleanup(fn) C.cleanups[#C.cleanups + 1] = fn end
+    function C.onHeartbeat(fn) C.hb[#C.hb + 1] = fn end
+
+    C.conns[#C.conns + 1] = RunService.Heartbeat:Connect(function(dt)
+        for _, fn in ipairs(C.hb) do pcall(fn, dt) end
+    end)
+
+    -- ---------- character ----------
+    function C.character() return LP.Character end
+    function C.root()
+        local c = LP.Character
+        return c and c:FindFirstChild('HumanoidRootPart')
+    end
+    function C.humanoid()
+        local c = LP.Character
+        return c and c:FindFirstChildOfClass('Humanoid')
+    end
+    function C.toPos(v) return { x = v.X, y = v.Y, z = v.Z } end
+    function C.toV3(p) return Vector3.new(p.x, p.y, p.z) end
+    function C.statsFolder() return RS:FindFirstChild('Stats' .. LP.Name) end
+    function C.stat(name)
+        local sf = C.statsFolder()
+        local s = sf and sf:FindFirstChild('Stats')
+        return s and s:FindFirstChild(name)
+    end
+    function C.rootOf(m) return m and (m:FindFirstChild('HumanoidRootPart') or m.PrimaryPart) end
+    function C.npcFolder() return workspace:FindFirstChild('NPCs') end
+    function C.events() return RS:FindFirstChild('Events') end
+    function C.remote(name)
+        local ev = C.events()
+        return ev and ev:FindFirstChild(name)
+    end
+
+    -- a hop owns the character while its BodyVelocity runs, so nothing may set the CFrame or zero the velocity
+    C.faceTarget, C.faceUntil = nil, 0 -- set by a charging laser: placement faces this 3D point instead
+    function C.placeAt(pos, lookAt)
+        if GPOMove.flying() then return true end
+        if C.faceTarget and os.clock() < C.faceUntil then lookAt = C.faceTarget end
+        local hrp = C.root()
+        if not hrp or not Pure.validPos(pos) then return false end
+        if GPOMove.velocityOwned() then -- velocity travel moves us; only turn toward the target
+            if lookAt and Pure.validPos(lookAt) then
+                local here = hrp.Position
+                local at = Vector3.new(lookAt.x, lookAt.y, lookAt.z)
+                if (at - here).Magnitude > 1e-3 then hrp.CFrame = CFrame.lookAt(here, at) end
+            end
+            return true
+        end
+        local p = C.toV3(pos)
+        if lookAt and Pure.validPos(lookAt) and Pure.dist(pos, lookAt) > 1e-3 then
+            hrp.CFrame = CFrame.lookAt(p, C.toV3(lookAt))
+        else
+            hrp.CFrame = CFrame.new(p)
+        end
+        hrp.AssemblyLinearVelocity = Vector3.zero
+        hrp.AssemblyAngularVelocity = Vector3.zero
+        return true
+    end
+
+    -- walk or hop to goal. alive() ends it. lookAt (optional pos table) is what you face on the way.
+    function C.glideRaw(goal, alive, timeout, lookAt)
+        local t0 = os.clock()
+        while alive() do
+            local hrp = C.root()
+            if not hrp then return false end
+            local dt = RunService.Heartbeat:Wait()
+            local nextPos, arrived = GPOSafe.step(C.toPos(hrp.Position), goal, optv('GPOSpeed', 44), dt)
+            if not C.placeAt(nextPos, lookAt or { x = goal.x, y = nextPos.y, z = goal.z }) then return false end
+            if arrived then return true end
+            if timeout and os.clock() - t0 > timeout then return false end
+        end
+        return false
+    end
+
+    -- ---------- remotes (five failures in a row switch every automation off) ----------
+    local remoteFailures = 0
+    function C.callRemote(kind, remote, ...)
+        local args = table.pack(...)
+        local ok, res = pcall(function()
+            if kind == 'invoke' then return remote:InvokeServer(table.unpack(args, 1, args.n)) end
+            return remote:FireServer(table.unpack(args, 1, args.n))
+        end)
+        if ok then remoteFailures = 0 return true, res end
+        remoteFailures = remoteFailures + 1
+        if remoteFailures >= 5 then
+            remoteFailures = 0
+            C.stopAll()
+            C.notify('Remote kept failing; all automation switched off.')
+        end
+        return false, res
+    end
+
+    -- ---------- smart pathing ----------
+    -- Travel that does not fly into walls. The straight line is tested with a sphere cast (the body is about 5 studs wide, solid
+    -- parts only, water and moving things ignored). If it is clear we fly it. If not, PathfindingService finds a route over the
+    -- ground, flown 3 studs up, and each step aims at the farthest waypoint that can be seen without touching anything, so
+    -- corners are cut but walls never are. Stuck for 1.5 s: re-plan; stuck three times: noclip for a few seconds as the last
+    -- resort (Move > "Noclip when stuck"). Geometry that has not streamed in yet cannot be seen by a ray: the farm re-tests
+    -- as you get closer. The server-side movement checks are not in the dump; staying out of walls and near the ground is
+    -- what avoids the Noclip / Flight notes seen in the logs, and the usual speed caps still apply.
+    local PathfindingService = game:GetService('PathfindingService')
+    local navRay = RaycastParams.new()
+    navRay.FilterType = Enum.RaycastFilterType.Exclude
+    navRay.IgnoreWater = true
+    pcall(function() navRay.RespectCanCollide = true end)
+    local navList, navListAt = {}, -1e9
+    local function navFilter()
+        if os.clock() - navListAt > 2 then
+            navListAt = os.clock()
+            navList = { C.character() }
+            for _, n in ipairs({ 'NPCs', 'PlayerCharacters', 'Effects', 'Ragdolls', 'BountyCharacters', 'Ships', 'ZipLines', 'Camera' }) do
+                local f = workspace:FindFirstChild(n)
+                if f then navList[#navList + 1] = f end
+            end
+        end
+        return navList
+    end
+    function C.lineClear(a, b, radius)
+        local from, to = C.toV3(a), C.toV3(b)
+        local d = to - from
+        if d.Magnitude < 1 then return true end
+        navRay.FilterDescendantsInstances = navFilter()
+        if radius then
+            local okS, hitS = pcall(function() return workspace:Spherecast(from, radius, d, navRay) end)
+            if okS then return hitS == nil end
+        end
+        local ok, hit = pcall(function() return workspace:Raycast(from, d, navRay) end)
+        if not ok then return true end
+        return hit == nil
+    end
+    local function groundBelow(p)
+        navRay.FilterDescendantsInstances = navFilter()
+        local ok, hit = pcall(function() return workspace:Raycast(Vector3.new(p.x, p.y + 4, p.z), Vector3.new(0, -400, 0), navRay) end)
+        if ok and hit then return { x = p.x, y = hit.Position.Y, z = p.z } end
+        return nil
+    end
+    -- free height above a point (studs, up to 60): the hover point must stay under the ceiling of the floor the target is on
+    function C.headroom(p)
+        navRay.FilterDescendantsInstances = navFilter()
+        local ok, hit = pcall(function() return workspace:Raycast(Vector3.new(p.x, p.y + 2, p.z), Vector3.new(0, 60, 0), navRay) end)
+        if ok and hit then return hit.Position.Y - p.y end
+        return 60
+    end
+    local function computeRoute(here, goal, lift)
+        local from = groundBelow(here) or here
+        local to = groundBelow(goal) or goal
+        local ok, path = pcall(function()
+            local pth = PathfindingService:CreatePath({ AgentRadius = 3, AgentHeight = 6, AgentCanJump = true })
+            pth:ComputeAsync(C.toV3(from), C.toV3(to))
+            return pth
+        end)
+        if not ok or path.Status ~= Enum.PathStatus.Success then
+            C.log('navigate: no path (' .. tostring(ok and path.Status or path) .. ')')
+            return nil
+        end
+        local pts = {}
+        for _, wp in ipairs(path:GetWaypoints()) do
+            pts[#pts + 1] = { x = wp.Position.X, y = wp.Position.Y + lift, z = wp.Position.Z }
+        end
+        pts[#pts + 1] = { x = goal.x, y = goal.y, z = goal.z }
+        return pts
+    end
+    local function setNoclip(on) if C.setNoclip then C.setNoclip(on) else C.log('navigate: noclip not available') end end
+    function C.navigate(goal, alive, timeout, lookAt)
+        local t0 = os.clock()
+        local wps, wi, goalAt = nil, 1, nil
+        local checkAt, checkPos, stuck, ncUntil = os.clock(), nil, 0, 0
+        local usedNoclip = false
+        local function finish(result)
+            if usedNoclip and not tog('GPONoclip', false) then setNoclip(false) end
+            return result
+        end
+        while alive() and os.clock() - t0 < (timeout or 90) do
+            local hrp = C.root()
+            if not hrp then return finish(false) end
+            local here = C.toPos(hrp.Position)
+            if Pure.dist(here, goal) <= 4 then return finish(true) end
+            local now = os.clock()
+            if usedNoclip and now > ncUntil then
+                if not tog('GPONoclip', false) then setNoclip(false) end
+                usedNoclip = false
+            end
+            -- stuck test every 1.5 s
+            if now - checkAt >= 1.5 then
+                if checkPos and Pure.dist(here, checkPos) < 2.5 then
+                    stuck = stuck + 1
+                    wps = nil
+                    C.log(string.format('navigate: stuck (%d) at %.0f %.0f %.0f', stuck, here.x, here.y, here.z))
+                    if stuck >= 3 and tog('GPOPathNoclip', true) and not usedNoclip then
+                        if C.setNoclip(true) then
+                            C.log('navigate: crossing with noclip for 5 s')
+                            usedNoclip, ncUntil, stuck = true, now + 5, 0
+                        else
+                            C.log('navigate: stuck and noclip is not allowed, giving up this trip')
+                            return finish(false)
+                        end
+                    end
+                else
+                    stuck = 0
+                end
+                checkPos, checkAt = here, now
+            end
+            local nextPt = goal
+            if not usedNoclip and not C.lineClear(here, goal, 2.5) then
+                if not wps or (goalAt and Pure.dist(goalAt, goal) > 15) then
+                    wps, wi, goalAt = computeRoute(here, goal, 3), 1, { x = goal.x, y = goal.y, z = goal.z }
+                    if not wps then
+                        -- no route (a sealed room, a second floor with no stairs the nav mesh knows): crossing is the only way,
+                        -- so noclip for the time the trip needs, then re-test from wherever that leaves us
+                        wps = { { x = goal.x, y = goal.y, z = goal.z } }
+                        if tog('GPOPathNoclip', true) and not usedNoclip then
+                            local dur = math.clamp(Pure.dist(here, goal) / math.max(optv('GPOSpeed', 44), 20) + 2, 4, 15)
+                            if C.setNoclip(true) then
+                                C.log(string.format('navigate: no route, crossing with noclip for %.0fs', dur))
+                                usedNoclip, ncUntil = true, now + dur
+                            else
+                                C.log('navigate: no route and noclip is not allowed, giving up this trip')
+                                return finish(false)
+                            end
+                        end
+                    else
+                        C.log('navigate: route with ' .. #wps .. ' waypoints')
+                    end
+                end
+                while wi < #wps and Pure.dist(here, wps[wi]) < 3 do wi = wi + 1 end
+                nextPt = wps[wi]
+                for j = math.min(#wps, wi + 8), wi + 1, -1 do
+                    if C.lineClear(here, wps[j], 2.2) then nextPt, wi = wps[j], j break end
+                end
+            else
+                wps = nil
+            end
+            C.navNote = string.format('goal=(%.0f %.0f %.0f) next=(%.0f %.0f %.0f) wp=%s/%s stuck=%d noclip=%s', goal.x, goal.y, goal.z, nextPt.x, nextPt.y, nextPt.z,
+                tostring(wps and wi or '-'), tostring(wps and #wps or '-'), stuck, tostring(usedNoclip))
+            C.navAt = os.clock()
+            local legEnd = os.clock() + 0.25
+            while alive() and os.clock() < legEnd do
+                local h2 = C.root()
+                if not h2 then return finish(false) end
+                local dt = RunService.Heartbeat:Wait()
+                local np, arrived = GPOSafe.step(C.toPos(h2.Position), nextPt, optv('GPOSpeed', 44), dt)
+                if not C.placeAt(np, lookAt or { x = nextPt.x, y = np.y, z = nextPt.z }) then return finish(false) end
+                if arrived then break end
+            end
+        end
+        return finish(false)
+    end
+
+    -- the travel call every feature uses: smart over distance, the plain mover for short hops
+    function C.glideTo(goal, alive, timeout, lookAt)
+        local hrp = C.root()
+        if tog('GPOSmartPath', true) and hrp and Pure.dist(C.toPos(hrp.Position), goal) > 25 then
+            return C.navigate(goal, alive, timeout, lookAt)
+        end
+        return C.glideRaw(goal, alive, timeout, lookAt)
+    end
+
+    -- ---------- weapon, aim ----------
+    -- ---------- debug log ----------
+    local logLines = {}
+    local t0Log = os.clock()
+    local pending = {}
+    function C.log(msg)
+        if not tog('GPOLog', true) then return end
+        local line = string.format('[%s %7.2f] %s', os.date('%H:%M:%S'), os.clock() - t0Log, tostring(msg))
+        logLines[#logLines + 1] = line
+        if #logLines > 1500 then table.remove(logLines, 1) end
+        pending[#pending + 1] = line
+        if #pending > 6000 then table.remove(pending, 1) end
+    end
+    -- Everything logged is appended to GPO_log.txt (executor workspace) once a second, so the file is complete up to the moment
+    -- of a kick. A new run adds a "session start" line; the file restarts empty past 3 MB.
+    local LOGFILE, sessionStarted = 'GPO_log.txt', false
+    function C.flushLog()
+        if #pending == 0 or type(writefile) ~= 'function' then return end
+        local text = table.concat(pending, '\n') .. '\n'
+        pending = {}
+        if not sessionStarted then
+            sessionStarted = true
+            local keep = false
+            if type(appendfile) == 'function' and type(isfile) == 'function' and type(readfile) == 'function' then
+                local okE, ex = pcall(isfile, LOGFILE)
+                if okE and ex then
+                    local okR, body = pcall(readfile, LOGFILE)
+                    keep = okR and type(body) == 'string' and #body < 3000000
+                end
+            end
+            if not keep then pcall(writefile, LOGFILE, '') end
+            text = string.format('\n===== session start %s | place %s | server %s =====\n', os.date('%Y-%m-%d %H:%M:%S'), tostring(game.PlaceId), tostring(game.JobId)) .. text
+        end
+        if type(appendfile) == 'function' then pcall(appendfile, LOGFILE, text)
+        else pcall(writefile, LOGFILE, C.logText()) end
+    end
+    Guard.logFn = C.log
+    function C.logText() return table.concat(logLines, '\n') end
+    function C.clearLog() logLines = {} C.notify('Log cleared.') end
+    function C.copyLog()
+        if type(setclipboard) ~= 'function' then return C.notify('setclipboard is not available in this executor; use Save log to file.') end
+        pcall(setclipboard, C.logText())
+        C.notify('Copied ' .. #logLines .. ' log lines.')
+    end
+    function C.saveLog()
+        if type(writefile) ~= 'function' then return C.notify('writefile is not available in this executor; use Copy log.') end
+        local ok = pcall(writefile, 'GPO_log_manual.txt', C.logText())
+        C.notify(ok and 'Saved to GPO_log_manual.txt (the live log is GPO_log.txt).' or 'Could not write GPO_log_manual.txt.')
+    end
+
+    -- M1 diagnostics shown in the status box
+    C.m1 = { last = '', fired = 0 }
+    local weaponTry = 0
+    -- true when a tool is in hand. With no weapon chosen and an M1 mode on, a tool that is not a valid melee
+    -- (InputCallbacks.Utils.holdingValidMelee == false, e.g. a fruit) is swapped for the next backpack tool.
+    function C.equipWeapon(needMelee)
+        local hum, char = C.humanoid(), C.character()
+        if not hum or not char then return false end
+        local want = Options.GPOWeapon and Options.GPOWeapon.Value
+        local held = char:FindFirstChildWhichIsA('Tool')
+        local bp = LP:FindFirstChildOfClass('Backpack')
+        -- Cyborg skills check for a character child named after the style (the style tool in hand). With no weapon chosen,
+        -- hold that one, so skills and M1 work from the same tool.
+        if (not want or want == '') and bp and not char:FindFirstChild(CFG.STYLE) and os.clock() >= weaponTry then
+            local st = bp:FindFirstChild(CFG.STYLE)
+            if st and st:IsA('Tool') then
+                weaponTry = os.clock() + 0.6
+                pcall(function() hum:EquipTool(st) end)
+                return true
+            end
+        end
+        if held then
+            if not needMelee or (want and want ~= '') then return true end
+            local IC = GPOInput.backpackModule('InputCallbacks')
+            local U = IC and IC.Utils
+            local okM, valid = true, true
+            if U and type(U.holdingValidMelee) == 'function' then okM, valid = pcall(U.holdingValidMelee) end
+            if not okM or valid ~= false or not bp or os.clock() < weaponTry then return true end
+            weaponTry = os.clock() + 0.6
+            for _, t in ipairs(bp:GetChildren()) do
+                if t:IsA('Tool') and t:GetAttribute('MeleeTool') ~= nil then pcall(function() hum:EquipTool(t) end) return true end
+            end
+            for _, t in ipairs(bp:GetChildren()) do
+                if t:IsA('Tool') then pcall(function() hum:EquipTool(t) end) return true end
+            end
+            return true
+        end
+        if not bp then return false end
+        local tool = want and want ~= '' and bp:FindFirstChild(want) or nil
+        if not tool then
+            for _, t in ipairs(bp:GetChildren()) do
+                if t:IsA('Tool') and t:GetAttribute('MeleeTool') ~= nil then tool = t break end
+            end
+        end
+        tool = tool or bp:FindFirstChildWhichIsA('Tool')
+        if tool then pcall(function() hum:EquipTool(tool) end) end
+        return char:FindFirstChildWhichIsA('Tool') ~= nil
+    end
+
+    function C.aimAt(p)
+        local cam = workspace.CurrentCamera
+        if not cam or not Pure.validPos(p) then return end
+        local v = C.toV3(p)
+        cam.CFrame = CFrame.lookAt(cam.CFrame.Position, v)
+        local sp, onScreen = cam:WorldToViewportPoint(v)
+        if onScreen then GPOInput.warp(sp.X, sp.Y) end
+    end
+    function C.setCursorWarp(v) GPOInput.cursorWarp = v end
+
+    -- ---------- mobs and bosses ----------
+    -- filter: nil = every living NPC, string = exact model name, table = name patterns
+    C.ignored = setmetatable({}, { __mode = 'k' }) -- model -> os.clock() until which a stalled target is skipped
+    function C.liveMobs(filter)
+        local out, folder = {}, C.npcFolder()
+        if not folder then return out end
+        for _, d in ipairs(folder:GetDescendants()) do
+            if d:IsA('Humanoid') and d.Health > 0 and not (C.ignored[d.Parent] and C.ignored[d.Parent] > os.clock()) then
+                local model = d.Parent
+                local r = model and model:IsA('Model') and C.rootOf(model)
+                local okName = filter == nil
+                    or (type(filter) == 'string' and model.Name == filter)
+                    or (type(filter) == 'table' and Pure.matchesAny(model.Name, filter))
+                if r and okName then
+                    out[#out + 1] = { model = model, hum = d, name = model.Name, pos = C.toPos(r.Position) }
+                end
+            end
+        end
+        return out
+    end
+
+    -- StreamingEnabled is on in this game (dump): the client only holds the NPCs near the character, so no script can list
+    -- every mob on the map at once. This remembers where each mob name was last seen (40-stud cells), so a farm can
+    -- travel back to those spots and ask the engine to stream the area in (Player:RequestStreamAroundAsync, same call the
+    -- game's own StreamingObjectsModule makes).
+    C.mobMemory = {} -- name -> { [cellKey] = { x, y, z, seen = os.clock() } }
+    local memoryNext = 0
+    function C.rememberMobs()
+        local now = os.clock()
+        if now < memoryNext then return end
+        memoryNext = now + 1.5
+        for _, m in ipairs(C.liveMobs(nil)) do
+            local bucket = C.mobMemory[m.name]
+            if not bucket then bucket = {} C.mobMemory[m.name] = bucket end
+            local key = math.floor(m.pos.x / 40) .. ':' .. math.floor(m.pos.z / 40)
+            local n = 0
+            for _ in pairs(bucket) do n = n + 1 end
+            if bucket[key] or n < 120 then bucket[key] = { x = m.pos.x, y = m.pos.y, z = m.pos.z, seen = now } end
+        end
+    end
+    -- remembered spots for a filter (nil = any name), nearest first, skipping spots in `skip` (key -> until time)
+    function C.rememberedSpots(filter, from, skip, maxRange)
+        local out, now = {}, os.clock()
+        for name, bucket in pairs(C.mobMemory) do
+            local okName = filter == nil
+                or (type(filter) == 'string' and name == filter)
+                or (type(filter) == 'table' and Pure.matchesAny(name, filter))
+            if okName then
+                for key, p in pairs(bucket) do
+                    if not (skip and (skip[name .. key] or 0) > now) then
+                        local d = Pure.dist(p, from)
+                        if not maxRange or maxRange <= 0 or d <= maxRange then
+                            out[#out + 1] = { name = name, key = name .. key, pos = { x = p.x, y = p.y, z = p.z }, dist = d }
+                        end
+                    end
+                end
+            end
+        end
+        table.sort(out, function(a, b) return a.dist < b.dist end)
+        return out
+    end
+    function C.streamAround(pos, timeout)
+        pcall(function() LP:RequestStreamAroundAsync(Vector3.new(pos.x, pos.y, pos.z), timeout or 4) end)
+    end
+
+    function C.bossFolder()
+        local node = RS
+        for _, n in ipairs(CFG.BOSS_FOLDER) do node = node and node:FindFirstChild(n) end
+        return node
+    end
+
+    -- same filter as the visuals boss tracker (BossHPs L1135 in the game)
+    function C.liveBosses()
+        local out, npcs = {}, C.npcFolder()
+        local folder = C.bossFolder()
+        for _, ov in ipairs(folder and folder:GetChildren() or {}) do
+            local hum = ov:IsA('ObjectValue') and ov.Value
+            local model = hum and hum.Parent
+            if hum and model and model.Parent == npcs and hum:GetAttribute('notNPC') == nil
+                and model:GetAttribute('BossHPInactive') ~= true and hum.Health > 0 then
+                local r = C.rootOf(model)
+                if r then out[#out + 1] = { model = model, hum = hum, name = model.Name, pos = C.toPos(r.Position) } end
+            end
+        end
+        return out
+    end
+
+    -- Only targets at your height. Log of the Law raid: the raid enemies stand on a platform at Y ~290 while Scientists of the island
+    -- Factory stand at Y ~67; the nearest one by 3D distance was 220 studs below the platform, unreachable, and the farm stalled on it.
+    -- GPOTargetBand = largest height difference accepted (0 = any). Returns the filtered list.
+    function C.bandFilter(list)
+        local band = optv('GPOTargetBand', 80)
+        local hrp = C.root()
+        if band <= 0 or not hrp then return list end
+        local out = {}
+        for _, m in ipairs(list) do
+            if math.abs(m.pos.y - hrp.Position.Y) <= band then out[#out + 1] = m end
+        end
+        return out
+    end
+    function C.nearestOf(list)
+        local hrp = C.root()
+        if not hrp then return nil end
+        return (Pure.nearest(list, C.toPos(hrp.Position)))
+    end
+
+    function C.playerNearby(radius)
+        if not radius or radius <= 0 then return false end
+        local hrp = C.root()
+        if not hrp then return false end
+        for _, p in ipairs(Players:GetPlayers()) do
+            local c = p ~= LP and p.Character
+            local r = c and c:FindFirstChild('HumanoidRootPart')
+            if r and (r.Position - hrp.Position).Magnitude <= radius then return true end
+        end
+        return false
+    end
+
+    -- one pause rule for every farm. kind 'boss' may ignore players (crowded boss spots).
+    function C.pauseReason(kind)
+        if C.raid and C.raid.returning then return 'returning to the raid' end
+        if C.raid and C.raid.retreating then return 'raid retreat (low HP)' end
+        local hum = C.humanoid()
+        if not hum or hum.Health <= 0 then return 'dead / no character' end
+        local f = Pure.healthFraction(hum.Health, hum.MaxHealth)
+        if f and f * 100 < optv('GPOMinHealth', 40) then return 'health below limit' end
+        if not (kind == 'boss' and tog('GPOBossIgnorePlayers', true)) and C.playerNearby(optv('GPOPlayerRadius', 45)) then
+            return 'player nearby'
+        end
+        return nil
+    end
+
+    -- ---------- loop counter box ----------
+    local counter = { n = 0, label = 'Loops', gui = nil, text = nil }
+    local function counterParent()
+        if type(gethui) == 'function' then
+            local ok, h = pcall(gethui)
+            if ok and h then return h end
+        end
+        return game:GetService('CoreGui')
+    end
+    local function refreshCounter()
+        if counter.text then counter.text.Text = Pure.counterText(counter.label, counter.n) end
+    end
+    function C.showCounter(on)
+        if on and not counter.gui then
+            local gui = Instance.new('ScreenGui')
+            gui.Name = 'GALoopCounter'
+            gui.ResetOnSpawn = false
+            local t = Instance.new('TextLabel')
+            t.Size = UDim2.new(0, 190, 0, 30)
+            t.Position = UDim2.new(0.5, -95, 0, 8)
+            t.BackgroundColor3 = Color3.fromRGB(25, 20, 35)
+            t.BackgroundTransparency = 0.25
+            t.TextColor3 = Color3.fromRGB(255, 160, 220)
+            t.Font = Enum.Font.GothamBold
+            t.TextSize = 16
+            t.Parent = gui
+            gui.Parent = counterParent()
+            counter.gui, counter.text = gui, t
+            refreshCounter()
+        elseif not on and counter.gui then
+            pcall(function() counter.gui:Destroy() end)
+            counter.gui, counter.text = nil, nil
+        end
+    end
+    function C.bump(label)
+        counter.n = counter.n + 1
+        counter.label = label or counter.label
+        refreshCounter()
+    end
+    function C.resetCounter() counter.n = 0 refreshCounter() end
+    C.onCleanup(function() C.showCounter(false) end)
+
+    -- ---------- skills (any style) ----------
+    -- Names come from PlayerGui.Keys.Frame, which KeySetup fills for the equipped style / tool.
+    function C.skillNames()
+        local out, seen = {}, {}
+        local gui = LP:FindFirstChild('PlayerGui')
+        local keys = gui and gui:FindFirstChild(CFG.KEYS_GUI)
+        local frame = keys and keys:FindFirstChild('Frame')
+        for _, b in ipairs(frame and frame:GetChildren() or {}) do
+            if b:GetAttribute('buttonKey') ~= nil and not seen[b.Name] then
+                seen[b.Name] = true
+                out[#out + 1] = b.Name
+            end
+        end
+        table.sort(out)
+        if #out == 0 then
+            for _, n in ipairs(CFG.DEFAULT_SKILLS) do out[#out + 1] = n end -- Cyborg names, until the Keys GUI exists
+        end
+        return out
+    end
+
+    local SkillsModule
+    pcall(function() SkillsModule = require(RS.Modules.Skills) end)
+    local readyAt = {}
+
+    local function skillCooldown(name)
+        local ok, m = pcall(function() return SkillsModule and SkillsModule.GetM(name) end)
+        if ok and type(m) == 'table' and type(m.cd) == 'number' then return m.cd end
+        return CFG.DIRECT[name] and CFG.DIRECT[name].cd or 12
+    end
+
+    local function skillKey(name)
+        local gui = LP:FindFirstChild('PlayerGui')
+        gui = gui and gui:FindFirstChild(CFG.KEYS_GUI)
+        local frame = gui and gui:FindFirstChild('Frame')
+        local btn = frame and frame:FindFirstChild(name)
+        local key = btn and Pure.parseKeyAttr(btn:GetAttribute('buttonKey'))
+        return key or (CFG.DIRECT[name] and CFG.DIRECT[name].fallbackKey)
+    end
+
+    local function chosenSkills()
+        local out, pick = {}, Options.GPOSkills and Options.GPOSkills.Value
+        if type(pick) ~= 'table' then pick = {} end
+        for _, n in ipairs(C.skillNames()) do
+            if pick[n] then out[#out + 1] = n end
+        end
+        -- Log of a Skills-only farm: skills=[] for the whole run, so Missile Shower never cast. Linoria multi-dropdowns can ignore a
+        -- dictionary Default, which leaves nothing ticked. Nothing ticked now means Missile Shower (if the style has it).
+        if #out == 0 then
+            for _, n in ipairs(C.skillNames()) do
+                if n == 'Missle Shower' then out[1] = n end
+            end
+            if #out == 0 and CFG.DIRECT['Missle Shower'] then out[1] = 'Missle Shower' end
+            if not C.warnedNoSkill then C.warnedNoSkill = true C.log('no skill ticked in Combat > Skills: using Missile Shower') end
+        end
+        -- longest cooldown first: a short-cooldown skill (Laser Pulsar) must not starve Missile Shower
+        local idx = {}
+        for i, n in ipairs(out) do idx[n] = i end
+        table.sort(out, function(a, b)
+            local ca = CFG.DIRECT[a] and CFG.DIRECT[a].cd or 0
+            local cb = CFG.DIRECT[b] and CFG.DIRECT[b].cd or 0
+            if ca ~= cb then return ca > cb end
+            return idx[a] < idx[b]
+        end)
+        return out
+    end
+
+    C.chosenSkills = chosenSkills
+
+    -- Direct skills aim with inst:GetMouseCFrame() (it returns _G.MouseCF, the real mouse). While one runs we put an
+    -- instance-level GetMouseCFrame on the Cyborg object that answers with the target, so the real mouse never moves.
+    -- Removing the field gives the class method back.
+    -- Cyborg.lua facts (dump): MissleShower sends AimStream.send(u39, GetMouseCFrame().Position) every 0.09 s while X is
+    -- held. LaserPulsar sends GetMouseCFrame() once at the start, and on release FireServer(PrimaryPart.CFrame), so the
+    -- laser goes where the CHARACTER faces: while it charges we turn the character to the target every frame.
+    local aimDepth, aimTarget, aimFace = 0, nil, false
+    local function aimOverride(inst, targetFn, face)
+        aimDepth = aimDepth + 1
+        aimTarget, aimFace = targetFn, face
+        local okSet = pcall(rawset, inst, 'GetMouseCFrame', function(self)
+            local p = aimTarget and aimTarget()
+            if p and Pure.validPos(p) then
+                if aimFace then
+                    local hrp = C.root()
+                    if hrp then return CFrame.lookAt(hrp.Position, C.toV3(p)) end
+                end
+                return CFrame.new(C.toV3(p))
+            end
+            return GG.MouseCF
+        end)
+        if not okSet then C.notify('Could not aim the skill without the mouse (object is locked); it will follow your mouse.') end
+        C.log('aim override ' .. (okSet and 'installed' or 'FAILED (locked object)'))
+        return function()
+            aimDepth = math.max(0, aimDepth - 1)
+            if aimDepth == 0 then pcall(rawset, inst, 'GetMouseCFrame', nil) aimTarget = nil end
+        end
+    end
+    C.moveHoldUntil = 0 -- fights keep their hands off the character until then (the lift is a BodyVelocity)
+    C.skillBusyUntil = 0 -- one held skill at a time: a second cast on top of a running one gets refused by the game
+
+    -- Held skills: Cyborg's ChargeSkill runs SkillCallbacks.MobileBase._PCDefault as its activation handler (the name is
+    -- "_PC" .. (PCInputType or "Default"), looked up on the skill object). _PCDefault asks UserInputService:IsKeyDown(Key)
+    -- every RenderStepped and fires the release the moment it is false; the log showed it firing 0.5 s after the cast.
+    -- With no real key held the hold ended at once. An IsKeyDown hook did not stop it, so while we run a held skill
+    -- the object gets its own no-op _PCDefault / _ControllerDefault: nothing polls the key, and the hold lasts until
+    -- we release it (FireInput) or the skill's own EndFunction ends it. No real key or mouse is used.
+    local function disableKeyPoll(inst)
+        local names = {}
+        for _, nm in ipairs({ '_PCDefault', '_ControllerDefault' }) do
+            if pcall(rawset, inst, nm, function() end) then names[#names + 1] = nm end
+        end
+        return names
+    end
+    local function restoreKeyPoll(inst, names)
+        for _, nm in ipairs(names) do pcall(rawset, inst, nm, nil) end
+    end
+    C.inFight = 0 -- os.clock() of the last fight frame; skills keep the character up only when no fight is placing it
+
+    -- Log finding: every refused Missile Shower and every Laser Pulsar that fired with no charge had
+    -- marker "Cyborg" MISSING (no character child named Cyborg); every good cast had it. The skills' EndFunction
+    -- ends at once without it (Character:FindFirstChild(script.Name) == nil), and the server refused Missile Shower.
+    -- So the Cyborg style tool has to be in hand before a direct skill starts.
+    function C.ensureStyleTool()
+        local char, hum = C.character(), C.humanoid()
+        if not char or not hum then return false, 'no character' end
+        if char:FindFirstChild(CFG.STYLE) then return true end
+        local bp = LP:FindFirstChildOfClass('Backpack')
+        local tool = bp and bp:FindFirstChild(CFG.STYLE)
+        if not tool then
+            for _, t in ipairs(bp and bp:GetChildren() or {}) do
+                if t:IsA('Tool') and t.Name:lower():find(CFG.STYLE:lower(), 1, true) then tool = t break end
+            end
+        end
+        if not tool then return false, 'no tool named ' .. CFG.STYLE .. ' in the backpack (is the style tool unequipped elsewhere?)' end
+        C.log('equipping the ' .. tool.Name .. ' tool (the skills need it in hand)')
+        pcall(function() hum:EquipTool(tool) end)
+        for _ = 1, 8 do
+            task.wait(0.05)
+            if char:FindFirstChild(CFG.STYLE) then return true end
+        end
+        return false, 'equipping ' .. tool.Name .. ' did not put it in the character'
+    end
+
+    -- Starts one skill by name. true when it was started. targetFn (optional) returns the live target position.
+    local function startSkill(name, targetPos, targetFn)
+        local now = os.clock()
+        if type(GG.StamCheck) == 'function' then
+            local ok, enough = pcall(GG.StamCheck, name)
+            if ok and enough == false then readyAt[name] = now + 0.5 return false end
+        end
+        local def = CFG.DIRECT[name]
+        if def and def.cdFromRelease then
+            -- the hold ends the moment stamina hits 0 (game EndFunction), so wait for the bar to refill first
+            local v, mx = GPOMove.stamina()
+            if v and mx and v / mx >= 0.3 then C.stamWaitSince = nil end
+            if v and mx and v / mx < 0.3 then
+                C.stamWaitSince = C.stamWaitSince or now
+                readyAt[name] = now + 1
+                -- other skills yield to it for at most 6 s, so a bar that stays low can never lock every skill out
+                if now - C.stamWaitSince < 6 then C.stamWaitUntil = now + 1 end
+                if now - (C.stamWaitLogged or 0) > 4 then
+                    C.stamWaitLogged = now
+                    C.log(string.format('%s waits for stamina: %.0f / %.0f', name, v, mx))
+                end
+                return false
+            end
+        end
+        if targetPos and tog('GPOAimLock', true) then C.aimAt(targetPos) end
+        -- Direct path: Backpack.SkillCallbacks.Skills.<style> is the live object the game builds for your style.
+        -- Charge skills end when Input:Fire(Key) runs (the game fires it on key release), so fire it after the hold.
+        local SC = GPOInput.backpackModule('SkillCallbacks')
+        local inst = SC and SC.Skills and SC.Skills[CFG.STYLE]
+        if def and inst and def.method and type(inst[def.method]) == 'function' then
+            local okTool, whyTool = C.ensureStyleTool()
+            if not okTool then
+                C.log('cast of ' .. name .. ' skipped: ' .. tostring(whyTool))
+                readyAt[name] = os.clock() + 2
+                return false
+            end
+            local hold = def.holdOption and optv(def.holdOption, def.hold) or def.hold
+            local total = (def.lift or 0) + (def.windup or 0) + hold
+            readyAt[name] = now + 60 -- until the game's own call returns (it waits out the cooldown); set again below
+            if def.lift then C.moveHoldUntil = now + def.lift end
+            Guard.pulseBlockUntil = now + total + 0.6 -- Geppo fires cost stamina; the laser also ends at 0 stamina
+            if def.fallbackKey then C.skillBusyUntil = now + total + 1.5 end
+            local fn = targetFn or (targetPos and function() return targetPos end) or nil
+            local release = fn and aimOverride(inst, fn, def.face) or function() end
+            local finished, started, releasedAt = false, os.clock(), nil
+            local keyCode = def.fallbackKey and Enum.KeyCode[def.fallbackKey] or nil
+            local polled = {}
+            if keyCode then
+                polled = disableKeyPoll(inst)
+                C.log('hold ' .. def.fallbackKey .. ': key-held check disabled (' .. table.concat(polled, ', ') .. ')')
+            end
+            local char = C.character()
+            C.log(string.format('cast %s: hold %.1fs, window focused=%s, canuse=%s, marker "%s" %s, PB %s', name, total, tostring(GPOInput.active()), tostring(GG.canuse),
+                CFG.STYLE, (char and char:FindFirstChild(CFG.STYLE)) and 'present' or 'MISSING', (char and char:FindFirstChild('PB')) and 'present' or 'absent'))
+            -- ChargeSkill ends a hold at once when Settings.InstantCastSkills is on (Laser Pulsar does not ignore it)
+            local instant, instantWas = nil, nil
+            do
+                local st = RS:FindFirstChild('Stats' .. LP.Name)
+                local set = st and st:FindFirstChild('Settings')
+                instant = set and set:FindFirstChild('InstantCastSkills')
+                if instant then
+                    instantWas = instant.Value
+                    C.log('Settings.InstantCastSkills = ' .. tostring(instantWas))
+                    if instantWas == true and def.fallbackKey then pcall(function() instant.Value = false end) end
+                end
+            end
+            local blocker
+            pcall(function() blocker = require(RS.Modules.Client.GameplayInputBlocker) end)
+            local function isBlocked()
+                if not blocker or type(blocker.IsBlocked) ~= 'function' then return 'n/a' end
+                local okB, v = pcall(blocker.IsBlocked)
+                return okB and tostring(v) or 'error'
+            end
+            -- log who ends the hold: every FireInput on this object, with the caller
+            local origFire, ours = inst.FireInput, false
+            if def.fallbackKey and type(origFire) == 'function' then
+                pcall(rawset, inst, 'FireInput', function(self, ...)
+                    local k = ...
+                    if not ours then
+                        local tb = tostring(debug and debug.traceback and debug.traceback('', 2) or ''):gsub('\n', ' < ')
+                        C.log(string.format('  game FireInput(%s) blocked=%s after %.2fs from %s', tostring(k), isBlocked(), os.clock() - started, tb:sub(1, 220)))
+                    end
+                    return origFire(self, ...)
+                end)
+            end
+            task.spawn(function()
+                local ok, err = pcall(inst[def.method], inst, nil) -- returns when the skill is over
+                finished = true
+                restoreKeyPoll(inst, polled)
+                -- A refused call (server cooldown still running) returns within a second. Missile Shower's server cooldown
+                -- counted from the end of the hold in the log (success 27.4 s after the previous cast = 9 s hold + 19 s).
+                local took = os.clock() - started
+                if took < 1 then
+                    readyAt[name] = os.clock() + (def.cdFromRelease and 1.5 or 5)
+                elseif def.cdFromRelease then
+                    -- Log 3a69d8e3: the game's own call returns ~20 s after the cast started, and that is when the skill is ready
+                    -- again (you re-cast every 20.3 s by hand). The old release+19+2.5 wait cost ~10 s per cycle.
+                    readyAt[name] = os.clock() + 0.1
+                else
+                    readyAt[name] = os.clock() + 0.2
+                end
+                C.skillBusyUntil = math.min(C.skillBusyUntil, os.clock() + 0.3)
+                pcall(rawset, inst, 'FireInput', nil)
+                if instant and instantWas == true then pcall(function() instant.Value = true end) end
+                release()
+                C.log(string.format('%s returned after %.2fs (%s)%s', name, os.clock() - started, ok and 'ok' or 'ERROR',
+                    ok and '' or (': ' .. tostring(err))))
+                if os.clock() - started < (def.lift or 0) + 0.5 then C.log(name .. ' ended too early: the game refused or cancelled it') end
+            end)
+            if def.fallbackKey and type(inst.FireInput) == 'function' then
+                task.spawn(function()
+                    local t0, lost = os.clock(), nil
+                    local minHold = (def.lift or 0) + (def.windup or 0)
+                    local nextSample = t0 + 0.5
+                    local seenMarker = false
+                    -- hold until the time is up, the skill ended by itself, the target has been gone 0.6 s, or stop
+                    while os.clock() - t0 < total and not finished do
+                        if fn and os.clock() - t0 > minHold then
+                            if fn() then lost = nil else lost = lost or os.clock() if os.clock() - lost > 0.6 then C.log(name .. ': target lost, releasing') break end end
+                        end
+                        if def.endMarker then
+                            local cm = C.character()
+                            if cm and cm:FindFirstChild(def.endMarker) then seenMarker = true
+                            elseif seenMarker and os.clock() - t0 > minHold then
+                                C.log(string.format('%s: the game ended it itself after %.2fs (%s gone)', name, os.clock() - t0, def.endMarker))
+                                C.skillBusyUntil = math.min(C.skillBusyUntil, os.clock() + 0.3)
+                                Guard.pulseBlockUntil = math.min(Guard.pulseBlockUntil or 0, os.clock() + 0.3)
+                                break
+                            end
+                        end
+                        if os.clock() >= nextSample then
+                            nextSample = os.clock() + 0.5
+                            local c2 = C.character()
+                            local r2, h2 = C.root(), C.humanoid()
+                            local fl = r2 and GPOSafe.floorY(C.toPos(r2.Position))
+                            C.log(string.format('  %s holding %.1fs: canuse=%s marker=%s PB=%s Y=%s aboveFloor=%s state=%s anchored=%s', name, os.clock() - t0, tostring(GG.canuse),
+                                (c2 and c2:FindFirstChild(CFG.STYLE)) and 'yes' or 'NO', (c2 and c2:FindFirstChild('PB')) and 'YES' or 'no',
+                                r2 and string.format('%.1f', r2.Position.Y) or '?', (r2 and fl) and string.format('%.1f', r2.Position.Y - fl) or '?',
+                                h2 and tostring(h2:GetState()) or '?', r2 and tostring(r2.Anchored) or '?'))
+                        end
+                        task.wait(0.05)
+                    end
+                    C.log(string.format('%s: releasing %s after %.2fs (finished=%s)', name, def.fallbackKey, os.clock() - t0, tostring(finished)))
+                    ours = true
+                    releasedAt = os.clock()
+                    pcall(inst.FireInput, inst, Enum.KeyCode[def.fallbackKey])
+                    ours = false
+                    task.wait(0.4)
+                    if not finished then
+                        -- FireInput does nothing while GameplayInputBlocker is blocking; fire the signal itself
+                        C.log(name .. ': still running 0.4s after release (blocked=' .. isBlocked() .. '); firing Input directly')
+                        pcall(function() inst.Input:Fire(Enum.KeyCode[def.fallbackKey]) end)
+                    end
+                end)
+            end
+            -- ChargeSkill ends the hold at once when the Roblox window is not focused (its upvalue u3, set by
+            -- WindowFocused / WindowFocusReleased). Hold that one boolean upvalue at true while the skill runs.
+            if def.fallbackKey and type(inst.ChargeSkill) == 'function' then
+                local getups = getupvalues or (debug and debug.getupvalues)
+                local setup = setupvalue or (debug and debug.setupvalue)
+                if type(getups) == 'function' and type(setup) == 'function' then
+                    local okU, ups = pcall(getups, inst.ChargeSkill)
+                    local idx, count = nil, 0
+                    if okU and type(ups) == 'table' then
+                        for i, v in pairs(ups) do if type(v) == 'boolean' then idx, count = i, count + 1 end end
+                    end
+                    if count == 1 then
+                        C.log('focus fix: forcing ChargeSkill upvalue #' .. tostring(idx) .. ' true while ' .. name .. ' runs')
+                        task.spawn(function()
+                            while not finished and os.clock() - started < total + 1 do
+                                pcall(setup, inst.ChargeSkill, idx, true)
+                                RunService.Heartbeat:Wait()
+                            end
+                        end)
+                    else
+                        C.log('focus fix unavailable: ' .. tostring(count) .. ' boolean upvalues in ChargeSkill (expected 1)')
+                    end
+                else
+                    C.log('focus fix unavailable: this executor has no getupvalues / setupvalue')
+                end
+            end
+            -- Stay in the air while the skill runs: the lift (or the hover we were in) is not undone by gravity.
+            -- Skipped while a fight is placing the character itself.
+            if def.fallbackKey and tog('GPOSkillHover', true) then
+                task.spawn(function()
+                    task.wait(def.lift or 0)
+                    if finished then return end -- refused by the server: nothing to hold
+                    local hrp0 = C.root()
+                    local y0 = hrp0 and hrp0.Position.Y
+                    C.log(y0 and string.format('skill hover: holding Y=%.1f', y0) or 'skill hover: no character')
+                    while y0 and not finished and os.clock() - started < total + 0.8 do
+                        local hrp = C.root()
+                        if hrp and os.clock() - C.inFight > 0.25 then
+                            local v = hrp.AssemblyLinearVelocity
+                            hrp.AssemblyLinearVelocity = Vector3.new(v.X, 0, v.Z)
+                            if hrp.Position.Y < y0 - 0.5 then
+                                hrp.CFrame = hrp.CFrame + Vector3.new(0, y0 - hrp.Position.Y, 0)
+                            end
+                        end
+                        RunService.Heartbeat:Wait()
+                    end
+                    -- the game ends its platform-stand when the skill ends: come down at a steady pace to 8 above the
+                    -- floor instead of falling the whole way (no fight placing us)
+                    local t1 = os.clock()
+                    while y0 and os.clock() - t1 < 4 and os.clock() - C.inFight > 0.25 do
+                        local hrp = C.root()
+                        if not hrp then break end
+                        local fl = GPOSafe.floorY(C.toPos(hrp.Position))
+                        if not fl or hrp.Position.Y - fl <= 8 then break end
+                        local v = hrp.AssemblyLinearVelocity
+                        hrp.AssemblyLinearVelocity = Vector3.new(v.X, -30, v.Z)
+                        RunService.Heartbeat:Wait()
+                    end
+                end)
+            end
+            if def.face and fn then -- keep the character turned to the target while the laser charges
+                task.spawn(function()
+                    local t0 = os.clock()
+                    while os.clock() - t0 < total + 0.6 and not finished do
+                        local p, hrp = fn(), C.root()
+                        if p and hrp then
+                            GG.FaceMouse = false -- the game turns you to the real mouse while this is true
+                            local here = hrp.Position
+                            local at = C.toV3(p)
+                            C.faceTarget, C.faceUntil = p, os.clock() + 0.2
+                            if (at - here).Magnitude > 1 then hrp.CFrame = CFrame.lookAt(here, at) end
+                        end
+                        RunService.Heartbeat:Wait()
+                    end
+                    C.faceTarget = nil
+                end)
+            end
+            return true
+        end
+        return nil -- no direct callback: caller falls back to the bound key
+    end
+
+    -- start one named skill now (Self Repair for the raid retreat). false when it is cooling down or the game says no.
+    function C.castByName(name)
+        if os.clock() < C.skillBusyUntil then return false end
+        if (readyAt[name] or 0) > os.clock() then return false end
+        if type(GG.canuse) == 'boolean' and GG.canuse == false then return false end
+        return startSkill(name) == true
+    end
+
+    -- true when a skill was started. The game's own stamina / cooldown / canuse checks stay in charge.
+    function C.castNextSkill(targetPos, targetFn)
+        if os.clock() < C.skillBusyUntil then C.castWhy = 'a skill is already running' return false end
+        if os.clock() < (C.stamWaitUntil or 0) then C.castWhy = 'waiting for stamina' return false end
+        if type(GG.canuse) == 'boolean' and GG.canuse == false then C.castWhy = 'canuse is false' return false end
+        local now = os.clock()
+        local chosen = chosenSkills()
+        local name = Pure.nextReady(chosen, readyAt, now)
+        if not name then
+            if #chosen == 0 then C.castWhy = 'no skill ticked in Combat > Skills'
+            else
+                local soon = math.huge
+                for _, n in ipairs(chosen) do soon = math.min(soon, (readyAt[n] or 0) - now) end
+                C.castWhy = string.format('all ticked skills on cooldown (next in %.1fs)', soon)
+            end
+            return false
+        end
+        local started = startSkill(name, targetPos, targetFn)
+        C.castWhy = started and ('started ' .. name) or ('startSkill refused ' .. name)
+        if started ~= nil then return started end
+        local def = CFG.DIRECT[name]
+        local key = skillKey(name)
+        if not key or not GPOInput.active() then
+            readyAt[name] = now + 5 -- no callbacks object and no usable key; retry later
+            return false
+        end
+        readyAt[name] = now + skillCooldown(name) + 0.5
+        GPOInput.key(key, def and def.hold or 0.06)
+        return true
+    end
+
+    -- Aim for a held skill (Missile Shower). It follows the current target; when that one dies it moves on to the next
+    -- live one by itself, so the hold is not released and the next cast does not wait out the cooldown. For mob farms it
+    -- aims at the middle of the densest group of same-name mobs (Missile Shower rains on an area; its splash radius is not
+    -- in the dump, so the group radius is a setting). nextList (optional) returns the live targets that may follow.
+    function C.makeAimFn(target, kind, nextList)
+        local cur = target
+        local cache, cacheAt = nil, 0
+        return function()
+            local now = os.clock()
+            local hrp = C.root()
+            if not (cur and cur.model.Parent and cur.hum.Health > 0 and C.rootOf(cur.model)) then
+                cur = nil
+                if not tog('GPOChainTargets', true) or not hrp then return nil end
+                local list = nextList and nextList() or C.liveMobs(target.name)
+                local here = C.toPos(hrp.Position)
+                local range = optv('GPOChainRange', 120)
+                local near = {}
+                for _, m in ipairs(list) do
+                    if Pure.dist(m.pos, here) <= range then near[#near + 1] = m end
+                end
+                cur = Pure.nearest(near, here)
+                if not cur then return nil end
+                C.log('aim moved on to ' .. cur.name)
+                cache = nil
+            end
+            local r = C.rootOf(cur.model)
+            if not r then return nil end
+            local pos = C.toPos(r.Position)
+            if kind == 'mob' and tog('GPOClusterAim', true) then
+                if not cache or now - cacheAt > 0.4 then
+                    cacheAt = now
+                    local pts = {}
+                    for _, m in ipairs(C.liveMobs(cur.name)) do
+                        if hrp and Pure.dist(m.pos, C.toPos(hrp.Position)) <= optv('GPOChainRange', 120) then pts[#pts + 1] = m.pos end
+                    end
+                    local c, n = Pure.clusterCenter(pts, optv('GPOClusterRadius', 14), pos)
+                    cache = c and { pos = c, n = n } or { pos = pos, n = 1 }
+                end
+                return cache.pos
+            end
+            return pos
+        end
+    end
+
+    -- ---------- one fight routine for every farm ----------
+    -- kind: 'mob' or 'boss' picks the position settings from General Settings > Place.
+    function C.fightOptions(kind, extra)
+        local boss = kind == 'boss'
+        local mode = optv('GPOAttack', 'Skills')
+        local hover = boss and optv('GPOBossHeight', 35) or optv('GPOMobHeight', 30)
+        -- server log: "Greater Flight Strike ... Distance from Floor: >15" came after a few seconds of hovering above ~15 studs
+        -- with the Velocity mover. Only the Cyborg Flight mover is allowed past the cap until a hover trial says otherwise.
+        if tog('GPOCapHover', true) and GPOMove.mode() ~= 'flight' then hover = math.min(hover, optv('GPOHoverCap', 18)) end
+        local o = {
+            kind = kind,
+            style = boss and optv('GPOBossStyle', 'Above') or optv('GPOMobStyle', 'Above'),
+            dist = boss and optv('GPOBossDist', 14) or optv('GPOMobDist', 4),
+            height = hover,
+            strike = optv('GPOStrikeHeight', 6),
+            orbitSpeed = optv('GPOOrbitSpeed', 1.2),
+            m1 = mode ~= 'Skills', skills = mode ~= 'M1', m1Range = 14,
+            aim = tog('GPOAimLock', true),
+        }
+        -- stay high between attacks: only where it is switched on, and only when M1 is part of the attack
+        o.dive = o.m1 and tog('GPOStayHigh', true) and (boss and tog('GPOHighBosses', true) or (not boss and tog('GPOHighMobs', true)))
+        for k, v in pairs(extra or {}) do o[k] = v end
+        return o
+    end
+
+    -- target = { model, hum, name }. Returns true when the target died.
+    function C.fight(target, alive, o)
+        local fighting = true
+        local function on() return fighting and alive() end
+        local function tpos()
+            local r = C.rootOf(target.model)
+            return r and C.toPos(r.Position)
+        end
+        local strikeUntil = 0 -- while this is in the future the fight height is the strike height
+        if o.m1 then
+            task.spawn(function()
+              local okLoop, errLoop = pcall(function()
+                while on() do
+                    local tp, hrp = tpos(), C.root()
+                    if tp and hrp and C.equipWeapon(true) then
+                        local here = C.toPos(hrp.Position)
+                        local near = Pure.dist(tp, here) <= o.m1Range
+                        local flat = math.sqrt((tp.x - here.x) ^ 2 + (tp.z - here.z) ^ 2)
+                        if GPOInput.m1Ready() and flat <= o.m1Range then strikeUntil = os.clock() + 0.5 end
+                        if near then
+                            if o.aim then C.aimAt(tp) end
+                            local fired, why = GPOInput.click()
+                            if (why or '') ~= C.m1.last then C.log('M1: ' .. tostring(why)) end
+                            C.m1.last = why or ''
+                            if fired then C.m1.fired = C.m1.fired + 1 end
+                        else
+                            if C.m1.last ~= 'target out of M1 range' then C.log('M1: target out of range') end
+                            C.m1.last = 'target out of M1 range'
+                        end
+                    else
+                        if C.m1.last ~= 'no tool in hand' then C.log('M1: no tool in hand') end
+                        C.m1.last = 'no tool in hand'
+                    end
+                    task.wait(0.06 + math.random() * 0.04)
+                end
+              end)
+              if not okLoop then C.log('M1 loop error: ' .. tostring(errLoop)) end
+            end)
+        end
+        local aimFn
+        if o.skills then
+            task.spawn(function()
+                local okLoop, errLoop = pcall(function()
+                    while on() do
+                        local tp = tpos()
+                        if tp and C.equipWeapon() then
+                            aimFn = aimFn or C.makeAimFn(target, o.kind, o.nextList)
+                            C.castNextSkill(tp, aimFn)
+                        elseif not tp then C.castWhy = 'target has no root part' else C.castWhy = 'equipWeapon failed' end
+                        task.wait(0.25)
+                    end
+                end)
+                if not okLoop then C.log('skills loop error: ' .. tostring(errLoop)) end
+            end)
+        end
+        local angle, killed, navCool = 0, false, 0
+        local roomAt, roomClear, lineAt, lineBlocked = 0, 60, 0, false
+        local hpMark, hpAt = target.hum.Health, os.clock()
+        local fightT0 = os.clock()
+        do
+            local r0 = C.rootOf(target.model)
+            local p0 = r0 and C.toPos(r0.Position)
+            C.log(string.format('fight start: %s hp %s/%s at %s | kind=%s style=%s dist=%s height=%s m1=%s skills=%s dive=%s', target.name,
+                tostring(target.hum.Health), tostring(target.hum.MaxHealth), p0 and string.format('%.0f %.0f %.0f', p0.x, p0.y, p0.z) or '?',
+                tostring(o.kind), tostring(o.style), tostring(o.dist), tostring(o.height), tostring(o.m1), tostring(o.skills), tostring(o.dive)))
+        end
+        while alive() do
+            if not target.model.Parent or target.hum.Health <= 0 then killed = true break end
+            local reason = C.pauseReason(o.kind)
+            if reason then C.setStatus('paused: ' .. reason) task.wait(0.5) break end
+            -- stall: no damage landed for 25 s (other floor, unreachable, invulnerable until something else dies): skip it for 45 s
+            if target.hum.Health < hpMark - 0.5 then hpMark, hpAt = target.hum.Health, os.clock()
+            elseif os.clock() - hpAt > 25 then
+                C.ignored[target.model] = os.clock() + 45
+                C.log(string.format('fight stalled: %s took no damage for 25 s, skipping it for 45 s', target.name))
+                break
+            end
+            while os.clock() < C.moveHoldUntil and alive() do task.wait() end -- the skill's own lift is running
+            C.inFight = os.clock()
+            local hrp, tr = C.root(), C.rootOf(target.model)
+            if not hrp or not tr then break end
+            local dt = RunService.Heartbeat:Wait()
+            local tp = C.toPos(tr.Position)
+            angle = angle + o.orbitSpeed * dt
+            local look = tr.CFrame.LookVector
+            local h = Pure.fightHeight(o.dive, os.clock() < strikeUntil, o.height, o.strike)
+            if os.clock() >= roomAt then
+                roomAt = os.clock() + 0.5
+                roomClear = C.headroom(tp)
+            end
+            h = math.min(h, math.max(3, roomClear - 4)) -- never aim into the ceiling (second floor) above the target
+            local goal = Pure.fightGoal(o.style, tp, { x = look.X, z = look.Z }, C.toPos(hrp.Position), o.dist, h, angle)
+            local hereP = C.toPos(hrp.Position)
+            C.fightTarget, C.fightGoal, C.fightAt = target, goal, os.clock()
+            local routed = false
+            if tog('GPOSmartPath', true) and os.clock() >= navCool then
+                if os.clock() >= lineAt then
+                    lineAt = os.clock() + 0.35
+                    lineBlocked = Pure.dist(hereP, goal) > 6 and not C.lineClear(hereP, goal, 2.5)
+                end
+            else
+                lineBlocked = false
+            end
+            if lineBlocked then
+                routed = true
+                lineBlocked = false
+                C.setStatus('routing around obstacles to ' .. target.name)
+                local okNav = C.navigate(goal, function() return alive() and target.model.Parent ~= nil and target.hum.Health > 0 end, 25)
+                navCool = os.clock() + (okNav and 0 or 3) -- a failed route: fly the straight approach for 3 s, then try again
+            end
+            if not routed then
+                local nextPos = GPOSafe.step(hereP, goal, optv('GPOSpeed', 44), dt)
+                C.placeAt(nextPos, { x = tp.x, y = nextPos.y, z = tp.z })
+            end
+            local pct = Pure.pct(target.hum.Health, target.hum.MaxHealth)
+            C.setStatus((o.label or 'fighting ') .. target.name .. (pct and (' ' .. pct .. '%') or ''))
+        end
+        fighting = false
+        C.log(string.format('fight end: %s killed=%s after %.1fs', target.name, tostring(killed), os.clock() - fightT0))
+        return killed
+    end
+
+    -- ---------- toggles, jobs, panic ----------
+    -- toggle that is tracked by Panic stop (and gets a keybind)
+    function C.T(group, id, text, default, tip)
+        local t = group:AddToggle(id, { Text = text, Default = default or false, Tooltip = tip })
+        C.toggleIds[#C.toggleIds + 1] = id
+        return t
+    end
+
+    -- A job runs body(alive) while its toggle is on. Movement-owning jobs are exclusive: starting one
+    -- switches the others off.
+    function C.job(id, body, exclusive)
+        C.jobs[id] = 0
+        if exclusive then C.exclusive[#C.exclusive + 1] = id end
+        Toggles[id]:OnChanged(function()
+            C.jobs[id] = C.jobs[id] + 1
+            local mine = C.jobs[id]
+            C.log('job ' .. id .. (Toggles[id].Value and ' ON' or ' OFF'))
+            if Toggles[id].Value then
+                if exclusive then
+                    for _, other in ipairs(C.exclusive) do
+                        if other ~= id and Toggles[other] and Toggles[other].Value then Toggles[other]:SetValue(false) end
+                    end
+                end
+                task.spawn(function()
+                    body(function() return C.jobs[id] == mine and Toggles[id].Value end)
+                    if C.jobs[id] == mine then C.setStatus('idle') end
+                end)
+            end
+        end)
+    end
+
+    C.travelGen = 0
+    function C.stopAll()
+        C.travelGen = C.travelGen + 1
+        for _, id in ipairs(C.toggleIds) do
+            if Toggles[id] and Toggles[id].Value then Toggles[id]:SetValue(false) end
+        end
+        if Toggles.GPOHitbox and Toggles.GPOHitbox.Value then Toggles.GPOHitbox:SetValue(false) end
+        GPOInput.releaseAll()
+        C.setStatus('stopped')
+    end
+    function C.panicStop() C.stopAll() end
+
+    -- status label: what the farm says, plus what the mover is doing
+    do
+        local fgNext = 0
+        C.onHeartbeat(function()
+            if not C.Toggles.GPOFallGuard or not C.Toggles.GPOFallGuard.Value then return end
+            local char, hum, hrp = C.character(), C.humanoid(), C.root()
+            if not char or not hum or not hrp or hum.Health <= 0 then return end
+            local v = hrp.AssemblyLinearVelocity
+            if v.Y > -45 then return end
+            -- the log showed the guard braking our own deliberate descent (-80 studs/s travel, skill lift): only unplanned falls count
+            if GPOMove.velocityOwned() or os.clock() < C.skillBusyUntil or GPOMove.flying() or (GPOMove.flightActive and GPOMove.flightActive()) then return end
+            if C.noclipOn then return end
+            local floor = GPOSafe.floorY(C.toPos(hrp.Position))
+            local h = floor and hrp.Position.Y - floor
+            if not h or h < 10 then return end
+            hrp.AssemblyLinearVelocity = Vector3.new(v.X, -20, v.Z)
+            GPOMove.pulse(Vector3.new(0, -1, 0))
+            local now = os.clock()
+            if now >= fgNext then
+                fgNext = now + 2
+                C.log(string.format('fall guard: braked %.0f studs/s at %.0f studs above the floor (state %s)', v.Y, h, tostring(hum:GetState())))
+            end
+        end)
+    end
+
+    -- Log e480f02a: after a fight the character stayed ~36 studs above the floor (the Missile Shower lift) and, standing still,
+    -- fired no Geppo, so "Greater Flight Strike ... Distance from Floor: >15" came every ~2.5 s. Two answers:
+    --  * idle landing: when nothing is moving or fighting, sink at 25 studs/s to 7 above the floor;
+    --  * air fire: above 13 studs, keep firing the real Geppo / Sky Walk skill remote (the same call the movers use).
+    do
+        C.onHeartbeat(function(dt)
+            if C.unloaded or not C.Toggles.GPOIdleLand or not C.Toggles.GPOIdleLand.Value then return end
+            local char, hum, hrp = C.character(), C.humanoid(), C.root()
+            if not char or not hum or not hrp or hum.Health <= 0 then return end
+            local now = os.clock()
+            local floor = GPOSafe.floorY(C.toPos(hrp.Position))
+            local h = floor and hrp.Position.Y - floor
+            if not h or h <= 13 then return end
+            if C.noclipOn or GPOMove.flying() or (GPOMove.flightActive and GPOMove.flightActive()) then return end
+            GPOMove.pulse() -- rate-limited and stamina-gated inside; blocked while a charge skill runs
+            local idle = now - (C.inFight or -1e9) > 1.5 and now >= C.skillBusyUntil and not GPOMove.velocityOwned()
+                and now - (C.navAt or -1e9) > 0.6 and now - (C.fightAt or -1e9) > 1.5
+            if idle then
+                local drop = math.min(25 * dt, h - 7)
+                if drop > 0 then hrp.CFrame = hrp.CFrame - Vector3.new(0, drop, 0) hrp.AssemblyLinearVelocity = Vector3.zero end
+                if now - (C.idleLandLogged or -1e9) > 4 then
+                    C.idleLandLogged = now
+                    C.log(string.format('idle landing: %.0f studs above the floor, sinking to 7', h))
+                end
+            end
+        end)
+    end
+
+    do
+        local okIdle, conn = pcall(function()
+            return LP.Idled:Connect(function()
+                if not C.Toggles.GPOAntiAFK or not C.Toggles.GPOAntiAFK.Value then return end
+                pcall(function()
+                    local VU = game:GetService('VirtualUser')
+                    VU:CaptureController()
+                    VU:ClickButton2(Vector2.new(0, 0))
+                end)
+                C.log('anti-AFK: answered the idle event')
+            end)
+        end)
+        if okIdle and conn then C.conns[#C.conns + 1] = conn end
+    end
+
+    -- Cyborg Flight mover. The game's own T flight (SkillCallbacks.FistStyles.Cyborg, CyborgFlight in the dump): it needs
+    -- _G.grounded == false, then calls Events.Skill:InvokeServer("Cyborg Flight") (the server answer is its flight object),
+    -- puts a BodyVelocity named "geppo" and a BodyGyro under LowerTorso, sets PlatformStand, and runs until stamina is 0,
+    -- _G.grounded is true or the key is pressed again. We start it by calling the game's own function, then write the
+    -- BodyVelocity every Stepped (after the game's RenderStepped write, before physics) so we steer. Whether the server's
+    -- Flight Strike check exempts it is NOT in the dump: the hover trial measures it.
+    do
+        local fl = { vel = nil, velAt = 0, nextTry = 0 }
+        local function flightBV()
+            local char = C.character()
+            local lt = char and char:FindFirstChild('LowerTorso')
+            local bv = lt and lt:FindFirstChild('geppo')
+            return (bv and bv:IsA('BodyVelocity')) and bv or nil
+        end
+        function GPOMove.flightActive() return flightBV() ~= nil end
+        local stepConn = C.RunService.Stepped:Connect(function()
+            local bv = flightBV()
+            if bv and fl.vel and os.clock() - fl.velAt < 0.1 then bv.Velocity = fl.vel end
+        end)
+        C.conns[#C.conns + 1] = stepConn
+        function GPOMove.flightStep(cur, goal, speed, dt)
+            local now = os.clock()
+            if flightBV() then
+                local d = Vector3.new(goal.x - cur.x, goal.y - cur.y, goal.z - cur.z)
+                local dist = d.Magnitude
+                local v = Vector3.zero
+                if now >= C.skillBusyUntil and dist > 1 then v = d.Unit * math.min(speed, 70, dist / math.max(dt, 1e-3)) end
+                -- server note "+Y Axis too fast: 25 | 17 | Not Grounded": upward speed in the air must stay under 17
+                v = Vector3.new(v.X, math.clamp(v.Y, -30, 16), v.Z)
+                fl.vel, fl.velAt = v, now
+                GPOMove.velAt = now
+                GPOMove.why = 'Cyborg Flight'
+                return cur, dist <= 3, true
+            end
+            if now >= fl.nextTry then
+                if GG.grounded == false then
+                    local SC = GPOInput.backpackModule('SkillCallbacks')
+                    local inst = SC and SC.Skills and SC.Skills[CFG.STYLE]
+                    if inst and type(inst.CyborgFlight) == 'function' then
+                        fl.nextTry = now + 2.5
+                        C.log('cyborg flight: starting')
+                        task.spawn(function()
+                            local okT, whyT = C.ensureStyleTool() -- the flight is a Cyborg skill: the style tool must be in hand
+                            if not okT then C.log('cyborg flight: ' .. tostring(whyT)) return end
+                            local t0 = os.clock()
+                            local ok, err = pcall(inst.CyborgFlight, inst)
+                            C.log(string.format('cyborg flight: ended after %.2fs%s', os.clock() - t0, ok and '' or (' with error: ' .. tostring(err))))
+                            if os.clock() - t0 < 0.3 then
+                                -- the game's function returns silently when a precondition fails; show them
+                                local char = C.character()
+                                local okI, insp = false, nil
+                                if type(GG.check) == 'table' and char then okI, insp = pcall(function() return GG.check:inspect(char) end) end
+                                local okS, stam = false, nil
+                                if type(GG.StamCheck) == 'function' then okS, stam = pcall(GG.StamCheck, 'Cyborg Flight') end
+                                C.log(string.format('  flight refused: grounded=%s canuse=%s inspect=%s stamcheck=%s cooldownFlight=%s lowerTorso=%s tool=%s',
+                                    tostring(GG.grounded), tostring(GG.canuse), tostring(okI and insp), tostring(okS and stam),
+                                    tostring(inst.Cooldowns and inst.Cooldowns.Flight), tostring(char and char:FindFirstChild('LowerTorso') ~= nil),
+                                    tostring(char and char:FindFirstChildWhichIsA('Tool') and char:FindFirstChildWhichIsA('Tool').Name)))
+                            end
+                        end)
+                    else
+                        fl.nextTry = now + 5
+                        C.log('cyborg flight: CyborgFlight method not found on the ' .. CFG.STYLE .. ' skill object')
+                    end
+                else
+                    GPOMove.why = 'Cyborg Flight: lifting off first (velocity)'
+                end
+            end
+            return nil -- no flight yet: the velocity mover moves us this frame (it also gets us off the ground)
+        end
+        -- when nothing has moved us for 3 s (or the mover changed), land the flight: fall slowly until the game ends it
+        C.onHeartbeat(function()
+            local bv = flightBV()
+            if not bv then return end
+            local now = os.clock()
+            if GPOMove.mode() ~= 'flight' or now - (GPOMove.stepAt or 0) > 3 then
+                fl.vel, fl.velAt = Vector3.new(0, -30, 0), now
+            end
+        end)
+    end
+
+    -- flush the log file once a second (and at once on a kick message, see the telemetry builder)
+    do
+        local nextFlush = 0
+        C.onHeartbeat(function()
+            local now = os.clock()
+            if now < nextFlush or not tog('GPOAutoSaveLog', true) then return end
+            nextFlush = now + 1
+            C.flushLog()
+        end)
+    end
+
+    -- Combat snapshot: everything that can make the game refuse M1 or a skill, in one log line.
+    local RESTRICT = { Stun = 1, Stunned = 1, Blocking = 1, Cuffed = 1, Ragdoll = 1, Ragdolled = 1, Knocked = 1, Frozen = 1, Slowed = 1, Exhausted = 1, PB = 1, Cooldown = 1 }
+    function C.snapshot()
+        local parts = {}
+        local char, hum = C.character(), C.humanoid()
+        local v, mx = GPOMove.stamina()
+        parts[#parts + 1] = string.format('stamina=%s/%s%s', v and math.floor(v) or '?', mx and math.floor(mx) or '?', GPOMove.stamLocked and ' (fires paused)' or '')
+        parts[#parts + 1] = 'canuse=' .. tostring(GG.canuse)
+        local IC = GPOInput.backpackModule('InputCallbacks')
+        local U = IC and IC.Utils
+        if U and type(U.canAutoM1) == 'function' then local ok, r = pcall(U.canAutoM1) parts[#parts + 1] = 'canAutoM1=' .. tostring(ok and r or 'err') end
+        if U and type(U.holdingValidMelee) == 'function' then local ok, r = pcall(U.holdingValidMelee) parts[#parts + 1] = 'validMelee=' .. tostring(ok and r or 'err') end
+        if hum then
+            parts[#parts + 1] = string.format('state=%s ws=%.0f plat=%s sit=%s', tostring(hum:GetState()), hum.WalkSpeed, tostring(hum.PlatformStand), tostring(hum.Sit))
+        end
+        if char then
+            local tool = char:FindFirstChildWhichIsA('Tool')
+            parts[#parts + 1] = 'tool=' .. (tool and tool.Name or 'none')
+            local flags = {}
+            for _, ch in ipairs(char:GetChildren()) do
+                if RESTRICT[ch.Name] then flags[#flags + 1] = ch.Name end
+            end
+            for k in pairs(char:GetAttributes()) do flags[#flags + 1] = '@' .. k end
+            if #flags > 0 then parts[#parts + 1] = 'flags=' .. table.concat(flags, ',') end
+        end
+        local SC = GPOInput.backpackModule('SkillCallbacks')
+        local inst = SC and SC.Skills and SC.Skills[CFG.STYLE]
+        if inst then
+            local leaks = {}
+            for _, nm in ipairs({ '_PCDefault', '_ControllerDefault', 'GetMouseCFrame', 'FireInput' }) do
+                if rawget(inst, nm) ~= nil then leaks[#leaks + 1] = nm end
+            end
+            if #leaks > 0 then parts[#parts + 1] = 'overrides=' .. table.concat(leaks, ',') end
+        end
+        parts[#parts + 1] = string.format('busy=%.1fs fires=%d', math.max(0, C.skillBusyUntil - os.clock()), GPOMove.pulses)
+        parts[#parts + 1] = string.format('mover=%s ac=%s attack=%s', GPOMove.mode(), tostring(char and char:GetAttribute('AntiCheatTriggers')), tostring(optv('GPOAttack', 'Skills')))
+        parts[#parts + 1] = 'skills=[' .. table.concat(C.chosenSkills and C.chosenSkills() or {}, ',') .. '] cast=' .. tostring(C.castWhy)
+        return table.concat(parts, ' | ')
+    end
+    -- Our rawset overrides on the Cyborg skill object (no-op key poll, mouse aim, FireInput) are only meant to live while
+    -- a hold runs. If a cast never returned they would block your own skills; clear any that outlive the hold.
+    local nextSnap, nextDog = 0, 0
+    C.onHeartbeat(function()
+        local now = os.clock()
+        if now >= nextDog and now > C.skillBusyUntil + 2 then
+            nextDog = now + 2
+            local SC = GPOInput.backpackModule('SkillCallbacks')
+            local inst = SC and SC.Skills and SC.Skills[CFG.STYLE]
+            if inst then
+                for _, nm in ipairs({ '_PCDefault', '_ControllerDefault', 'GetMouseCFrame', 'FireInput' }) do
+                    if rawget(inst, nm) ~= nil then
+                        pcall(rawset, inst, nm, nil)
+                        C.log('cleared a leftover override: ' .. nm)
+                    end
+                end
+            end
+        end
+        if now >= nextSnap and now - C.inFight < 1 then
+            nextSnap = now + 4
+            C.log('combat: ' .. C.snapshot())
+        end
+    end)
+
+    -- Zipline guard. The game's Modules["GPO Zipline"] (dump) checks every 0.07 s while we are jumping or falling: a rail
+    -- part of workspace.ZipLines within 5 studs of the root, _G.canuse, no Blocking, no flyMode attribute, stamina >= 8%.
+    -- It reads u2._validate / u2._detectZiplinePart through the module table, so while a farm or travel is moving us we
+    -- replace both with "no zipline", and if a ride already started we leave it the way the jump button does
+    -- (Zipline:Exit(true)). Originals come back a few seconds after we stop moving, and on unload.
+    local zip = { mod = nil, patched = false, validate = nil, detect = nil, lastTry = 0, exits = 0 }
+    local function zipUnpatch()
+        if zip.patched and zip.mod then
+            zip.mod._validate, zip.mod._detectZiplinePart = zip.validate, zip.detect
+        end
+        zip.patched = false
+    end
+    local function zipGuard()
+        local now = os.clock()
+        local want = (C.Toggles.GPOAvoidZipline == nil or C.Toggles.GPOAvoidZipline.Value) and now - (GPOMove.stepAt or 0) < 3
+        if not zip.mod then
+            if now - zip.lastTry < 5 then return end
+            zip.lastTry = now
+            local mods = RS:FindFirstChild('Modules')
+            local ms = mods and mods:FindFirstChild('GPO Zipline')
+            if not ms then return end
+            local okReq, m = pcall(require, ms)
+            if okReq and type(m) == 'table' and type(m._validate) == 'function' and type(m._detectZiplinePart) == 'function' then
+                zip.mod = m
+                C.log('zipline guard: Modules["GPO Zipline"] found')
+            else
+                C.log('zipline guard: require failed: ' .. tostring(m))
+                return
+            end
+        end
+        local m = zip.mod
+        if want and not zip.patched then
+            zip.validate, zip.detect = m._validate, m._detectZiplinePart
+            m._validate = function() return false end
+            m._detectZiplinePart = function() return nil end
+            zip.patched = true
+        elseif not want and zip.patched then
+            zipUnpatch()
+        end
+        if want and m._currentZipline then
+            local cur = m._currentZipline
+            local okExit = pcall(function() cur:Exit(true) end)
+            zip.exits = zip.exits + 1
+            C.log('left a zipline (' .. (okExit and 'ok' or 'Exit failed') .. ')')
+        end
+    end
+    C.onCleanup(zipUnpatch)
+    C.onHeartbeat(function() zipGuard() end)
+
+    local shown = ''
+    C.onHeartbeat(function(dt)
+        C.rememberMobs()
+        Guard.scale = Pure.scaleRecover(Guard.scale, dt)
+        local text = 'Status: ' .. C.status
+        text = text .. '\nMove: ' .. GPOMove.why .. ' (' .. GPOMove.count .. ' hops, ' .. GPOMove.pulses .. ' skill fires)'
+        do
+            local v, mx = GPOMove.stamina()
+            if v and mx then text = text .. string.format('\nStamina: %d / %d%s', math.floor(v), math.floor(mx), GPOMove.stamLocked and ' (fires paused)' or '') end
+        end
+        if C.m1.last ~= '' then text = text .. '\nM1: ' .. C.m1.last .. ' (' .. C.m1.fired .. ' fired)' end
+        if Guard.scale < 0.99 then text = text .. string.format('\nSlowed to %d%% (%d server notes)', math.floor(Guard.scale * 100), Guard.alerts) end
+        if text ~= shown and C.statusLabel then
+            shown = text
+            C.statusLabel:SetText(text)
+        end
+    end)
+
+    local panicConn = C.UIS.InputBegan:Connect(function(input)
+        local k = Options.GAPanicKey and Options.GAPanicKey.Value
+        if type(k) == 'string' and k ~= 'None' and input.KeyCode.Name == k then C.panicStop() end
+    end)
+    C.conns[#C.conns + 1] = panicConn
 end
 
-if isBasketball then
-    safeLoad('features/basketball.lua')
+-- ================================================================
+--  BUILDER farms: every automatic loop that fights or hunts. Position, attack mode, speed and safety
+--  come from General Settings and Combat, so a farm only owns what is about that farm.
+-- ================================================================
+local function buildFarms(C)
+    local RS, LP, Options, Toggles = C.RS, C.LocalPlayer, C.Options, C.Toggles
+    local CFG, ui = C.CFG, C.ui
+    local T, job, notify, setStatus = C.T, C.job, C.notify, C.setStatus
+    local ANY_MOB = '(any mob)'
+    local ITEM_QUEST_MOBS = { Necklace = true } -- item quests, no mob to farm
+
+    local function mobFight(target, alive, label)
+        return C.fight(target, alive, C.fightOptions('mob', { label = label or 'fighting ' }))
+    end
+    local function bossFight(target, alive, label)
+        return C.fight(target, alive, C.fightOptions('boss', { label = label }))
+    end
+    local function compassValue(name)
+        local f = RS:FindFirstChild(CFG.COMPASS)
+        return f and name and f:FindFirstChild(name)
+    end
+
+    -- ---------- quest routes (Auto Level) ----------
+    local function loadRoutes()
+        local ok, mod = pcall(function()
+            local node = RS
+            for _, n in ipairs({ 'Modules', 'Client', 'UIController', 'Guis', 'Core', 'QuestTracker', 'Recommended' }) do
+                node = node:WaitForChild(n, 5)
+                if not node then return nil end
+            end
+            return require(node)
+        end)
+        if not ok or type(mod) ~= 'table' or type(mod.Routes) ~= 'table' then return nil end
+        return mod.Routes
+    end
+    local function currentSea()
+        return RS:FindFirstChild('2ndSea') == nil and 'FirstSea' or 'SecondSea'
+    end
+    local function questNpcPosition(npcName, locations)
+        local folder = C.npcFolder()
+        local m = folder and folder:FindFirstChild(npcName, true)
+        local part = m and (m:IsA('BasePart') and m or m:FindFirstChild('HumanoidRootPart') or m.PrimaryPart)
+        if part then return C.toPos(part.Position) end
+        local loc = type(locations) == 'table' and locations[npcName]
+        if typeof(loc) == 'CFrame' then return C.toPos(loc.Position) end
+        if typeof(loc) == 'Vector3' then return C.toPos(loc) end
+        return nil
+    end
+
+    -- ================================================================
+    --  MOBS tab
+    -- ================================================================
+    local M = ui.farmMobs
+    T(M, 'GPOAutoLevel', 'Auto Level', false, 'Quest route from QuestTracker.Recommended, walks to the quest NPC, takes the quest, fights its mob.')
+    M:AddButton({ Text = 'Print my level route', Func = function()
+        local routes = loadRoutes()
+        local lv = C.stat('Level')
+        if not routes or not lv then return notify('Route table or Level not found.') end
+        local sea = currentSea()
+        for _, e in ipairs(routes[sea] or {}) do
+            if type(e) == 'table' and type(e.LevelRequirement) == 'number' and lv.Value >= e.LevelRequirement
+                and (e.UntilLevel == nil or lv.Value < e.UntilLevel) then
+                print(string.format('[GPO] %s | %s -> %s | lvl %d..%s', sea, tostring(e.QuestName), tostring(e.MobName),
+                    e.LevelRequirement, tostring(e.UntilLevel)))
+            end
+        end
+    end })
+    M:AddDivider()
+    T(M, 'GPOTargetFarm', 'Target Farm')
+    M:AddInput('GPOTargetName', { Text = 'Target name', Default = '', Placeholder = 'exact model name' })
+    M:AddButton({ Text = 'Print nearby mob names', Func = function()
+        local seen = {}
+        for _, t in ipairs(C.liveMobs(nil)) do seen[t.model.Name] = (seen[t.model.Name] or 0) + 1 end
+        for n, c in pairs(seen) do print('[GPO] ' .. n .. ' x' .. c) end
+    end })
+    M:AddDivider()
+    T(M, 'GAAutoMob', 'Auto Mob (chase + fight)')
+    M:AddDropdown('GAMobPick', { Text = 'Mob', Values = { ANY_MOB }, Default = 1, AllowNull = true })
+    M:AddButton({ Text = 'Refresh mob list', Func = function()
+        C.rememberMobs()
+        local seen, names = {}, {}
+        for _, m in ipairs(C.liveMobs(nil)) do
+            if not seen[m.name] then seen[m.name] = true names[#names + 1] = m.name end
+        end
+        for n in pairs(C.mobMemory) do
+            if not seen[n] then seen[n] = true names[#names + 1] = n end
+        end
+        table.sort(names)
+        table.insert(names, 1, ANY_MOB)
+        Options.GAMobPick:SetValues(names)
+    end })
+    M:AddToggle('GAMobRoam', { Text = 'Roam to remembered mob spots', Default = true,
+        Tooltip = 'The game streams the map, so the client only holds mobs near you. Mobs you have seen are remembered; when none is loaded the farm travels to the nearest remembered spot and asks the engine to stream it in. Spots that turn out empty are skipped for 45 s.' })
+    M:AddSlider('GAMobMaxRange', { Text = 'Mob max range (0 = whole map)', Default = 0, Min = 0, Max = 3000, Rounding = 0,
+        Tooltip = 'Only fight mobs, and only roam to remembered spots, within this many studs. 0 means no limit.' })
+    M:AddDivider()
+    T(M, 'GAKillAuraMob', 'Kill Aura Mob (M1 anything near)')
+    M:AddSlider('GAAuraRange', { Text = 'Aura range', Default = 25, Min = 5, Max = 120, Rounding = 0 })
+    M:AddToggle('GATpBehind', { Text = 'TP behind target', Default = false })
+    M:AddSlider('GABehindDist', { Text = 'Behind distance', Default = 4, Min = 1, Max = 15, Rounding = 0 })
+    M:AddSlider('GARetreatDist', { Text = 'Retreat distance', Default = 12, Min = 4, Max = 40, Rounding = 0 })
+    M:AddDivider()
+    T(M, 'GAFactory', 'Factory farm (Scientist / Law)')
+    M:AddDivider()
+    T(M, 'GPOGunAura', 'Gun Aura (needs a gun equipped)', false,
+        'Fires Events.GunManager "fire" at the nearest mob. Argument layout copied from Modules.GunHandle.Fire. The server decides if it counts: not tested.')
+    M:AddSlider('GPOGunDelay', { Text = 'Shot delay (s)', Default = 0.8, Min = 0.3, Max = 3, Rounding = 1 })
+    M:AddSlider('GPOGunRange', { Text = 'Gun range', Default = 150, Min = 20, Max = 400, Rounding = 0 })
+    M:AddToggle('GPOGunReload', { Text = 'Auto reload', Default = true })
+
+    -- ---------- Auto Level ----------
+    job('GPOAutoLevel', function(alive)
+        local routes = loadRoutes()
+        if not routes then
+            notify('Quest route table not found (Recommended module). Auto Level stopped.')
+            Toggles.GPOAutoLevel:SetValue(false)
+            return
+        end
+        local questRemote = C.remote('Quest')
+        if not questRemote then
+            notify('Events.Quest not found. Auto Level stopped.')
+            Toggles.GPOAutoLevel:SetValue(false)
+            return
+        end
+        local okLoc, locations = C.callRemote('invoke', questRemote, { 'getQuestLocations' })
+        if not okLoc then locations = nil end
+
+        while alive() do
+            local reason = C.pauseReason('mob')
+            if reason then setStatus('paused: ' .. reason) task.wait(1)
+            else
+                local levelV, questV = C.stat('Level'), C.statsFolder() and C.statsFolder():FindFirstChild('Quest')
+                local current = questV and questV:FindFirstChild('CurrentQuest')
+                if not levelV or not current then
+                    setStatus('stats folder not ready') task.wait(1)
+                else
+                    local route = routes[currentSea()]
+                    local list = Pure.candidates(route, levelV.Value, ITEM_QUEST_MOBS)
+                    local entry = Pure.findByQuestName(route, current.Value) or list[1]
+                    if not entry then
+                        setStatus('no farmable quest for level ' .. tostring(levelV.Value)) task.wait(2)
+                    else
+                        if current.Value == 'None' then
+                            setStatus('going to ' .. entry.NPC)
+                            local npcPos = questNpcPosition(entry.NPC, locations)
+                            if not npcPos then
+                                setStatus('no position for ' .. entry.NPC) task.wait(2)
+                            else
+                                local hrp0 = C.root()
+                                local arrived = hrp0 and C.glideTo(Pure.approachPoint(npcPos, C.toPos(hrp0.Position), 4, 1), alive, 60, npcPos)
+                                if alive() and arrived then
+                                    C.callRemote('invoke', questRemote, { 'takequest', entry.QuestName })
+                                    task.wait(0.8)
+                                elseif alive() then
+                                    setStatus('could not reach ' .. entry.NPC) task.wait(2)
+                                end
+                            end
+                        end
+                        if alive() and current.Value ~= 'None' then
+                            local hrp = C.root()
+                            local target = hrp and Pure.nearest(C.liveMobs(entry.MobName), C.toPos(hrp.Position))
+                            if target then
+                                mobFight(target, alive, 'fighting ')
+                            else
+                                setStatus('waiting for ' .. entry.MobName .. ' to stream in')
+                                local npcPos = questNpcPosition(entry.NPC, locations)
+                                if npcPos and hrp and Pure.dist(npcPos, C.toPos(hrp.Position)) > 40 then
+                                    C.glideTo(Pure.approachPoint(npcPos, C.toPos(hrp.Position), 6, 3), alive, 60, npcPos)
+                                end
+                                task.wait(1.5)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end, true)
+
+    -- ---------- Target Farm ----------
+    job('GPOTargetFarm', function(alive)
+        while alive() do
+            local name = Options.GPOTargetName.Value
+            local reason = C.pauseReason('mob')
+            if reason then setStatus('paused: ' .. reason) task.wait(1)
+            elseif not name or name == '' then setStatus('pick a target name') task.wait(1)
+            else
+                local hrp = C.root()
+                local target = hrp and Pure.nearest(C.liveMobs(name), C.toPos(hrp.Position))
+                if target then
+                    mobFight(target, alive, 'fighting ')
+                else
+                    setStatus('no living ' .. name .. ' found') task.wait(1.5)
+                end
+            end
+        end
+    end, true)
+
+    -- ---------- Auto Mob ----------
+    local roamSkip = {}
+    job('GAAutoMob', function(alive)
+        while alive() do
+            local pick = Options.GAMobPick.Value
+            if not pick or (pick:sub(1, 1) == '(' and pick ~= ANY_MOB) then setStatus('pick a mob first') task.wait(1)
+            else
+                local any = pick == ANY_MOB
+                local maxRange = optv('GAMobMaxRange', 0)
+                local hrp0 = C.root()
+                local list = C.liveMobs(any and nil or { pick })
+                if maxRange > 0 and hrp0 then
+                    local near = {}
+                    for _, m in ipairs(list) do
+                        if Pure.dist(m.pos, C.toPos(hrp0.Position)) <= maxRange then near[#near + 1] = m end
+                    end
+                    list = near
+                end
+                local target = C.nearestOf(list)
+                if target then
+                    if mobFight(target, alive, 'Mob: ') then C.bump('Mobs') end
+                elseif tog('GAMobRoam', true) and hrp0 then
+                    -- nothing streamed in near us: walk to the nearest remembered spot and let the engine stream it in
+                    local from = C.toPos(hrp0.Position)
+                    local spots = C.rememberedSpots(any and nil or { pick }, from, roamSkip, maxRange)
+                    local spot = spots[1]
+                    if not spot then
+                        setStatus('no ' .. (any and 'mob' or pick) .. ' loaded or remembered yet (walk past one first)') task.wait(1.5)
+                    else
+                        setStatus(string.format('roaming to remembered %s (%d studs)', spot.name, spot.dist))
+                        C.streamAround(spot.pos, 3)
+                        local arrived = C.glideTo(spot.pos, alive, 90)
+                        if alive() then
+                            C.streamAround(spot.pos, 3)
+                            task.wait(0.8)
+                            -- reached it and nothing living there: do not come back for 45 s
+                            if #C.liveMobs(any and nil or { pick }) == 0 or not arrived then roamSkip[spot.key] = os.clock() + 45 end
+                        end
+                    end
+                else
+                    setStatus('no live ' .. pick .. ' loaded') task.wait(1.5)
+                end
+            end
+        end
+    end, true)
+
+    -- ---------- Kill Aura (mobs) ----------
+    job('GAKillAuraMob', function(alive)
+        local retreat = false
+        while alive() do
+            local reason = C.pauseReason('mob')
+            local hrp = C.root()
+            if reason or not hrp then task.wait(0.5)
+            else
+                local inRange = {}
+                for _, m in ipairs(C.liveMobs(nil)) do
+                    if Pure.dist(m.pos, C.toPos(hrp.Position)) <= Options.GAAuraRange.Value then inRange[#inRange + 1] = m end
+                end
+                local target = C.nearestOf(inRange)
+                if target and C.equipWeapon() then
+                    local tr = C.rootOf(target.model)
+                    if tr then
+                        if Toggles.GATpBehind.Value then
+                            local look = { x = tr.CFrame.LookVector.X, z = tr.CFrame.LookVector.Z }
+                            local d = retreat and Options.GARetreatDist.Value or Options.GABehindDist.Value
+                            C.placeAt(Pure.attachPoint(C.toPos(tr.Position), look, 'Behind', d, 0), C.toPos(tr.Position))
+                            retreat = not retreat
+                        end
+                        C.aimAt(C.toPos(tr.Position))
+                        GPOInput.click()
+                        setStatus('aura: ' .. target.name)
+                    end
+                else
+                    setStatus('aura: nothing in range')
+                end
+                task.wait(0.22 + math.random() * 0.1)
+            end
+        end
+    end, true)
+
+    -- ---------- Factory ----------
+    job('GAFactory', function(alive)
+        while alive() do
+            local reason = C.pauseReason('mob')
+            if reason then setStatus('paused: ' .. reason) task.wait(1)
+            else
+                local target = C.nearestOf(C.bandFilter(C.liveMobs(CFG.FACTORY_PATTERNS)))
+                if target then
+                    if mobFight(target, alive, 'Factory: ') then C.bump('Factory') end
+                else
+                    setStatus('no Scientist / Law at your height (enter the Factory when it opens)')
+                    task.wait(2)
+                end
+            end
+        end
+    end, true)
+
+    -- ---------- Gun Aura ----------
+    -- Modules.GunHandle.Fire sends Events.GunManager:FireServer("fire", { Gun, Position, Start, joe = "true" })
+    -- and Reload calls Events.GunManager.gunFunctions:InvokeServer("reload", { Gun }). The equipped gun is the
+    -- character child "<Name>Gun" that has a Hole part.
+    local function equippedGun(char)
+        for _, ch in ipairs(char and char:GetChildren() or {}) do
+            local n = ch.Name:match('^(.+)Gun$')
+            if n and ch:FindFirstChild('Hole') then return n, ch end
+        end
+        return nil
+    end
+    job('GPOGunAura', function(alive)
+        while alive() do
+            local char = C.character()
+            local gunName, gunModel = equippedGun(char)
+            local hrp = C.root()
+            local reason = C.pauseReason('mob')
+            if reason then setStatus('paused: ' .. reason) task.wait(1)
+            elseif not gunName or not hrp then setStatus('gun aura: equip a gun') task.wait(1)
+            else
+                local inRange = {}
+                for _, m in ipairs(C.liveMobs(nil)) do
+                    if Pure.dist(m.pos, C.toPos(hrp.Position)) <= Options.GPOGunRange.Value then inRange[#inRange + 1] = m end
+                end
+                local target = C.nearestOf(inRange)
+                local ev = C.remote('GunManager')
+                if target and ev then
+                    pcall(function()
+                        ev:FireServer('fire', { Gun = gunName, Position = C.toV3(target.pos), Start = gunModel.Hole.CFrame, joe = 'true' })
+                    end)
+                    setStatus('gun aura: ' .. target.name)
+                    task.wait(Options.GPOGunDelay.Value)
+                    if Toggles.GPOGunReload.Value and ev:FindFirstChild('gunFunctions') then
+                        pcall(function() ev.gunFunctions:InvokeServer('reload', { Gun = gunName }) end)
+                        task.wait(0.3)
+                    end
+                else
+                    setStatus('gun aura: nothing in range')
+                    task.wait(0.5)
+                end
+            end
+        end
+    end, false)
+
+    -- ================================================================
+    --  BOSSES tab
+    -- ================================================================
+    local B = ui.farmBoss
+    B:AddDropdown('GABossPick', { Text = 'Boss (Boss Loop)', Values = { '(press Scan)' }, Default = 1, AllowNull = true })
+    B:AddButton({ Text = 'Scan live bosses', Func = function()
+        local seen, names = {}, {}
+        for _, b in ipairs(C.liveBosses()) do
+            if not seen[b.name] then seen[b.name] = true names[#names + 1] = b.name end
+        end
+        table.sort(names)
+        if #names == 0 then names = { '(none loaded)' } end
+        Options.GABossPick:SetValues(names)
+        notify(#names .. ' boss name(s): ' .. table.concat(names, ', '))
+    end })
+    T(B, 'GABossLoop', 'Boss Loop (picked boss)')
+    B:AddInput('GAWaitSpot', { Text = 'Wait spot x,y,z', Default = '', Placeholder = '12,34,56' })
+    B:AddButton({ Text = 'Save my position as wait spot', Func = function()
+        local hrp = C.root()
+        if hrp then Options.GAWaitSpot:SetValue(string.format('%.1f,%.1f,%.1f', hrp.Position.X, hrp.Position.Y, hrp.Position.Z)) end
+    end })
+    B:AddDivider()
+    T(B, 'GAAutoBaal', "Auto Ba'al family")
+    B:AddInput('GABaalNames', { Text = "Ba'al name patterns", Default = table.concat(CFG.BAAL_PATTERNS, ', '),
+        Placeholder = "Ba'al, Baal", Tooltip = 'Substring match on the boss model name. Unconfirmed names: Scan first.' })
+    T(B, 'GAAutoJozu', 'Auto Jozu')
+    B:AddInput('GAJozuNames', { Text = 'Jozu name patterns', Default = table.concat(CFG.JOZU_PATTERNS, ', '), Placeholder = 'Jozu, Juzo, Diamondback' })
+    T(B, 'GARotation', 'Rotation Boss Farm')
+    B:AddInput('GARotationList', { Text = 'Rotation patterns', Default = "Ba'al, Juzo, Ryuma, Ghost Princess",
+        Placeholder = 'comma separated', Tooltip = 'Tries each pattern in order; the first live boss that matches is fought.' })
+    B:AddDivider()
+    T(B, 'GPOEventBoss', 'World boss from the server announcement', false,
+        'Reads Events.note ("<boss> has arrived at <island>!"), travels to that island (it must be in CompassGuider) and fights it. Boss model names are unconfirmed.')
+    T(B, 'GABounty', 'Auto Bounty')
+    B:AddInput('GABountyBosses', { Text = 'Bounty boss names', Default = CFG.BOUNTY_BOSS_DEFAULT, Placeholder = 'comma separated' })
+
+    local function waitSpot()
+        local x, y, z = tostring(Options.GAWaitSpot.Value or ''):match('^%s*(-?[%d%.]+)%s*,%s*(-?[%d%.]+)%s*,%s*(-?[%d%.]+)%s*$')
+        x, y, z = tonumber(x), tonumber(y), tonumber(z)
+        if x and y and z then return { x = x, y = y, z = z } end
+        return nil
+    end
+
+    local function bossLoop(alive, getPatterns, label, useWaitSpot)
+        while alive() do
+            local reason = C.pauseReason('boss')
+            if reason then setStatus('paused: ' .. reason) task.wait(1)
+            else
+                local patterns = getPatterns()
+                local matches = {}
+                for _, b in ipairs(C.liveBosses()) do
+                    if Pure.matchesAny(b.name, patterns) then matches[#matches + 1] = b end
+                end
+                local target = C.nearestOf(matches)
+                if target then
+                    if bossFight(target, alive, label .. ': ') then C.bump(label) end
+                else
+                    local spot = waitSpot()
+                    if spot and useWaitSpot then
+                        setStatus('waiting at spot for ' .. label)
+                        C.glideTo(spot, alive, 60)
+                    else
+                        setStatus('no live ' .. label .. ' (names unconfirmed: Scan live bosses)')
+                    end
+                    task.wait(1.5)
+                end
+            end
+        end
+    end
+
+    job('GAAutoBaal', function(alive)
+        bossLoop(alive, function() return Pure.splitList(Options.GABaalNames.Value) end, "Ba'al")
+    end, true)
+    job('GAAutoJozu', function(alive)
+        bossLoop(alive, function() return Pure.splitList(Options.GAJozuNames.Value) end, 'Jozu')
+    end, true)
+    job('GABossLoop', function(alive)
+        bossLoop(alive, function()
+            local v = Options.GABossPick.Value
+            return (v and v:sub(1, 1) ~= '(') and { v } or {}
+        end, 'Boss Loop', true)
+    end, true)
+
+    job('GARotation', function(alive)
+        local idx = 0
+        while alive() do
+            local list = Pure.splitList(Options.GARotationList.Value)
+            if #list == 0 then setStatus('rotation list is empty') task.wait(1)
+            else
+                idx = Pure.nextIndex(idx, #list)
+                local target
+                for step = 0, #list - 1 do
+                    local pat = list[((idx - 1 + step) % #list) + 1]
+                    local matches = {}
+                    for _, b in ipairs(C.liveBosses()) do
+                        if Pure.matchesAny(b.name, { pat }) then matches[#matches + 1] = b end
+                    end
+                    target = C.nearestOf(matches)
+                    if target then idx = ((idx - 1 + step) % #list) + 1 break end
+                end
+                if target then
+                    if bossFight(target, alive, 'Rotation: ') then C.bump('Rotation') end
+                else
+                    setStatus('rotation: none of the listed bosses is live')
+                    task.wait(2)
+                end
+            end
+        end
+    end, true)
+
+    -- World boss: the server announces "<boss> has arrived at <island>!" through Events.note (Record session:
+    -- "Hawk Eyes has arrived at Umi Island!"). The tools builder stores it in C.world.boss.
+    job('GPOEventBoss', function(alive)
+        while alive() do
+            local w = C.world.boss
+            if w and os.clock() - w.at > 1800 then C.world.boss = nil w = nil end
+            local reason = C.pauseReason('boss')
+            if reason then setStatus('paused: ' .. reason) task.wait(1)
+            elseif not w then setStatus('waiting for a world boss announcement') task.wait(1)
+            else
+                local pat = { w.name }
+                local matches = {}
+                for _, b in ipairs(C.liveBosses()) do
+                    if Pure.matchesAny(b.name, pat) then matches[#matches + 1] = b end
+                end
+                if #matches == 0 then matches = C.liveMobs(pat) end -- not listed under Replication.Bosses
+                local target = C.nearestOf(matches)
+                if target then
+                    if bossFight(target, alive, w.name .. ': ') then C.bump(w.name) end
+                else
+                    local v = compassValue(w.island)
+                    if v then
+                        setStatus('going to ' .. w.island .. ' for ' .. w.name)
+                        C.glideTo(Pure.arrivalPoint(C.toPos(v.Value), 8), alive, 120)
+                        setStatus(w.name .. ' not loaded yet at ' .. w.island)
+                        task.wait(2)
+                    else
+                        setStatus(w.island .. ' is not in CompassGuider: travel there yourself')
+                        task.wait(2)
+                    end
+                end
+            end
+        end
+    end, true)
+
+    -- ---------- bounty ----------
+    job('GABounty', function(alive)
+        while alive() do
+            local reason = C.pauseReason('boss')
+            if reason then setStatus('paused: ' .. reason) task.wait(1)
+            else
+                local list = {}
+                local bc = workspace:FindFirstChild('BountyCharacters')
+                for _, m in ipairs(bc and bc:GetChildren() or {}) do
+                    local h, r = m:FindFirstChildOfClass('Humanoid'), C.rootOf(m)
+                    if h and r and h.Health > 0 and m ~= C.character() then
+                        list[#list + 1] = { model = m, hum = h, name = m.Name, pos = C.toPos(r.Position) }
+                    end
+                end
+                local named = Pure.splitList(Options.GABountyBosses.Value)
+                for _, b in ipairs(C.liveBosses()) do
+                    if Pure.matchesAny(b.name, named) then list[#list + 1] = b end
+                end
+                local target = C.nearestOf(list)
+                if target then
+                    if bossFight(target, alive, 'Bounty: ') then C.bump('Bounty') end
+                else
+                    setStatus('bounty: no target loaded (BountyCharacters empty, no named boss live)')
+                    task.wait(2)
+                end
+            end
+        end
+    end, true)
+
+    -- ================================================================
+    --  WORLD tab
+    -- ================================================================
+    local W = ui.farmWorld
+    T(W, 'GAMerchant', 'Hunt the Traveling Merchant', false, 'Follows its CompassGuider point.')
+    W:AddToggle('GAMerchantShop', { Text = 'Open shop on arrival', Default = false })
+    T(W, 'GAStoreFruit', 'Auto Store Fruits', false, 'On from the start. Stores any fruit in your backpack (the Law raid reward) through Events.FruitStorage, only while no fight is running.')
+    T(W, 'GARejoin', 'Rejoin after timer')
+    W:AddSlider('GARejoinHours', { Text = 'Hours', Default = 1, Min = 1, Max = 12, Rounding = 0 })
+    W:AddToggle('GARejoinReload', { Text = 'Reload hub after rejoin', Default = true })
+
+    job('GAMerchant', function(alive)
+        local opened = false
+        while alive() do
+            local v = compassValue(CFG.MERCHANT_COMPASS)
+            if not v then
+                setStatus('merchant: CompassGuider entry missing') task.wait(2)
+            else
+                local hrp = C.root()
+                local mp = C.toPos(v.Value)
+                if hrp and Pure.dist(C.toPos(hrp.Position), mp) > 18 then
+                    opened = false
+                    setStatus('chasing Traveling Merchant')
+                    C.glideTo(Pure.arrivalPoint(mp, 4), alive, 12)
+                else
+                    setStatus('at the merchant')
+                    if Toggles.GAMerchantShop.Value and not opened then
+                        local r = C.remote(CFG.MERCHANT_REMOTE)
+                        if r then pcall(function() r:InvokeServer('OpenShop') end) opened = true end
+                    end
+                    task.wait(1)
+                end
+            end
+        end
+    end, true)
+
+    -- Events.FruitStorage:InvokeServer(true) with a Tool that has a "FruitEater" child (Guis.Core.StoreFruit L51-L90)
+    job('GAStoreFruit', function(alive)
+        while alive() do
+            task.wait(1.5)
+            local char, hum = C.character(), C.humanoid()
+            local remote = C.remote(CFG.FRUIT_REMOTE)
+            if char and hum and hum.Health > 0 and remote and os.clock() - C.inFight > 2.5 then
+                local fruit
+                local bp = LP:FindFirstChildOfClass('Backpack')
+                for _, c in ipairs({ char, bp }) do
+                    for _, t in ipairs(c and c:GetChildren() or {}) do
+                        if t:IsA('Tool') and t:FindFirstChild(CFG.FRUIT_MARKER) then fruit = t break end
+                    end
+                    if fruit then break end
+                end
+                if fruit then
+                    if fruit.Parent ~= char then pcall(function() hum:EquipTool(fruit) end) task.wait(0.4) end
+                    local marker = fruit:FindFirstChild(CFG.FRUIT_MARKER)
+                    local busy = marker and marker:FindFirstChild('Busy')
+                    if fruit.Parent == char and not (busy and busy.Value == true) then
+                        C.log('auto store: storing ' .. fruit.Name)
+                        local okS, res = pcall(function() return remote:InvokeServer(true) end)
+                        C.log('auto store: ' .. fruit.Name .. ' -> ' .. (okS and tostring(res) or ('error ' .. tostring(res))))
+                        if C.webhook then C.webhook('notes', 'Stored fruit: ' .. fruit.Name) end
+                        task.wait(1)
+                    elseif fruit.Parent ~= char then
+                        C.log('auto store: could not equip ' .. fruit.Name)
+                    end
+                end
+            end
+        end
+    end, false)
+
+    Toggles.GAStoreFruit:SetValue(true) -- the job starts from the toggle change
+    job('GARejoin', function(alive)
+        local started = os.clock()
+        while alive() do
+            task.wait(5)
+            if Pure.rejoinDue(started, os.clock(), Options.GARejoinHours.Value) then
+                if Toggles.GARejoinReload.Value and type(queue_on_teleport) == 'function' then
+                    pcall(queue_on_teleport, "loadstring(game:HttpGet('" .. CFG.HUB_URL .. "'))()")
+                end
+                setStatus('rejoining')
+                pcall(function() game:GetService('TeleportService'):Teleport(game.PlaceId, LP) end)
+                return
+            end
+        end
+    end, false)
 end
 
-if isMM2 then
-    safeLoad('features/mm2.lua')
-end
+-- ================================================================
+--  BUILDER tools: stats, hitbox, mob ESP, auto skills, travel, ship, server notes
+-- ================================================================
+local function buildTools(C)
+    local RS, LP, Options, Toggles, ui = C.RS, C.LocalPlayer, C.Options, C.Toggles, C.ui
+    local CFG = C.CFG
+    local T, job, notify, setStatus = C.T, C.job, C.notify, C.setStatus
 
-if isRagdoll then
-    safeLoad('features/ragdoll_football.lua')
-end
+    -- ---------- Combat > Attack: hitbox extender ----------
+    -- The game's hit test runs on the client (Modules.Hitbox over _G.getTargets) and then calls
+    -- Events.CombatRegister:InvokeServer({'damage', ...}). This grows each mob's HumanoidRootPart on YOUR client only.
+    -- Unknown: whether the server re-checks distance. Server scripts are not in the dump: test with a small size.
+    local extended = {}
+    local function restoreHitboxes()
+        for part, o in pairs(extended) do
+            if part.Parent then
+                pcall(function()
+                    part.Size, part.CanCollide, part.Transparency, part.Massless = o.size, o.canCollide, o.transparency, o.massless
+                end)
+            end
+            extended[part] = nil
+        end
+    end
+    local function applyHitboxes(size)
+        for _, t in ipairs(C.liveMobs(nil)) do
+            local part = t.model:FindFirstChild('HumanoidRootPart')
+            if part and not extended[part] then
+                extended[part] = { size = part.Size, canCollide = part.CanCollide,
+                    transparency = part.Transparency, massless = part.Massless }
+            end
+            if part and extended[part] then
+                part.Size = Vector3.new(size, size, size)
+                part.CanCollide = false
+                part.Massless = true
+                part.Transparency = 0.9
+            end
+        end
+        for part in pairs(extended) do
+            if not part.Parent then extended[part] = nil end
+        end
+    end
+    T(ui.attack, 'GPOHitbox', 'Hitbox extender', false, 'Riskiest feature: test with a small size first.')
+    ui.attack:AddSlider('GPOHitboxSize', { Text = 'Hitbox size', Default = 8, Min = 3, Max = 20, Rounding = 0 })
+    job('GPOHitbox', function(alive)
+        while alive() do
+            applyHitboxes(optv('GPOHitboxSize', 8))
+            task.wait(0.5)
+        end
+        restoreHitboxes()
+    end, false)
+    C.onCleanup(restoreHitboxes)
 
-if isUltimate then
-    safeLoad('features/ultimate_football.lua')
-end
+    -- ---------- Combat > Skills: standalone auto skills ----------
+    ui.skills:AddDivider()
+    T(ui.skills, 'GAAutoSkills', 'Auto Skills (loop, no farm)')
+    ui.skills:AddSlider('GASkillRange', { Text = 'Target range', Default = 120, Min = 20, Max = 400, Rounding = 0 })
+    job('GAAutoSkills', function(alive)
+        while alive() do
+            local hrp = C.root()
+            if hrp and not C.pauseReason('boss') and C.equipWeapon() then
+                local near = {}
+                for _, m in ipairs(C.liveMobs(nil)) do
+                    if Pure.dist(m.pos, C.toPos(hrp.Position)) <= Options.GASkillRange.Value then near[#near + 1] = m end
+                end
+                local t = C.nearestOf(near)
+                local tm = t and t.model
+                C.castNextSkill(t and t.pos or nil, tm and function()
+                    local r = tm.Parent and C.rootOf(tm)
+                    return r and C.toPos(r.Position) or nil
+                end or nil)
+            end
+            task.wait(0.3)
+        end
+    end, false)
 
-if isHalfPunch then
-    safeLoad('features/half_punch.lua')
-end
+    -- ---------- Combat > Misc: auto stats ----------
+    -- Events.stats:FireServer(statName, nil, amount) while Stats.SkillPoints > 0
+    local function statNamesFromUi()
+        local out = {}
+        pcall(function()
+            local main = LP.PlayerGui:FindFirstChild('Statistics')
+            main = main and main:FindFirstChild('Main')
+            local list = main and main:FindFirstChild('Stats')
+            if list then
+                for _, c in ipairs(list:GetChildren()) do
+                    if c:IsA('ImageLabel') then out[#out + 1] = c.Name end
+                end
+            end
+        end)
+        table.sort(out)
+        return out
+    end
+    T(ui.misc, 'GPOAutoStats', 'Auto stats')
+    ui.misc:AddDropdown('GPOStatPick', { Text = 'Stats to raise', Values = statNamesFromUi(), Multi = true, Default = {} })
+    ui.misc:AddButton({ Text = 'Refresh stats', Func = function() Options.GPOStatPick:SetValues(statNamesFromUi()) end })
+    job('GPOAutoStats', function(alive)
+        while alive() do
+            task.wait(1.5)
+            local points, statsRemote = C.stat('SkillPoints'), C.remote('stats')
+            local chosen, weights = {}, {}
+            for n, on in pairs(Options.GPOStatPick.Value or {}) do
+                if on then chosen[#chosen + 1] = n weights[n] = 1 end
+            end
+            table.sort(chosen)
+            if points and statsRemote and points.Value > 0 and #chosen > 0 then
+                for n, amt in pairs(Pure.splitPoints(points.Value, chosen, weights)) do
+                    if not alive() then break end
+                    C.callRemote('fire', statsRemote, n, nil, amt)
+                    task.wait(0.6)
+                end
+            end
+        end
+    end, false)
 
-if isGPO then
-    safeLoad('features/gpo.lua') -- whole GPO tab: base, ESP / boss tools, farms, skills, movement
-    safeLoad('features/gpo_record.lua') -- Record button: remotes, server events, animations, world, snapshots
-end
--- A saved config must never start a GPO farm or the recorder on its own: GPO* / GA* / GR* toggles are not saved.
-local GpoNoSaveIds = {}
-if isGPO then
-    for idx in pairs(Toggles) do
-        if idx:sub(1, 3) == 'GPO' or idx:sub(1, 2) == 'GA' or idx:sub(1, 2) == 'GR' then GpoNoSaveIds[#GpoNoSaveIds + 1] = idx end
+    -- ---------- Visuals > ESP: highlight every mob ----------
+    local espObjects = {}
+    local function clearEsp()
+        for m, o in pairs(espObjects) do
+            for _, i in ipairs(o) do pcall(function() i:Destroy() end) end
+            espObjects[m] = nil
+        end
+    end
+    T(ui.esp, 'GPOMobEsp', 'Mob ESP (every mob)')
+    job('GPOMobEsp', function(alive)
+        while alive() do
+            local seen, count = {}, 0
+            for _, t in ipairs(C.liveMobs(nil)) do
+                if count >= 60 then break end
+                count = count + 1
+                seen[t.model] = true
+                if not espObjects[t.model] then
+                    local hl = Instance.new('Highlight')
+                    hl.FillTransparency = 0.7
+                    hl.OutlineColor = Color3.fromRGB(255, 120, 200)
+                    hl.Adornee = t.model
+                    hl.Parent = t.model
+                    espObjects[t.model] = { hl }
+                end
+            end
+            for m, o in pairs(espObjects) do
+                if not seen[m] or not m.Parent then
+                    for _, i in ipairs(o) do pcall(function() i:Destroy() end) end
+                    espObjects[m] = nil
+                end
+            end
+            task.wait(1)
+        end
+        clearEsp()
+    end, false)
+    C.onCleanup(clearEsp)
+
+    -- ---------- Go > Travel ----------
+    local compassNames = {}
+    do
+        local f = RS:FindFirstChild(CFG.COMPASS)
+        for _, v in ipairs(f and f:GetChildren() or {}) do
+            if v:IsA('Vector3Value') then compassNames[#compassNames + 1] = v.Name end
+        end
+        table.sort(compassNames)
+    end
+    ui.travel:AddDropdown('GAIsland', { Text = 'Location', Values = compassNames, Default = nil, AllowNull = true,
+        Tooltip = 'ReplicatedStorage.CompassGuider (20 Vector3Values: islands, Traveling Merchant, Impel Base ...).' })
+    ui.travel:AddSlider('GAIslandLift', { Text = 'Arrive height above point', Default = 8, Min = 2, Max = 16, Rounding = 0 })
+    ui.travel:AddButton({ Text = 'Travel', Func = function()
+        local f = RS:FindFirstChild(CFG.COMPASS)
+        local v = f and Options.GAIsland.Value and f:FindFirstChild(Options.GAIsland.Value)
+        if not v then return notify('Pick a location first.') end
+        C.travelGen = C.travelGen + 1
+        local mine = C.travelGen
+        task.spawn(function()
+            setStatus('travelling to ' .. v.Name)
+            local ok = C.glideTo(Pure.arrivalPoint(C.toPos(v.Value), Options.GAIslandLift.Value),
+                function() return C.travelGen == mine end, 300)
+            setStatus(ok and ('arrived at ' .. v.Name) or 'travel stopped')
+        end)
+    end })
+    ui.travel:AddButton({ Text = 'Cancel travel', Func = function() C.travelGen = C.travelGen + 1 setStatus('travel cancelled') end })
+
+    -- ---------- World > Events: ship and announcements ----------
+    -- Record session: Events.ShipEvents.Spawn:InvokeServer("true") spawns the ship ("Caravel successfully spawned!"),
+    -- or despawns it when it is out ("Despawned Caravel!"). Events.Tools:InvokeServer("equip" | "unequip", "Caravel").
+    ui.ship:AddInput('GPOShipName', { Text = 'Ship name', Default = 'Caravel', Placeholder = 'Caravel' })
+    ui.ship:AddButton({ Text = 'Spawn / despawn ship', Func = function()
+        local r = C.events() and C.events():FindFirstChild('ShipEvents')
+        r = r and r:FindFirstChild('Spawn')
+        if not r then return notify('Events.ShipEvents.Spawn not found.') end
+        task.spawn(function() C.callRemote('invoke', r, 'true') end)
+    end })
+    ui.ship:AddButton({ Text = 'Equip ship tool', Func = function()
+        local r = C.remote('Tools')
+        if r then task.spawn(function() C.callRemote('invoke', r, 'equip', Options.GPOShipName.Value) end) end
+    end })
+    ui.ship:AddButton({ Text = 'Unequip ship tool', Func = function()
+        local r = C.remote('Tools')
+        if r then task.spawn(function() C.callRemote('invoke', r, 'unequip', Options.GPOShipName.Value) end) end
+    end })
+    ui.ship:AddDivider()
+    ui.ship:AddToggle('BG_WorldAlert', { Text = 'Announce world events', Default = true,
+        Tooltip = 'Boss arrivals and defeats, fruit drops, lava, Soul King (texts from Events.note).' })
+
+    -- ---------- Events.note watcher ----------
+    -- Server texts seen in the Record sessions:
+    --   "TP Check: 126 your Threshold: 97"  (88 / 85 a few seconds later)
+    --   "Hawk Eyes has arrived at Umi Island!" / "... has been defeated!"
+    --   "YOU GOT A DEVIL FRUIT DROP, CHECK YOUR BACKPACK!", "!!! LAVA HAS STARTED RISING !!!", "THE SOUL KING PERFORMS ..."
+    local noteRemote = C.remote('note')
+    if noteRemote then
+        C.conns[#C.conns + 1] = noteRemote.OnClientEvent:Connect(function(text)
+            C.log('server note: ' .. Pure.stripTags(tostring(text)))
+            if C.raid and C.raid.onNote then C.raid.onNote(Pure.stripTags(tostring(text))) end
+            local kind, a, b = Pure.parseNote(text)
+            if not kind then return end
+            C.log('note: ' .. kind .. ' | ' .. Pure.stripTags(text) .. ' | mover=' .. GPOMove.mode() .. ' fire=' .. tostring(tog('GPOFireSkill', true)))
+            local alertOn = tog('BG_WorldAlert', true)
+            if C.webhook and (kind == 'arrived' or kind == 'defeated' or kind == 'fruitdrop' or kind == 'lava' or kind == 'soulking') then
+                C.webhook('notes', Pure.stripTags(text))
+            end
+            if kind == 'noclip' then
+                -- a wall is 2-3 notes thick; stopping at the very first one would leave you inside it
+                local now = os.clock()
+                C.noclipNotes = C.noclipNotes or {}
+                C.noclipNotes[#C.noclipNotes + 1] = now
+                while #C.noclipNotes > 0 and now - C.noclipNotes[1] > 10 do table.remove(C.noclipNotes, 1) end
+                if #C.noclipNotes >= 3 then
+                    C.noclipBanUntil = now + 180
+                    if C.noclipOn then
+                        C.setNoclip(false)
+                        C.log('noclip switched OFF after 3 Noclip Detection notes in 10 s; automatic noclip banned for 180 s')
+                    end
+                end
+            end
+            if kind == 'tpcheck' or kind == 'axis' or kind == 'flight' or kind == 'noclip' then
+                Guard.alerts = Guard.alerts + 1
+                Guard.last = Pure.stripTags(text)
+                Guard.counts[kind] = (Guard.counts[kind] or 0) + 1
+                Guard.fastUntil = os.clock() + 6 -- the skill was not fired in time: fire faster
+                if kind == 'tpcheck' and type(b) == 'number' and b > 0 then
+                    -- the note names the limit it measured against: stay under it for a while
+                    Guard.cap, Guard.capUntil = math.max(20, b * 0.9), os.clock() + 15
+                end
+                GPOMove.lastPulse = -1e9
+                if tog('BG_AlertWatch', false) then
+                    Guard.scale = Pure.scaleAfterAlert(Guard.scale)
+                    Guard.noHopUntil = os.clock() + 4
+                    notify('Server check: ' .. Guard.last .. '. Slowing to ' .. math.floor(Guard.scale * 100) .. '%.')
+                end
+            elseif kind == 'arrived' then
+                if not Pure.norm(a):find('merchant', 1, true) then C.world.boss = { name = a, island = b, at = os.clock() } end
+                if alertOn then notify(a .. ' has arrived at ' .. b) end
+            elseif kind == 'defeated' then
+                if C.world.boss and Pure.norm(C.world.boss.name) == Pure.norm(a) then C.world.boss = nil end
+                if alertOn then notify(a .. ' was defeated') end
+            elseif kind == 'fruitdrop' then
+                if alertOn then notify('Devil fruit drop: check your backpack') end
+            elseif kind == 'lava' then
+                if C.raid then C.raid.lavaNote = os.clock() end
+                if alertOn then notify('Lava is rising') end
+            elseif kind == 'soulking' then
+                if alertOn then notify('The Soul King is performing') end
+            end
+        end)
     end
 end
 
-if isAOT then
-    safeLoad('features/aot.lua')
-end
+-- ================================================================
+--  BUILDER visuals: ESP, boss tracker, island names, streamer mode, Auto Buso, performance, servers
+--  Info and quality of life only. Every path, attribute and remote below comes from the dump.
+--  Unknowns are marked UNCONFIRMED. Nothing here touches the mouse.
+-- ================================================================
+local function buildVisuals(C)
+    local Library, Services = C.Library, C.Services
+    local Options, Toggles = C.Options, C.Toggles
 
--- ── 6. UI Settings tab ────────────────────────────────────────
-local UIGrp = Tabs['UI Settings']:AddRightGroupbox('Menu')
-UIGrp:AddButton({ Text = 'Unload', Func = function()
-    -- everything off first (every feature, not only GPO), then the GPO teardown, then the UI itself
-    for _, t in pairs(Toggles) do
-        if type(t) == 'table' and t.Value == true and type(t.SetValue) == 'function' then pcall(function() t:SetValue(false) end) end
+    local RunService  = Services.RunService
+    local Players     = Services.Players
+    local LocalPlayer = Services.LocalPlayer
+    local RepStorage  = game:GetService('ReplicatedStorage')
+    local HttpService = game:GetService('HttpService')
+    local TeleportService = game:GetService('TeleportService')
+    local Lighting    = game:GetService('Lighting')
+    local StarterGui  = game:GetService('StarterGui')
+
+    local cleanups = {}
+    local function onCleanup(fn) cleanups[#cleanups + 1] = fn end
+    if type(Library.OnUnload) == 'function' then
+        Library:OnUnload(function() for i = #cleanups, 1, -1 do pcall(cleanups[i]) end end)
     end
-    pcall(function() local g = getgenv and getgenv() or _G if type(g.GPO_UNLOAD) == 'function' then g.GPO_UNLOAD() end end)
-    Library:Unload()
-end })
-UIGrp:AddLabel('Toggle Key'):AddKeyPicker('MenuKeybind', { Default = 'End', NoUI = true, Text = 'Menu Keybind' })
-Library.ToggleKeybind = Options.MenuKeybind
+    local function connect(sig, fn) local c = sig:Connect(fn); onCleanup(function() c:Disconnect() end); return c end
+    local function on(n) return Toggles and Toggles[n] and Toggles[n].Value == true end
+    local function opt(n, d) local o = Options and Options[n]; if o and o.Value ~= nil then return o.Value end; return d end
+    local function notify(t, d) pcall(function() Library:Notify(t, d or 4) end) end
 
-ThemeManager:SetLibrary(Library)
-SaveManager:SetLibrary(Library)
-SaveManager:IgnoreThemeSettings()
-SaveManager:SetIgnoreIndexes({ 'MenuKeybind' })
-SaveManager:SetIgnoreIndexes(MiscToggleIds)
-SaveManager:SetIgnoreIndexes(GpoNoSaveIds)
-ThemeManager:SetFolder('Yazu')
-SaveManager:SetFolder('Yazu/configs')
-SaveManager:BuildConfigSection(Tabs['UI Settings'])
-ThemeManager:ApplyToTab(Tabs['UI Settings'])
--- >>> autoload gate
--- A saved config must never switch a Misc feature on (Fly, Desync, Null Strike, ...).
--- During the autoload, SetValue(true) is ignored for those toggles; saved sliders and
--- dropdowns still load. A short follow-up pass turns off anything that slipped through.
-local gatedSetValue = {}
-for _, idx in ipairs(MiscToggleIds) do
-    local toggle = Toggles[idx]
-    if toggle and type(toggle.SetValue) == 'function' then
-        local original = toggle.SetValue
-        gatedSetValue[idx] = original
-        toggle.SetValue = function(self, value)
-            if value then return end
-            return original(self, value)
+    -- ================================================================
+    --  GAME OBJECTS (dump)
+    -- ================================================================
+    -- workspace.PlayerCharacters.<name>          player characters (Humanoid, realPos)
+    -- workspace.NPCs                              streamed NPC models (attrs Sea, SpawnIsland)
+    -- ReplicatedStorage.Replication.Bosses        ObjectValues: .Value = boss Humanoid,
+    --     boss model = Value.Parent, live only while Parent == workspace.NPCs and it has a
+    --     PrimaryPart. Attrs: viewRange (ObjectValue); BossHPInactive (model);
+    --     notNPC (Humanoid) excludes it. Same filter as BossHPs L1135.
+    -- workspace.Effects.BossRespawnTimers         server BillboardGuis (template
+    --     Assets.MiscUI.BossRespawnTimer -> Frame.TextLabel). Empty in the dump: UNCONFIRMED names.
+    -- workspace.BountyCharacters                  hunted characters; attrs Bounty, NPC
+    -- Poster tools "<name>'s Bounty Poster" with Render (ObjectValue -> hunted character)
+    -- workspace.Islands.<name>                    attrs islandPosition, islandSize
+    -- PlayerGui.HealthBars.<name>                 overhead: NameT, CrewName, CrewFlag, Level,
+    --     TotalBounty, Ping (TextLabels), Ocu (StringValue "Marine"/..., child Color)
+    -- ReplicatedStorage["Stats"..Name]            Stats.BusoMastery, BusoBar (Value/MaxValue)
+    -- ReplicatedStorage.Events.Haki:FireServer("Buso")   the game's own J key
+    -- Buso is on when the character holds a NumberValue whose name has "Buso" (MeleeScript getBuso)
+    local Replication = RepStorage:FindFirstChild('Replication')
+    local BossFolder = Replication and Replication:FindFirstChild('Bosses')
+    local Events = RepStorage:FindFirstChild('Events')
+    local HakiRemote = Events and Events:FindFirstChild('Haki')
+
+    local function playerChars() return workspace:FindFirstChild('PlayerCharacters') end
+    local function npcFolder() return workspace:FindFirstChild('NPCs') end
+    local function humOf(m) return m and m:FindFirstChildOfClass('Humanoid') end
+    local function rootOf(m)
+        if not m then return nil end
+        return m.PrimaryPart or m:FindFirstChild('HumanoidRootPart') or m:FindFirstChild('Head')
+    end
+    local function posOf(m)
+        local r = rootOf(m)
+        if r then return r.Position end
+        local rp = m and m:FindFirstChild('realPos')
+        if rp and rp:IsA('CFrameValue') then return rp.Value.Position end
+        return nil
+    end
+    local function charOf(p)
+        local pc = playerChars()
+        return p.Character or (pc and pc:FindFirstChild(p.Name))
+    end
+    local function myPos()
+        return posOf(charOf(LocalPlayer)) or workspace.CurrentCamera.CFrame.Position
+    end
+    local function overhead(name)
+        local pg = LocalPlayer:FindFirstChildOfClass('PlayerGui')
+        local hb = pg and pg:FindFirstChild('HealthBars')
+        return hb and hb:FindFirstChild(name)
+    end
+    local function bountyOf(p)
+        local ls = p:FindFirstChild('leaderstats')
+        local v = ls and ls:FindFirstChild('Bounty')
+        if v and tonumber(v.Value) then return v.Value end
+        local oh = overhead(p.Name)
+        local tb = oh and oh:FindFirstChild('TotalBounty')
+        if tb and tb:IsA('TextLabel') then return Pure.parseBounty(tb.Text) end
+        local c = charOf(p)
+        return c and tonumber(c:GetAttribute('Bounty')) or nil
+    end
+    local function factionOf(p)
+        local oh = overhead(p.Name)
+        local o = oh and oh:FindFirstChild('Ocu')
+        if not o then return nil, nil end
+        local col = o:FindFirstChild('Color')
+        return o.Value, col and col.Value or nil
+    end
+
+    local islands = {}
+    local function loadIslands()
+        islands = {}
+        local f = workspace:FindFirstChild('Islands')
+        for _, m in ipairs(f and f:GetChildren() or {}) do
+            local p, s = m:GetAttribute('islandPosition'), m:GetAttribute('islandSize')
+            if typeof(p) == 'Vector3' and typeof(s) == 'Vector3' then
+                islands[#islands + 1] = { name = m.Name, pos = { x = p.X, y = p.Y, z = p.Z }, size = { x = s.X, y = s.Y, z = s.Z } }
+            end
+        end
+    end
+    pcall(loadIslands)
+    local function whereIs(v3, model)
+        if v3 then return Pure.where(islands, { x = v3.X, y = v3.Y, z = v3.Z }) end
+        local si = model and model:GetAttribute('SpawnIsland')
+        return si and ('spawns ' .. si) or '?'
+    end
+
+    local function uiParent()
+        if type(gethui) == 'function' then
+            local ok, h = pcall(gethui)
+            if ok and h then return h end
+        end
+        local ok, cg = pcall(function() return game:GetService('CoreGui') end)
+        if ok and cg then return cg end
+        return LocalPlayer:FindFirstChildOfClass('PlayerGui')
+    end
+
+    local COL = {
+        boss = Color3.fromRGB(255, 120, 40),
+        bounty = Color3.fromRGB(255, 215, 60),
+        player = Color3.fromRGB(235, 235, 235),
+        hpHi = Color3.fromRGB(80, 220, 120), hpMid = Color3.fromRGB(240, 200, 60), hpLo = Color3.fromRGB(235, 70, 70),
+    }
+    local function hpColor(f) return f > 0.6 and COL.hpHi or (f > 0.3 and COL.hpMid or COL.hpLo) end
+
+    -- ================================================================
+    --  ESP OBJECTS (one billboard + optional highlight per target)
+    -- ================================================================
+    local tags = {} -- [key] = { gui, title, info, fill, hl, adornee }
+
+    local function makeTag(key, color)
+        local gui = Instance.new('BillboardGui')
+        gui.Name, gui.AlwaysOnTop, gui.LightInfluence = 'YazuTag', true, 0
+        gui.Size, gui.StudsOffset = UDim2.fromOffset(190, 44), Vector3.new(0, 3.2, 0)
+        gui.MaxDistance = 1e6
+        local title = Instance.new('TextLabel')
+        title.BackgroundTransparency, title.Size = 1, UDim2.new(1, 0, 0, 16)
+        title.Font, title.TextSize, title.TextColor3, title.TextStrokeTransparency = Enum.Font.GothamBold, 13, color, 0.35
+        title.Parent = gui
+        local info = Instance.new('TextLabel')
+        info.BackgroundTransparency, info.Position, info.Size = 1, UDim2.fromOffset(0, 16), UDim2.new(1, 0, 0, 14)
+        info.Font, info.TextSize, info.TextColor3, info.TextStrokeTransparency = Enum.Font.Gotham, 12, Color3.new(1, 1, 1), 0.35
+        info.Parent = gui
+        local bg = Instance.new('Frame')
+        bg.Position, bg.Size = UDim2.fromOffset(35, 33), UDim2.new(1, -70, 0, 4)
+        bg.BackgroundColor3, bg.BorderSizePixel = Color3.fromRGB(35, 35, 40), 0
+        bg.Parent = gui
+        local fill = Instance.new('Frame')
+        fill.Size, fill.BorderSizePixel = UDim2.fromScale(1, 1), 0
+        fill.Parent = bg
+        gui.Parent = uiParent()
+        local t = { gui = gui, title = title, info = info, fill = fill, bar = bg }
+        tags[key] = t
+        return t
+    end
+    local function dropTag(key)
+        local t = tags[key]
+        if not t then return end
+        pcall(function() t.gui:Destroy() end)
+        if t.hl then pcall(function() t.hl:Destroy() end) end
+        tags[key] = nil
+    end
+    onCleanup(function() for k in pairs(tags) do dropTag(k) end end)
+
+    local function setHighlight(t, model, color, want)
+        if want and model then
+            if not t.hl or t.hl.Parent == nil then
+                t.hl = Instance.new('Highlight')
+                t.hl.Name, t.hl.DepthMode = 'YazuHL', Enum.HighlightDepthMode.AlwaysOnTop
+                t.hl.FillTransparency, t.hl.OutlineTransparency = 0.8, 0.1
+                t.hl.Parent = uiParent()
+            end
+            t.hl.Adornee, t.hl.FillColor, t.hl.OutlineColor = model, color, color
+        elseif t.hl then
+            pcall(function() t.hl:Destroy() end)
+            t.hl = nil
+        end
+    end
+
+    -- ================================================================
+    --  BOSSES
+    -- ================================================================
+    local function liveBosses()
+        local out = {}
+        local npcs = npcFolder()
+        for _, ov in ipairs(BossFolder and BossFolder:GetChildren() or {}) do
+            local hum = ov:IsA('ObjectValue') and ov.Value
+            local model = hum and hum.Parent
+            if hum and model and model.Parent == npcs and hum:GetAttribute('notNPC') == nil
+                and model:GetAttribute('BossHPInactive') ~= true then
+                out[ov] = { hum = hum, model = model, name = model.Name }
+            end
+        end
+        return out
+    end
+
+    local seenBosses = {} -- [ObjectValue] = name
+    local function stepBossAlerts()
+        if not BossFolder then return end
+        local now = {}
+        local live = liveBosses()
+        for ov, b in pairs(live) do if b.hum.Health > 0 then now[ov] = b.name end end
+        local added, removed = Pure.diff(seenBosses, now)
+        if on('BG_BossAlert') then
+            for _, n in ipairs(added) do
+                local b
+                for ov, x in pairs(live) do if x.name == n and not seenBosses[ov] then b = x end end
+                local p = b and posOf(b.model)
+                notify(string.format('Boss up: %s (%s%s)', n, whereIs(p, b and b.model),
+                    p and string.format(', %dm', math.floor((p - myPos()).Magnitude)) or ''), 7)
+                if on('BG_BossSound') then
+                    pcall(function()
+                        local s = Instance.new('Sound')
+                        s.SoundId, s.Volume = 'rbxassetid://4590657391', 0.6 -- UNCONFIRMED asset, any short ping works
+                        s.Parent = workspace.CurrentCamera
+                        s:Play()
+                        game:GetService('Debris'):AddItem(s, 4)
+                    end)
+                end
+            end
+            for _, n in ipairs(removed) do notify('Boss gone: ' .. n, 4) end
+        end
+        seenBosses = now
+    end
+
+    local function respawnTimers()
+        local out = {}
+        local fx = workspace:FindFirstChild('Effects')
+        local f = fx and fx:FindFirstChild('BossRespawnTimers')
+        for _, g in ipairs(f and f:GetChildren() or {}) do
+            local lbl = g:FindFirstChildWhichIsA('TextLabel', true)
+            local txt = lbl and lbl.Text or ''
+            if txt ~= '' then out[#out + 1] = string.format('%s  %s', g.Name, txt) end
+        end
+        table.sort(out)
+        return out
+    end
+
+    -- ================================================================
+    --  ESP STEP
+    -- ================================================================
+    local function bountyTargets()
+        -- name -> bounty, from BountyCharacters and from posters I carry
+        local out = {}
+        local bc = workspace:FindFirstChild('BountyCharacters')
+        for _, c in ipairs(bc and bc:GetChildren() or {}) do
+            out[c.Name] = tonumber(c:GetAttribute('Bounty')) or out[c.Name] or 0
+        end
+        if on('BG_PosterTargets') then
+            local function scan(holder)
+                for _, t in ipairs(holder and holder:GetChildren() or {}) do
+                    if t:IsA('Tool') then
+                        local r = t:FindFirstChild('Render')
+                        local who = (r and r:IsA('ObjectValue') and r.Value and r.Value.Name) or Pure.posterTarget(t.Name)
+                        if who then out[who] = out[who] or (r and r.Value and tonumber(r.Value:GetAttribute('Bounty'))) or 0 end
+                    end
+                end
+            end
+            scan(LocalPlayer:FindFirstChildOfClass('Backpack'))
+            scan(charOf(LocalPlayer))
+        end
+        return out
+    end
+
+    local function stepEsp()
+        local me = myPos()
+        local range = opt('BG_EspRange', 3000)
+        local wanted = {}  -- [key] = { model, color, title, info, frac, prio, dist }
+        local bounties = (on('BG_BountyEsp') or on('BG_PlayerEsp')) and bountyTargets() or {}
+
+        if on('BG_BossEsp') then
+            for ov, b in pairs(liveBosses()) do
+                local p = posOf(b.model)
+                if p and b.hum.Health > 0 then
+                    local d = (p - me).Magnitude
+                    local max = math.max(1, b.hum.MaxHealth)
+                    wanted[ov] = { model = b.model, color = COL.boss, prio = 3, dist = d,
+                        title = b.name .. (bounties[b.name] and '  [WANTED]' or ''),
+                        info = string.format('%s / %s  |  %dm  |  %s', Pure.fmtNum(b.hum.Health), Pure.fmtNum(max), math.floor(d), whereIs(p)),
+                        frac = b.hum.Health / max }
+                end
+            end
+        end
+
+        if on('BG_PlayerEsp') or on('BG_BountyEsp') then
+            for _, p in ipairs(Players:GetPlayers()) do
+                if p ~= LocalPlayer then
+                    local c = charOf(p)
+                    local h, pos = humOf(c), posOf(c)
+                    local isTarget = bounties[p.Name] ~= nil
+                    if h and pos and h.Health > 0 and (on('BG_PlayerEsp') or isTarget) then
+                        local d = (pos - me).Magnitude
+                        if (d <= range and d >= opt('BG_EspMinRange', 0)) or isTarget then
+                            local fac, facCol = factionOf(p)
+                            local b = bountyOf(p)
+                            local streamer = on('BG_Streamer')
+                            local name = streamer and 'player' or p.DisplayName
+                            wanted[p] = { model = c, prio = isTarget and 2 or 1, dist = d,
+                                color = isTarget and COL.bounty or (on('BG_FactionColor') and facCol) or COL.player,
+                                title = (isTarget and 'WANTED ' or '') .. name .. (fac and (' [' .. fac .. ']') or ''),
+                                info = string.format('%s%dm  |  %d hp', (b and not streamer) and ('B ' .. Pure.fmtNum(b) .. '  |  ') or '',
+                                    math.floor(d), math.floor(h.Health)),
+                                frac = h.Health / math.max(1, h.MaxHealth) }
+                        end
+                    end
+                end
+            end
+        end
+
+        -- bounty NPC targets (not players, not already tagged as bosses)
+        if on('BG_BountyEsp') then
+            local npcs = npcFolder()
+            for name, bounty in pairs(bounties) do
+                if not Players:FindFirstChild(name) then
+                    local m = npcs and npcs:FindFirstChild(name)
+                    local key = m and ('npc:' .. name)
+                    local h, p = humOf(m), posOf(m)
+                    if m and h and p and h.Health > 0 then
+                        local dup = false
+                        for _, w in pairs(wanted) do if w.model == m then dup = true; w.color = COL.bounty end end
+                        if not dup then
+                            local d = (p - me).Magnitude
+                            wanted[key] = { model = m, color = COL.bounty, prio = 2, dist = d,
+                                title = 'WANTED ' .. name,
+                                info = string.format('B %s  |  %dm  |  %s', Pure.fmtNum(bounty), math.floor(d), whereIs(p)),
+                                frac = h.Health / math.max(1, h.MaxHealth) }
+                        end
+                    end
+                end
+            end
+        end
+
+        -- highlights for the most important / nearest
+        local items = {}
+        for k, w in pairs(wanted) do items[#items + 1] = { key = k, dist = w.dist, prio = w.prio } end
+        local hlKeep = on('BG_Highlight') and Pure.pickHighlights(items, 28) or {}
+
+        for k, w in pairs(wanted) do
+            local t = tags[k] or makeTag(k, w.color)
+            local root = rootOf(w.model)
+            t.gui.Adornee = root or w.model:FindFirstChildWhichIsA('BasePart')
+            t.gui.Enabled = t.gui.Adornee ~= nil
+            t.title.Text, t.title.TextColor3 = w.title, w.color
+            t.info.Text = w.info
+            local f = math.clamp(w.frac or 0, 0, 1)
+            t.fill.Size, t.fill.BackgroundColor3 = UDim2.fromScale(f, 1), hpColor(f)
+            setHighlight(t, w.model, w.color, hlKeep[k] == true)
+        end
+        for k in pairs(tags) do if not wanted[k] then dropTag(k) end end
+    end
+
+    -- ================================================================
+    --  BOSS TRACKER PANEL (draggable list, no input capture)
+    -- ================================================================
+    local panel = {}
+    local function buildPanel()
+        local sg = Instance.new('ScreenGui')
+        sg.Name, sg.ResetOnSpawn, sg.ZIndexBehavior = 'YazuBossPanel', false, Enum.ZIndexBehavior.Sibling
+        local fr = Instance.new('Frame')
+        fr.Position, fr.Size = UDim2.new(1, -330, 0, 140), UDim2.fromOffset(310, 40)
+        fr.BackgroundColor3, fr.BackgroundTransparency, fr.BorderSizePixel = Color3.fromRGB(18, 18, 22), 0.2, 0
+        fr.Active, fr.Draggable = true, true
+        fr.Parent = sg
+        Instance.new('UICorner', fr).CornerRadius = UDim.new(0, 6)
+        local txt = Instance.new('TextLabel')
+        txt.BackgroundTransparency, txt.Position, txt.Size = 1, UDim2.fromOffset(10, 6), UDim2.new(1, -20, 1, -12)
+        txt.Font, txt.TextSize, txt.TextColor3 = Enum.Font.Code, 13, Color3.new(1, 1, 1)
+        txt.TextXAlignment, txt.TextYAlignment, txt.RichText = Enum.TextXAlignment.Left, Enum.TextYAlignment.Top, true
+        txt.Parent = fr
+        sg.Parent = uiParent()
+        panel = { gui = sg, frame = fr, text = txt }
+    end
+    local function stepPanel()
+        if not on('BG_BossPanel') then
+            if panel.gui then panel.gui.Enabled = false end
+            return
+        end
+        if not panel.gui or panel.gui.Parent == nil then buildPanel() end
+        panel.gui.Enabled = true
+        local me = myPos()
+        local rows = {}
+        for _, b in pairs(liveBosses()) do
+            local p = posOf(b.model)
+            rows[#rows + 1] = { name = b.name, hp = b.hum.Health, max = b.hum.MaxHealth,
+                dist = p and (p - me).Magnitude or nil, where = whereIs(p, b.model) }
+        end
+        local lines = { '<b>BOSSES</b> (' .. #rows .. ' up)' }
+        for _, l in ipairs(Pure.bossLines(rows)) do lines[#lines + 1] = l end
+        if #rows == 0 then lines[#lines + 1] = BossFolder and 'none loaded right now' or 'Replication.Bosses not found' end
+        local timers = respawnTimers()
+        if #timers > 0 then
+            lines[#lines + 1] = '<b>RESPAWNS</b>'
+            for _, l in ipairs(timers) do lines[#lines + 1] = l end
+        end
+        panel.text.Text = table.concat(lines, '\n')
+        panel.frame.Size = UDim2.fromOffset(310, 14 + 16 * #lines)
+    end
+    onCleanup(function() if panel.gui then pcall(function() panel.gui:Destroy() end) end panel = {} end)
+
+    -- ================================================================
+    --  STREAMER MODE (local only: hides overhead names, crews, bounties)
+    -- ================================================================
+    local HIDE = { 'NameT', 'CrewName', 'CrewFlag', 'TotalBounty', 'Level' }
+    local hidden = {} -- [GuiObject] = true
+    local playerListWas
+    local function stepStreamer()
+        local pg = LocalPlayer:FindFirstChildOfClass('PlayerGui')
+        local hb = pg and pg:FindFirstChild('HealthBars')
+        if on('BG_Streamer') then
+            for _, bb in ipairs(hb and hb:GetChildren() or {}) do
+                if not on('BG_StreamerOnlyMe') or bb.Name == LocalPlayer.Name then
+                    for _, n in ipairs(HIDE) do
+                        local g = bb:FindFirstChild(n)
+                        if g and g:IsA('GuiObject') and g.Visible then g.Visible = false; hidden[g] = true end
+                    end
+                end
+            end
+            if on('BG_StreamerList') and playerListWas == nil then
+                playerListWas = StarterGui:GetCoreGuiEnabled(Enum.CoreGuiType.PlayerList)
+                pcall(function() StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.PlayerList, false) end)
+            end
+        end
+        if not on('BG_Streamer') or not on('BG_StreamerList') then
+            if playerListWas ~= nil then
+                pcall(function() StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.PlayerList, playerListWas) end)
+                playerListWas = nil
+            end
+        end
+        if not on('BG_Streamer') and next(hidden) then
+            for g in pairs(hidden) do pcall(function() g.Visible = true end) end
+            hidden = {}
+        end
+    end
+    onCleanup(function()
+        for g in pairs(hidden) do pcall(function() g.Visible = true end) end
+        if playerListWas ~= nil then pcall(function() StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.PlayerList, playerListWas) end) end
+    end)
+
+    -- ================================================================
+    --  AUTO BUSO (same checks as the game's J key)
+    -- ================================================================
+    local lastBuso
+    local function busoActive(c)
+        for _, v in ipairs(c:GetChildren()) do
+            if v:IsA('NumberValue') and v.Name:match('Buso') then return true end
+        end
+        return false
+    end
+    local function gameCanUse()
+        if type(getrenv) ~= 'function' then return nil end
+        local ok, v = pcall(function() return getrenv()._G.canuse end)
+        if ok and type(v) == 'boolean' then return v end
+        return nil
+    end
+    -- BusoBar is a constrained value: MaxValue is a number property (Buso.lua: BusoBar.MaxValue * 0.1)
+    local function barMax(bar)
+        if not bar then return nil end
+        local ok, v = pcall(function() return bar.MaxValue end)
+        if ok and typeof(v) == 'Instance' then v = v.Value end
+        return ok and tonumber(v) or nil
+    end
+    local function stepBuso()
+        if not on('BG_AutoBuso') or not HakiRemote then return end
+        local c = charOf(LocalPlayer)
+        local h = humOf(c)
+        if not c or not h or h.Health <= 0 then return end
+        local st = RepStorage:FindFirstChild('Stats' .. LocalPlayer.Name)
+        local inner = st and st:FindFirstChild('Stats')
+        local mastery = inner and inner:FindFirstChild('BusoMastery')
+        local bar = st and st:FindFirstChild('BusoBar')
+        local ok = Pure.shouldBuso({
+            tool = c:FindFirstChildWhichIsA('Tool') ~= nil,
+            active = busoActive(c),
+            mastery = mastery and mastery.Value,
+            bar = bar and bar.Value,
+            maxBar = barMax(bar),
+            canuse = gameCanUse(),
+            now = os.clock(), last = lastBuso, cooldown = opt('BG_BusoCooldown', 3),
+        })
+        if ok then
+            lastBuso = os.clock()
+            pcall(function() HakiRemote:FireServer('Buso') end)
+        end
+    end
+
+    -- ================================================================
+    --  PERFORMANCE
+    -- ================================================================
+    local function lowGfx()
+        Lighting.GlobalShadows = false
+        Lighting.FogEnd = 1e6
+        for _, d in ipairs(workspace:GetDescendants()) do
+            if d:IsA('ParticleEmitter') or d:IsA('Trail') or d:IsA('Smoke') or d:IsA('Fire') or d:IsA('Sparkles') or d:IsA('Beam') then
+                d.Enabled = false
+            elseif d:IsA('BasePart') and d.Material ~= Enum.Material.Air then
+                d.CastShadow = false
+            end
+        end
+        for _, e in ipairs(Lighting:GetChildren()) do
+            if e:IsA('PostEffect') then e.Enabled = false end
+        end
+        pcall(function() workspace.Terrain.WaterWaveSize, workspace.Terrain.WaterReflectance = 0, 0 end)
+        pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel.Level01 end)
+        notify('Low GFX applied: shadows, particles and post effects off (rejoin to undo)', 5)
+    end
+    local function applyFpsCap()
+        if type(setfpscap) ~= 'function' then notify('Your executor has no setfpscap', 4) return end
+        local v = on('BG_FpsUnlock') and opt('BG_FpsCap', 240) or 60
+        pcall(setfpscap, v >= 1000 and 0 or v)
+    end
+
+    -- ================================================================
+    --  ANTI-AFK (no clicks, no mouse: just turns off the idle kick hook)
+    -- ================================================================
+    local afkDone = false
+    local function applyAntiAfk()
+        if not on('BG_AntiAfk') or afkDone then return end
+        if type(getconnections) ~= 'function' then notify('Anti-AFK needs getconnections in your executor', 5) return end
+        local ok = pcall(function()
+            for _, c in ipairs(getconnections(LocalPlayer.Idled)) do
+                if c.Disable then c:Disable() elseif c.Disconnect then c:Disconnect() end
+            end
+        end)
+        afkDone = ok
+        if ok then notify('Anti-AFK on (rejoin to turn it back off)', 4) end
+    end
+    task.defer(applyAntiAfk) -- on by default: a default value does not fire the toggle's callback
+
+    -- ================================================================
+    --  SERVERS
+    -- ================================================================
+    local serverList = {}
+    local function fetchServers(pages)
+        local list, cursor = {}, nil
+        for _ = 1, pages or 3 do
+            local url = string.format('https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100%s',
+                game.PlaceId, cursor and ('&cursor=' .. cursor) or '')
+            local ok, raw = pcall(function() return game:HttpGet(url) end)
+            if not ok then return list, 'could not reach the server list' end
+            local ok2, data = pcall(HttpService.JSONDecode, HttpService, raw)
+            if not ok2 or type(data) ~= 'table' then return list, 'bad server list reply' end
+            for _, sv in ipairs(data.data or {}) do list[#list + 1] = sv end
+            cursor = data.nextPageCursor
+            if not cursor then break end
+        end
+        return list
+    end
+    local function joinServer(sv)
+        notify(string.format('Joining server with %d/%d players', sv.playing, sv.maxPlayers), 4)
+        pcall(function() TeleportService:TeleportToPlaceInstance(game.PlaceId, sv.id, LocalPlayer) end)
+    end
+    local function findServers(join)
+        task.spawn(function()
+            notify('Looking for servers...', 3)
+            local list, err = fetchServers(opt('BG_ServerPages', 3))
+            serverList = Pure.smallServers(list, game.JobId, opt('BG_ServerMax', 5), 20)
+            local names = {}
+            for i, sv in ipairs(serverList) do
+                names[i] = string.format('%d) %d/%d players%s', i, sv.playing, sv.maxPlayers,
+                    tonumber(sv.ping) and string.format(', %dms', math.floor(sv.ping)) or '')
+            end
+            if Options.BG_ServerPick then
+                Options.BG_ServerPick:SetValues(#names > 0 and names or { '(none found)' })
+                Options.BG_ServerPick:SetValue(names[1] or '(none found)')
+            end
+            if #serverList == 0 then
+                notify('No small server found' .. (err and (' (' .. err .. ')') or ''), 5)
+            elseif join then
+                joinServer(serverList[1])
+            else
+                notify(string.format('%d small servers, smallest has %d players', #serverList, serverList[1].playing), 5)
+            end
+        end)
+    end
+
+    -- ================================================================
+    --  CAMERA FOV + ISLAND LABELS
+    -- ================================================================
+    local fovWas
+    local function stepFov()
+        local cam = workspace.CurrentCamera
+        if not cam then return end
+        if on('BG_Fov') then
+            if fovWas == nil then fovWas = cam.FieldOfView end
+            local want = opt('BG_FovValue', 90)
+            if math.abs(cam.FieldOfView - want) > 0.5 then cam.FieldOfView = want end
+        elseif fovWas ~= nil then
+            cam.FieldOfView = fovWas
+            fovWas = nil
+        end
+    end
+    onCleanup(function() if fovWas and workspace.CurrentCamera then workspace.CurrentCamera.FieldOfView = fovWas end end)
+
+    -- One label per island, from workspace.Islands islandPosition (same list the
+    -- "where" text uses). Shows name + distance; far islands stay visible.
+    local islandTags = {}
+    local function clearIslandTags()
+        for _, t in pairs(islandTags) do pcall(function() t.gui:Destroy(); t.anchor:Destroy() end) end
+        islandTags = {}
+    end
+    onCleanup(clearIslandTags)
+    local function stepIslands()
+        if not on('BG_IslandEsp') then
+            if next(islandTags) then clearIslandTags() end
+            return
+        end
+        if not next(islandTags) then
+            if #islands == 0 then pcall(loadIslands) end
+            for _, isl in ipairs(islands) do
+                local anchor = Instance.new('Part')
+                anchor.Name, anchor.Anchored, anchor.CanCollide, anchor.CanQuery, anchor.CanTouch = 'YazuIsland', true, false, false, false
+                anchor.Transparency, anchor.Size = 1, Vector3.new(1, 1, 1)
+                anchor.Position = Vector3.new(isl.pos.x, isl.pos.y + isl.size.y / 2 + 20, isl.pos.z)
+                anchor.Parent = workspace.CurrentCamera
+                local gui = Instance.new('BillboardGui')
+                gui.AlwaysOnTop, gui.LightInfluence, gui.MaxDistance = true, 0, 1e6
+                gui.Size, gui.Adornee = UDim2.fromOffset(180, 30), anchor
+                local lbl = Instance.new('TextLabel')
+                lbl.BackgroundTransparency, lbl.Size = 1, UDim2.fromScale(1, 1)
+                lbl.Font, lbl.TextSize, lbl.TextColor3, lbl.TextStrokeTransparency = Enum.Font.GothamBold, 13, Color3.fromRGB(120, 210, 255), 0.3
+                lbl.Parent = gui
+                gui.Parent = uiParent()
+                islandTags[isl.name] = { gui = gui, anchor = anchor, lbl = lbl }
+            end
+        end
+        local me = myPos()
+        for name, t in pairs(islandTags) do
+            t.lbl.Text = string.format('%s  %dm', name, math.floor((t.anchor.Position - me).Magnitude))
+        end
+    end
+
+    -- ================================================================
+    --  LOOP
+    -- ================================================================
+    local acc, accSlow, last = 0, 0, os.clock()
+    connect(RunService.Heartbeat, function()
+        local now = os.clock()
+        local dt = now - last
+        last = now
+        acc, accSlow = acc + dt, accSlow + dt
+        if acc < 0.15 then return end
+        acc = 0
+        pcall(stepEsp)
+        pcall(stepBuso)
+        pcall(stepStreamer)
+        pcall(stepFov)
+        if accSlow >= 0.5 then
+            accSlow = 0
+            pcall(stepBossAlerts)
+            pcall(stepPanel)
+            pcall(stepIslands)
+        end
+    end)
+    -- the first scan only records what is already up, so joining doesn't spam alerts
+    pcall(function()
+        for ov, b in pairs(liveBosses()) do if b.hum.Health > 0 then seenBosses[ov] = b.name end end
+    end)
+
+    -- ================================================================
+
+    -- ================================================================
+    --  UI (the groups come from the layout builder)
+    -- ================================================================
+    local EspG = C.ui.esp
+    EspG:AddToggle('BG_BossEsp', { Text = 'Boss ESP', Default = false })
+    EspG:AddToggle('BG_PlayerEsp', { Text = 'Player ESP', Default = false })
+    EspG:AddToggle('BG_BountyEsp', { Text = 'Bounty Targets', Default = false })
+    EspG:AddToggle('BG_PosterTargets', { Text = 'Include My Posters', Default = true })
+    EspG:AddToggle('BG_FactionColor', { Text = 'Faction Colors', Default = true })
+    EspG:AddToggle('BG_Highlight', { Text = 'Highlights', Default = true })
+    EspG:AddSlider('BG_EspRange', { Text = 'Max Range', Default = 3000, Min = 100, Max = 20000, Rounding = 0 })
+    EspG:AddSlider('BG_EspMinRange', { Text = 'Min Range', Default = 0, Min = 0, Max = 50, Rounding = 0, Tooltip = 'Hide players closer than this.' })
+    EspG:AddToggle('BG_IslandEsp', { Text = 'Island Names', Default = false })
+
+    local BossG = C.ui.bossTrack
+    BossG:AddToggle('BG_BossPanel', { Text = 'Boss List', Default = false })
+    BossG:AddToggle('BG_BossAlert', { Text = 'Spawn Alerts', Default = true })
+    BossG:AddToggle('BG_BossSound', { Text = 'Alert Sound', Default = true })
+    BossG:AddButton({ Text = 'Who Is Up?', Func = function()
+        local me, parts = myPos(), {}
+        for _, b in pairs(liveBosses()) do
+            local p = posOf(b.model)
+            parts[#parts + 1] = string.format('%s (%s%s)', b.name, whereIs(p, b.model), p and string.format(', %dm', math.floor((p - me).Magnitude)) or '')
+        end
+        table.sort(parts)
+        notify(#parts > 0 and table.concat(parts, '  |  ') or 'No bosses loaded right now', 8)
+    end })
+    if not BossFolder then BossG:AddLabel('!! Replication.Bosses not found: boss features idle', true) end
+
+    local MeG = C.ui.streamer
+    MeG:AddToggle('BG_Streamer', { Text = 'Streamer Mode', Default = false })
+    MeG:AddToggle('BG_StreamerOnlyMe', { Text = 'Only My Tag', Default = false })
+    MeG:AddToggle('BG_StreamerList', { Text = 'Hide Player List', Default = true })
+
+    -- Auto Buso (Combat > Misc): same checks as the game's J key
+    local MiscG = C.ui.misc
+    MiscG:AddDivider()
+    MiscG:AddToggle('BG_AutoBuso', { Text = 'Auto Buso Haki', Default = true })
+    MiscG:AddSlider('BG_BusoCooldown', { Text = 'Retry Every (s)', Default = 3, Min = 2, Max = 15, Rounding = 1 })
+    if not HakiRemote then MiscG:AddLabel('!! Events.Haki not found: auto Buso off', true) end
+    C.toggleIds[#C.toggleIds + 1] = 'BG_AutoBuso'
+
+    local PerfG = C.ui.perf
+    PerfG:AddButton({ Text = 'Low GFX', Func = lowGfx })
+    PerfG:AddToggle('BG_Fov', { Text = 'FOV Changer', Default = false })
+    PerfG:AddSlider('BG_FovValue', { Text = 'FOV', Default = 90, Min = 30, Max = 120, Rounding = 0 })
+    PerfG:AddToggle('BG_FpsUnlock', { Text = 'FPS Unlock', Default = false, Callback = applyFpsCap })
+    PerfG:AddSlider('BG_FpsCap', { Text = 'FPS Cap', Default = 240, Min = 30, Max = 1000, Rounding = 0,
+        Callback = function() if on('BG_FpsUnlock') then applyFpsCap() end end })
+    PerfG:AddToggle('BG_AntiAfk', { Text = 'Anti-AFK', Default = true, Callback = applyAntiAfk })
+
+    local SrvG = C.ui.servers
+    SrvG:AddSlider('BG_ServerMax', { Text = 'Max Players', Default = 5, Min = 0, Max = 30, Rounding = 0 })
+    SrvG:AddSlider('BG_ServerPages', { Text = 'Pages To Scan', Default = 3, Min = 1, Max = 10, Rounding = 0 })
+    SrvG:AddButton({ Text = 'Join Smallest Server', Func = function() findServers(true) end })
+    SrvG:AddButton({ Text = 'Find Small Servers', Func = function() findServers(false) end })
+    SrvG:AddDropdown('BG_ServerPick', { Text = 'Small Servers', Values = { '(press Find)' }, Default = 1 })
+    SrvG:AddButton({ Text = 'Join Selected', Func = function()
+        local i = tonumber(tostring(Options.BG_ServerPick.Value or ''):match('^(%d+)%)'))
+        if not i or not serverList[i] then notify('Press Find Small Servers first', 4) return end
+        joinServer(serverList[i])
+    end })
+    SrvG:AddButton({ Text = 'Rejoin', Func = function()
+        pcall(function() TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, LocalPlayer) end)
+    end })
+
+    -- A keybind on every main toggle (press to flip it). Obsidian/Linoria API.
+    for _, id in ipairs({ 'BG_BossEsp', 'BG_PlayerEsp', 'BG_BountyEsp', 'BG_IslandEsp', 'BG_BossPanel', 'BG_BossAlert',
+        'BG_AutoBuso', 'BG_Streamer', 'BG_Fov', 'BG_FpsUnlock' }) do
+        local t = Toggles[id]
+        if t and type(t.AddKeyPicker) == 'function' then
+            pcall(function() t:AddKeyPicker(id .. 'Key', { Default = 'None', SyncToggleState = true, Mode = 'Toggle', Text = t.Text or id }) end)
         end
     end
 end
-SaveManager:LoadAutoloadConfig()
-for idx, original in pairs(gatedSetValue) do Toggles[idx].SetValue = original end
-task.delay(1.5, function()
-    for _, idx in ipairs(MiscToggleIds) do
-        local toggle = Toggles[idx]
-        if toggle and toggle.Value then toggle:SetValue(false) end
-    end
-end)
--- <<< autoload gate
 
-print("version0.0126")
+-- ================================================================
+--  BUILDER movement: anti-stun, jump tricks, speed, fly, water walk, sprint
+-- ================================================================
+local function buildMovement(C)
+    local UIS, Options, Toggles, ui = C.UIS, C.Options, C.Toggles, C.ui
+    local G = ui.moveTools
+
+    local T = function(id, text, default, tip) return C.T(G, id, text, default, tip) end
+    T('GAAntiStun', 'Anti-Stun')
+    T('GAInfJump', 'Infinite Jump')
+    T('GAFakeGeppo', 'Air dash on jump (fires Geppo skill)', false,
+        'Local velocity plus one skill fire. For longer moves use Fly or the Mover in General Settings.')
+    G:AddSlider('GAGeppoPower', { Text = 'Air dash power', Default = 60, Min = 20, Max = 150, Rounding = 0 })
+    T('GASpeedHack', 'Speed Hack (fires Geppo skill)')
+    G:AddSlider('GASpeedBoost', { Text = 'Speed Boost', Default = 30, Min = 15, Max = 100, Rounding = 0 })
+    T('GAFly', 'Fly')
+    G:AddDropdown('GAFlyMode', { Text = 'Fly mode', Values = { 'Geppo hops', 'Velocity' }, Default = 2,
+        Tooltip = 'Geppo hops: W A S D and Space / Ctrl choose the direction, each hop goes through the game\'s Geppo skill remote. Velocity: sets the character velocity every frame (what the server flagged before).' })
+    G:AddSlider('GAFlySpeed', { Text = 'Velocity fly speed', Default = 70, Min = 10, Max = 250, Rounding = 0 })
+    G:AddToggle('GAFlySafe', { Text = 'Apply the limits to Velocity fly', Default = false })
+    T('GAJesus', 'Water walk (Jesus)')
+
+    local function character() return C.character() end
+
+    -- Anti-Stun: Modules.HumanoidChecks.inspect treats any ObjectValue child of the character (except playerOwner or
+    -- one with attribute NoStun) as "stunned"; _G.allowJumpWhileStunned lets Movements jump through it.
+    -- Client-side only: whether the SERVER also stuns is unconfirmed.
+    local function antiStunTick()
+        local char = character()
+        if not char then return end
+        GG.allowJumpWhileStunned = true
+        for _, c in ipairs(char:GetChildren()) do
+            if c:IsA('ObjectValue') and c.Name ~= 'playerOwner' and c:GetAttribute('NoStun') == nil then
+                pcall(function() c:Destroy() end)
+            end
+        end
+    end
+
+    local lastDash = 0
+    C.conns[#C.conns + 1] = UIS.JumpRequest:Connect(function()
+        local hum, hrp = C.humanoid(), C.root()
+        if not hum or not hrp or hum.Health <= 0 then return end
+        local airborne = hum.FloorMaterial == Enum.Material.Air
+        if Toggles.GAInfJump.Value and airborne then
+            hum:ChangeState(Enum.HumanoidStateType.Jumping)
+        elseif Toggles.GAFakeGeppo.Value and airborne and os.clock() - lastDash > 0.45 then
+            lastDash = os.clock()
+            GPOMove.lastPulse = -1e9
+            local cam = workspace.CurrentCamera
+            local dir = hum.MoveDirection.Magnitude > 0.1 and hum.MoveDirection or (cam and cam.CFrame.LookVector * Vector3.new(1, 0, 1)) or Vector3.zero
+            local p = Options.GAGeppoPower.Value
+            local vy = GPOSafe.on() and math.min(p * 0.9, GPOSafe.maxVy()) or p * 0.9
+            hrp.AssemblyLinearVelocity = Vector3.new(dir.X * p, vy, dir.Z * p)
+            GPOMove.pulse(Vector3.new(dir.X, 0, dir.Z))
+        end
+    end)
+
+    -- Water walk. The sea is not Terrain water: SwimClientV2 puts you in the water when HumanoidRootPart.Y + 1 <
+    -- _G.getWavePosition(position). So an invisible platform sits exactly at the wave height under you and you are
+    -- lifted to standing height (bounded vertical speed). Unconfirmed in game.
+    local jesusPart
+    local function jesusOff()
+        if jesusPart then pcall(function() jesusPart:Destroy() end) jesusPart = nil end
+    end
+    local function jesusTick(dt)
+        local hrp, hum = C.root(), C.humanoid()
+        if not hrp or not hum then return end
+        local pos = C.toPos(hrp.Position)
+        local wave = GPOSafe.wave(pos)
+        if not wave then return jesusOff() end
+        local floorY, kind = GPOSafe.floorY(pos)
+        if kind == 'ground' and floorY and floorY >= wave - 1.5 then return jesusOff() end -- on an island or ship
+        local stand = hum.HipHeight + hrp.Size.Y / 2
+        if pos.y > wave + stand + 8 then return jesusOff() end -- high in the air
+        if not jesusPart then
+            jesusPart = Instance.new('Part')
+            jesusPart.Name = 'GAWaterWalk'
+            jesusPart.Size = Vector3.new(18, 1, 18)
+            jesusPart.Anchored = true
+            jesusPart.Transparency = 1
+            jesusPart.Parent = workspace
+        end
+        jesusPart.CanCollide = true
+        jesusPart.CFrame = CFrame.new(pos.x, wave - 0.5, pos.z)
+        local w = Pure.waterStand(wave, pos.y, stand)
+        if w.swimming or w.lift > 0.3 then
+            local step = math.min(w.lift, (GPOSafe.on() and GPOSafe.maxVy() or 40) * dt)
+            hrp.CFrame = hrp.CFrame + Vector3.new(0, step, 0)
+            local v = hrp.AssemblyLinearVelocity
+            hrp.AssemblyLinearVelocity = Vector3.new(v.X, 0, v.Z)
+        end
+    end
+
+    local function flyInput()
+        local cam = workspace.CurrentCamera
+        if not cam then return Vector3.zero end
+        local d = Vector3.zero
+        local function down(k) return UIS:IsKeyDown(k) end
+        if down(Enum.KeyCode.W) then d = d + cam.CFrame.LookVector end
+        if down(Enum.KeyCode.S) then d = d - cam.CFrame.LookVector end
+        if down(Enum.KeyCode.D) then d = d + cam.CFrame.RightVector end
+        if down(Enum.KeyCode.A) then d = d - cam.CFrame.RightVector end
+        if down(Enum.KeyCode.Space) then d = d + Vector3.yAxis end
+        if down(Enum.KeyCode.LeftControl) then d = d - Vector3.yAxis end
+        return d
+    end
+
+    local function flyTick(dt)
+        local hrp, hum = C.root(), C.humanoid()
+        if not hrp or not hum then return end
+        local d = flyInput()
+        if Options.GAFlyMode.Value == 'Geppo hops' then
+            if d.Magnitude > 0 then GPOMove.hopDir(d.Unit) end
+            if not GPOMove.flying() then hrp.AssemblyLinearVelocity = Vector3.zero end -- hover between hops
+            return
+        end
+        local v = d.Magnitude > 0 and d.Unit * Options.GAFlySpeed.Value or Vector3.zero
+        GPOMove.pulse(d.Magnitude > 0 and d or nil) -- the server must see the skill while we are off the ground
+        if GPOSafe.on() and Toggles.GAFlySafe.Value then
+            local vy = math.clamp(v.Y, -GPOSafe.maxVy() * 2.5, GPOSafe.maxVy())
+            local floorY = GPOSafe.floorY({ x = hrp.Position.X, y = hrp.Position.Y, z = hrp.Position.Z })
+            if floorY and hrp.Position.Y > floorY + GPOSafe.maxHeight() and vy > 0 then vy = 0 end
+            v = Vector3.new(v.X, vy, v.Z)
+        end
+        hrp.AssemblyLinearVelocity = v
+    end
+
+    C.onHeartbeat(function(dt)
+        if Toggles.GAAntiStun.Value then antiStunTick() end
+        if Toggles.GASpeedHack.Value and not Toggles.GAFly.Value then
+            local hrp, hum = C.root(), C.humanoid()
+            if hrp and hum and hum.MoveDirection.Magnitude > 0.1 then
+                hrp.CFrame = hrp.CFrame + hum.MoveDirection * (Options.GASpeedBoost.Value * dt)
+                GPOMove.pulse(hum.MoveDirection)
+            end
+        end
+        if Toggles.GAFly.Value then flyTick(dt) end
+        if Toggles.GAJesus.Value then jesusTick(dt) else jesusOff() end
+    end)
+
+    -- ---------- mover trial ----------
+    -- Walks the same out-and-back route (120 studs each way along +X) once per setting and counts the server notes
+    -- (TP Check, Axis, Flight, Noclip) each one earned, then keeps the best setting. Stand in open space.
+    local TRIALS = {
+        { 'Hops (game Geppo)', 'Geppo / Sky Walk', true, 0.3, 60 },
+        { 'Velocity, fire 0.3 s, 60', 'Velocity', true, 0.3, 60 },
+        { 'Velocity, fire 0.2 s, 60', 'Velocity', true, 0.2, 60 },
+        { 'Velocity, fire 0.2 s, 80', 'Velocity', true, 0.2, 80 },
+        { 'Body velocity, fire 0.3 s, 60', 'Body velocity', true, 0.3, 60 },
+        { 'Body velocity, fire 0.2 s, 80', 'Body velocity', true, 0.2, 80 },
+        { 'Glide, fire 0.2 s, 60', 'Glide', true, 0.2, 60 },
+        { 'Glide, NO fire, 60 (control)', 'Glide', false, 0.3, 60 },
+    }
+    local trialBusy = false
+    local function runTrial()
+        if trialBusy then return C.notify('A mover trial is already running.') end
+        local hrp0 = C.root()
+        if not hrp0 then return C.notify('No character.') end
+        trialBusy = true
+        local gen = C.travelGen
+        task.spawn(function()
+            local saved = {
+                mode = Options.GPOMoveMode.Value, fire = Toggles.GPOFireSkill.Value, pulse = Options.GPOPulse.Value,
+                speed = Options.GPOSpeed.Value, cap = Toggles.GPOAdaptiveCap and Toggles.GPOAdaptiveCap.Value,
+            }
+            local origin = C.toPos(hrp0.Position)
+            local out = { x = origin.x + 120, y = origin.y, z = origin.z }
+            local results = {}
+            C.log('=== mover trial: origin ' .. string.format('%.0f %.0f %.0f', origin.x, origin.y, origin.z) .. ' ===')
+            C.notify('Mover trial started: ' .. #TRIALS .. ' runs, about 2 minutes. Panic stop cancels it.')
+            if Toggles.GPOAdaptiveCap then Toggles.GPOAdaptiveCap:SetValue(false) end -- measure the raw setting
+            local function alive() return trialBusy and C.travelGen == gen end
+            for _, t in ipairs(TRIALS) do
+                if not alive() then break end
+                Options.GPOMoveMode:SetValue(t[2])
+                Toggles.GPOFireSkill:SetValue(t[3])
+                Options.GPOPulse:SetValue(t[4])
+                Options.GPOSpeed:SetValue(t[5])
+                Guard.cap, Guard.capUntil, Guard.scale = nil, 0, 1
+                local a0, p0, t0 = Guard.alerts, GPOMove.pulses, os.clock()
+                for _, pt in ipairs({ out, origin }) do
+                    if alive() then C.glideRaw(pt, alive, 14) end
+                end
+                local dur = os.clock() - t0
+                task.wait(4) -- late notes
+                local r = { label = t[1], notes = Guard.alerts - a0, dur = dur, fires = GPOMove.pulses - p0, t = t }
+                results[#results + 1] = r
+                C.log(string.format('trial "%s": %d server notes, %.1fs, %d skill fires', r.label, r.notes, r.dur, r.fires))
+                task.wait(4) -- let the server threshold fall back
+            end
+            -- restore, then keep the best finished run: fewest notes, then fastest
+            Options.GPOMoveMode:SetValue(saved.mode)
+            Toggles.GPOFireSkill:SetValue(saved.fire)
+            Options.GPOPulse:SetValue(saved.pulse)
+            Options.GPOSpeed:SetValue(saved.speed)
+            if Toggles.GPOAdaptiveCap then Toggles.GPOAdaptiveCap:SetValue(saved.cap ~= false) end
+            Guard.cap, Guard.capUntil = nil, 0
+            trialBusy = false
+            if #results == 0 then return C.notify('Mover trial cancelled.') end
+            table.sort(results, function(a, b)
+                if a.notes ~= b.notes then return a.notes < b.notes end
+                return a.dur < b.dur
+            end)
+            local best = results[1]
+            local t = best.t
+            Options.GPOMoveMode:SetValue(t[2])
+            Toggles.GPOFireSkill:SetValue(t[3])
+            Options.GPOPulse:SetValue(t[4])
+            Options.GPOSpeed:SetValue(t[5])
+            for i, r in ipairs(results) do C.log(string.format('rank %d: %s | %d notes | %.1fs', i, r.label, r.notes, r.dur)) end
+            C.notify(string.format('Trial done. Best: %s (%d notes, %.1fs). Applied it; full ranking is in the log.', best.label, best.notes, best.dur))
+        end)
+    end
+    G:AddButton({ Text = 'Run mover trial (8 runs, 240 studs each)', Func = runTrial,
+        Tooltip = 'Stand in open space or air. Tries each mover and skill-fire setting on the same route, counts the server notes each one earns, then applies the best. Results go to the debug log.' })
+
+    -- ---------- hover trial ----------
+    -- Holds one point in the air for 10 s per mover and height, counts the server notes (Flight Strike, TP Check ...) each one
+    -- earns, and aborts a run at 2 notes so it cannot reach a kick. Heights go up only while the mover stays clean. At the end
+    -- it applies the mover with the highest clean height and sets the hover cap to it. Everything is written to the log.
+    local HOVER_MODES = {
+        { 'Velocity', 'Velocity', true, 0.3 },
+        { 'Body velocity', 'Body velocity', true, 0.3 },
+        { 'Glide', 'Glide', true, 0.3 },
+        { 'Cyborg Flight', 'Cyborg Flight', false, 0.3 },
+    }
+    local HOVER_HEIGHTS = { 12, 20, 30, 40 }
+    local hoverBusy = false
+    local function runHoverTrial()
+        if hoverBusy or trialBusy then return C.notify('A trial is already running.') end
+        local hrp0 = C.root()
+        if not hrp0 then return C.notify('No character.') end
+        hoverBusy = true
+        local gen = C.travelGen
+        task.spawn(function()
+            local saved = {
+                mode = Options.GPOMoveMode.Value, fire = Toggles.GPOFireSkill.Value,
+                cap = Toggles.GPOAdaptiveCap and Toggles.GPOAdaptiveCap.Value,
+            }
+            local origin = C.toPos(hrp0.Position)
+            local floorY = GPOSafe.floorY(origin) or origin.y
+            local function alive() return hoverBusy and C.travelGen == gen end
+            C.log(string.format('=== hover trial: origin %.0f %.0f %.0f, floor %.1f ===', origin.x, origin.y, origin.z, floorY))
+            C.notify('Hover trial started. Stand in open space; it aborts a run at 2 server notes. Panic stop cancels.')
+            if Toggles.GPOAdaptiveCap then Toggles.GPOAdaptiveCap:SetValue(false) end
+            local best, results = nil, {}
+            for _, m in ipairs(HOVER_MODES) do
+                if not alive() then break end
+                Options.GPOMoveMode:SetValue(m[2])
+                Toggles.GPOFireSkill:SetValue(m[3])
+                Options.GPOPulse:SetValue(m[4])
+                local cleanTop = 0
+                for _, h in ipairs(HOVER_HEIGHTS) do
+                    if not alive() then break end
+                    local point = { x = origin.x, y = floorY + h, z = origin.z }
+                    Guard.cap, Guard.capUntil, Guard.scale = nil, 0, 1
+                    local a0, ac0 = Guard.alerts, (C.character() and C.character():GetAttribute('AntiCheatTriggers')) or 0
+                    C.glideRaw(point, alive, 14)
+                    local t0, aborted = os.clock(), false
+                    while alive() and os.clock() - t0 < 10 do
+                        local hrp = C.root()
+                        if not hrp then break end
+                        local dt = C.RunService.Heartbeat:Wait()
+                        local nextPos = GPOSafe.step(C.toPos(hrp.Position), point, 40, dt)
+                        if not C.placeAt(nextPos, nil) then break end
+                        if Guard.alerts - a0 >= 2 then aborted = true break end
+                    end
+                    task.wait(2)
+                    local notes = Guard.alerts - a0
+                    local ac1 = (C.character() and C.character():GetAttribute('AntiCheatTriggers')) or 0
+                    C.log(string.format('hover "%s" at %d: %d notes, AntiCheatTriggers %s -> %s%s, stamina %s', m[1], h, notes, tostring(ac0), tostring(ac1), aborted and ' (aborted)' or '',
+                        (function() local v, mx = GPOMove.stamina() return v and string.format('%d/%d', v, mx or 0) or '?' end)()))
+                    results[#results + 1] = { mode = m, height = h, notes = notes }
+                    if notes == 0 then cleanTop = h else break end
+                    task.wait(5) -- let the server thresholds fall back
+                end
+                C.log(string.format('hover result: %s is clean up to %d studs', m[1], cleanTop))
+                if cleanTop > 0 and (not best or cleanTop > best.top) then best = { mode = m, top = cleanTop } end
+                task.wait(6)
+            end
+            Options.GPOMoveMode:SetValue(saved.mode)
+            Toggles.GPOFireSkill:SetValue(saved.fire)
+            if Toggles.GPOAdaptiveCap then Toggles.GPOAdaptiveCap:SetValue(saved.cap ~= false) end
+            Guard.cap, Guard.capUntil = nil, 0
+            hoverBusy = false
+            if not best then return C.notify('Hover trial ended with no clean height (see the log).') end
+            Options.GPOMoveMode:SetValue(best.mode[2])
+            Toggles.GPOFireSkill:SetValue(best.mode[3])
+            Options.GPOHoverCap:SetValue(best.top)
+            C.log(string.format('hover trial best: %s at %d studs (applied; hover cap set to %d)', best.mode[1], best.top, best.top))
+            C.notify(string.format('Hover trial done. Best: %s, clean up to %d studs. Applied. Details are in the log.', best.mode[1], best.top))
+        end)
+    end
+    G:AddButton({ Text = 'Run hover trial (holds heights 12-40)', Func = runHoverTrial,
+        Tooltip = 'Holds a point in the air for 10 s per mover and height, counts server notes, aborts at 2 notes, then applies the mover with the highest clean height and sets the hover cap to it. Stand in open space.' })
+
+    -- Sprint through the game's own Run callback (General Settings > Move)
+    Toggles.GPOSprint:OnChanged(function()
+        if not GPOMove.setSprint(Toggles.GPOSprint.Value) and Toggles.GPOSprint.Value then
+            C.notify('Run callback not found (Backpack.InputCallbacks.Callbacks.Run).')
+        end
+    end)
+
+    C.onCleanup(function()
+        jesusOff()
+        GPOMove.setSprint(false)
+    end)
+end
+
+-- ================================================================
+--  BUILDER raid: survive the Law raid (and anything else with rising lava)
+--  Dump facts (Universal_7465136166_1796188449): Workspace.Islands["Rose Kingdom"].Factory holds Lava (a MeshPart with a
+--  TouchInterest), BossSpawn, FactoryEntrence, factoryArea, FrontDoor, NPCSpawns. The Slime Core itself is not in the
+--  dump (it only exists during the raid), so its name is a setting. The rest is generic:
+--    * low-HP retreat: rise to 13 above the floor (>15 trips Flight Strike) and Self Repair until healed
+--    * lava: parts whose own or parent name contains "lava" set a floor the movement never goes under
+--      (the part names are an ASSUMPTION; the log prints the surface height it found so you can check it)
+--    * return: you save the door and arena points yourself, and after a respawn it noclips back to them
+-- ================================================================
+local function buildRaid(C)
+    local Options, Toggles, ui, LP, RunService = C.Options, C.Toggles, C.ui, C.LocalPlayer, C.RunService
+    local g = ui.gSafe
+    local raid = { door = nil, arena = nil, returning = false, retreating = false, retreatY = nil, lavaNote = -1e9 }
+    C.raid = raid
+
+    -- exact paths from the dump (the whole tree is streamed, so each one can be nil until you are close)
+    local function factoryModel()
+        local isl = workspace:FindFirstChild('Islands')
+        local rk = isl and isl:FindFirstChild('Rose Kingdom')
+        return rk and rk:FindFirstChild('Factory')
+    end
+    local function factoryPoint(name)
+        local f = factoryModel()
+        local part = f and f:FindFirstChild(name)
+        return part and part:IsA('BasePart') and C.toPos(part.Position) or nil
+    end
+    raid.coreStand, raid.coreAim = nil, nil
+    -- Saved points survive a rejoin or re-execute: they are written to GPO_raid_points.json in the executor workspace.
+    local POINTS_FILE = 'GPO_raid_points.json'
+    local POINT_KEYS = { 'door', 'arena', 'coreStand', 'coreAim' }
+    function raid.savePoints()
+        if type(writefile) ~= 'function' then return false end
+        local data = {}
+        for _, k in ipairs(POINT_KEYS) do
+            local pt = raid[k]
+            if pt then data[k] = { x = pt.x, y = pt.y, z = pt.z } end
+        end
+        local ok = pcall(function() writefile(POINTS_FILE, game:GetService('HttpService'):JSONEncode(data)) end)
+        if not ok then C.log('raid points: could not write ' .. POINTS_FILE) end
+        return ok
+    end
+    function raid.loadPoints()
+        if type(readfile) ~= 'function' or type(isfile) ~= 'function' then return end
+        local okF, exists = pcall(isfile, POINTS_FILE)
+        if not okF or not exists then return end
+        local ok, data = pcall(function() return game:GetService('HttpService'):JSONDecode(readfile(POINTS_FILE)) end)
+        if not ok or type(data) ~= 'table' then C.log('raid points: ' .. POINTS_FILE .. ' unreadable') return end
+        for _, k in ipairs(POINT_KEYS) do
+            local pt = data[k]
+            if type(pt) == 'table' and Pure.validPos(pt) then raid[k] = { x = pt.x, y = pt.y, z = pt.z } end
+        end
+        C.log('raid points: loaded from ' .. POINTS_FILE)
+    end
+    -- is a raid running? Lava risen above its resting height, a "LAVA HAS STARTED RISING" note, or live raid targets. Latched
+    -- for the session once seen, so a death far from the Factory (no targets streamed in) still counts. Log cd52ede7: with the
+    -- toggle on and no raid running, the script crossed the whole map toward BossSpawn through walls and was kicked.
+    function raid.isActive(nTargets)
+        local f = factoryModel()
+        local lava = f and f:FindFirstChild('Lava')
+        if lava and lava:IsA('BasePart') then
+            local y = lava.Position.Y
+            if not raid.lavaBase or y < raid.lavaBase then raid.lavaBase = y end
+            -- while the Factory is loaded the answer is live (so the latch drops when the raid has ended); streamed out, it is kept
+            raid.wasActive = raid.noteOpen == true or (y > raid.lavaBase + 3) or os.clock() - raid.lavaNote < 1500 or (nTargets or 0) > 0
+        elseif os.clock() - raid.lavaNote < 1500 or (nTargets or 0) > 0 then
+            raid.wasActive = true
+        end
+        return raid.wasActive == true
+    end
+    raid.loadPoints() -- was never called before: saved door/arena/core points were ignored after a re-execute
+    -- lava above its resting height right now (covers starting the script in the middle of a raid, when no note was seen)
+    function raid.lavaRisen()
+        local f = factoryModel()
+        local lava = f and f:FindFirstChild('Lava')
+        if not (lava and lava:IsA('BasePart')) then return false end
+        local y = lava.Position.Y
+        if not raid.lavaBase or y < raid.lavaBase then raid.lavaBase = y end
+        return y > raid.lavaBase + 3
+    end
+    function raid.doorPoint() return raid.door or factoryPoint('FactoryEntrence') end
+    function raid.arenaPoint() return raid.arena or factoryPoint('BossSpawn') end
+
+    -- walk the real map: PathfindingService waypoints (through doors that are open), flown 3 studs above the ground.
+    -- No wall is crossed, so no Noclip Detection note. false when there is no path.
+    function C.pathTo(goal, alive, timeout) return C.navigate(goal, alive, timeout) end
+
+    g:AddDivider()
+    g:AddLabel('Raid safety (Law raid)')
+    g:AddToggle('GPORaidGuard', { Text = 'Raid survival', Default = true,
+        Tooltip = 'Low HP: rise to 13 studs above the floor and Self Repair until healed. Lava: never go under the lava surface. Not in the dumps, so unverified in game.' })
+    g:AddSlider('GPORaidHP', { Text = 'Retreat below HP %', Default = 55, Min = 10, Max = 90, Rounding = 0 })
+    g:AddToggle('GPORaidLava', { Text = 'Stay above lava (finds parts named lava)', Default = true })
+    g:AddToggle('GPORaidReturn', { Text = 'Return to the raid after dying', Default = true,
+        Tooltip = 'After a respawn: walks the map (pathfinding) to the door, then the arena, and farms resume. Points you saved win; otherwise Factory.FactoryEntrence and Factory.BossSpawn are used. Noclip only if there is no path.' })
+    g:AddButton({ Text = 'Save door point here', Func = function()
+        local hrp = C.root()
+        if hrp then raid.door = C.toPos(hrp.Position) raid.savePoints() C.notify(string.format('Door point saved: %.0f %.0f %.0f', raid.door.x, raid.door.y, raid.door.z)) C.log('raid door saved') end
+    end })
+    g:AddButton({ Text = 'Save arena point here', Func = function()
+        local hrp = C.root()
+        if hrp then raid.arena = C.toPos(hrp.Position) raid.savePoints() C.notify(string.format('Arena point saved: %.0f %.0f %.0f', raid.arena.x, raid.arena.y, raid.arena.z)) C.log('raid arena saved') end
+    end })
+    g:AddButton({ Text = 'Save core STAND point here', Func = function()
+        local hrp = C.root()
+        if hrp then raid.coreStand = C.toPos(hrp.Position) raid.savePoints() C.notify(string.format('Core stand point saved: %.0f %.0f %.0f', raid.coreStand.x, raid.coreStand.y, raid.coreStand.z)) C.log('raid core stand saved') end
+    end })
+    g:AddButton({ Text = 'Save core AIM point (my position)', Func = function()
+        local hrp = C.root()
+        if hrp then raid.coreAim = C.toPos(hrp.Position) raid.savePoints() C.notify(string.format('Core aim point saved: %.0f %.0f %.0f', raid.coreAim.x, raid.coreAim.y, raid.coreAim.z)) C.log('raid core aim saved (position)') end
+    end })
+    g:AddButton({ Text = 'Save core AIM point (cursor, in 5 s)', Func = function()
+        C.notify('Put the cursor on the Slime Core now. Saving in 5 s.')
+        task.delay(5, function()
+            local hit = LP:GetMouse().Hit
+            if hit then
+                raid.coreAim = C.toPos(hit.Position)
+                raid.savePoints()
+                C.notify(string.format('Core aim point saved: %.0f %.0f %.0f', raid.coreAim.x, raid.coreAim.y, raid.coreAim.z))
+                C.log('raid core aim saved (cursor)')
+            end
+        end)
+    end })
+    g:AddSlider('GPORaidFloorSplit', { Text = 'Bottom / floor 2 split (Y)', Default = 250, Min = 100, Max = 400, Rounding = 0,
+        Tooltip = 'Scientists at or below this height (ground and the bridge) are cleared before any above it. Logs: ground ~66, bridge ~206, floor 2 ~290.' })
+    g:AddSlider('GPORaidHighHover', { Text = 'Hover over Law / Fruit Scientists (studs)', Default = 20, Min = 8, Max = 30, Rounding = 0,
+        Tooltip = 'Used for Law and for every target while the raid is in stage 3. Other stages use the usual hover. The hover trial was clean up to about 20 above the floor and noted ("Greater Flight Strike") at 30.' })
+    g:AddButton({ Text = 'Log what is near the core (scan)', Func = function() raid.coreScan('button') end })
+    g:AddToggle('GPORaidBottomFirst', { Text = 'Bottom floor enemies first', Default = true,
+        Tooltip = 'Splits live targets by floor (Factory.floor1 / 2floor heights, or a 14 stud height gap) and clears the bottom floor before going up. The log shows "raid floors: split at Y=...".' })
+    g:AddToggle('GPORaidSpot', { Text = 'Shoot the saved core spot when no core is detected', Default = true,
+        Tooltip = 'Needs a STAND and an AIM point. With no target found in the Factory, you fly to the stand point and cast your skills at the aim point.' })
+    g:AddSlider('GPORaidCoreHP', { Text = 'Treat Factory targets with at least this much max HP as the core', Default = 7500, Min = 1000, Max = 60000, Rounding = 0,
+        Tooltip = 'The Slime Core name is not in any dump. In the video its HP bars read 8000, 16000, 24000, 32000. Scientists are far below that. The first big target found is written to the log with its name.' })
+    g:AddButton({ Text = 'Return to the raid now', Func = function() C.raidReturn() end })
+
+    -- ---------- recorded route (door -> stairs -> arena) ----------
+    -- The Factory's second floor is reached by a staircase only. Instead of trusting the navmesh for that, you walk it once
+    -- while recording; the breadcrumbs are saved to GPO_raid_route.json and replayed (forwards to go up, backwards to come down).
+    local ROUTE_FILE = 'GPO_raid_route.json'
+    raid.route = nil
+    function raid.saveRoute()
+        if type(writefile) ~= 'function' or not raid.route then return false end
+        return pcall(function() writefile(ROUTE_FILE, game:GetService('HttpService'):JSONEncode(raid.route)) end)
+    end
+    do
+        if type(readfile) == 'function' and type(isfile) == 'function' then
+            local okF, exists = pcall(isfile, ROUTE_FILE)
+            if okF and exists then
+                local ok, data = pcall(function() return game:GetService('HttpService'):JSONDecode(readfile(ROUTE_FILE)) end)
+                if ok and type(data) == 'table' then
+                    local r = {}
+                    for _, pt in ipairs(data) do if type(pt) == 'table' and Pure.validPos(pt) then r[#r + 1] = { x = pt.x, y = pt.y, z = pt.z } end end
+                    if #r >= 2 then raid.route = r C.log('raid route: loaded ' .. #r .. ' points from ' .. ROUTE_FILE) end
+                end
+            end
+        end
+    end
+    local recordGen = 0
+    g:AddButton({ Text = 'Route: start recording (walk door > stairs > arena)', Func = function()
+        recordGen = recordGen + 1
+        local mine = recordGen
+        local rec = {}
+        raid.recording = true
+        C.notify('Recording the raid route: walk yourself from the door up the stairs to the arena, then press "stop and save".')
+        C.log('raid route: recording started')
+        task.spawn(function()
+            while raid.recording and recordGen == mine and #rec < 800 do
+                local hrp = C.root()
+                if hrp then
+                    local p = C.toPos(hrp.Position)
+                    local last = rec[#rec]
+                    if not last or Pure.dist(p, last) >= 3 then rec[#rec + 1] = p end
+                end
+                task.wait(0.3)
+            end
+            raid.recordBuf = rec
+        end)
+        raid.recordBuf = rec
+    end })
+    g:AddButton({ Text = 'Route: stop and save', Func = function()
+        raid.recording = false
+        recordGen = recordGen + 1
+        local rec = raid.recordBuf
+        if not rec or #rec < 4 then return C.notify('Route too short, nothing saved.') end
+        raid.route = rec
+        local ok = raid.saveRoute()
+        C.notify(string.format('Route saved: %d points%s', #rec, ok and '' or ' (could not write the file, kept for this session only)'))
+        C.log(string.format('raid route: saved %d points (%s -> %s)', #rec, string.format('%.0f %.0f %.0f', rec[1].x, rec[1].y, rec[1].z),
+            string.format('%.0f %.0f %.0f', rec[#rec].x, rec[#rec].y, rec[#rec].z)))
+    end })
+    -- walk the recorded route from the closest breadcrumb to its end (toEnd = true, up) or to its start (false, down).
+    -- false when there is no route, you are more than 60 studs from every breadcrumb, or a leg fails twice.
+    function raid.walkRoute(alive, toEnd, targetPos)
+        local r = raid.route
+        if not r or #r < 2 then return false end
+        local hrp = C.root()
+        if not hrp then return false end
+        local here = C.toPos(hrp.Position)
+        local bi, bd = 1, math.huge
+        for i, pt in ipairs(r) do
+            local d = Pure.dist(here, pt)
+            if d < bd then bi, bd = i, d end
+        end
+        if bd > 60 then C.log(string.format('raid route: %.0f studs from the nearest breadcrumb, not used', bd)) return false end
+        -- with a target position, walk only as far as the breadcrumb closest to it (the farm then flies the rest)
+        local endIdx = toEnd and #r or 1
+        if targetPos then
+            local ed = math.huge
+            for j, pt in ipairs(r) do
+                local d = Pure.dist(targetPos, pt)
+                if d < ed then endIdx, ed = j, d end
+            end
+            toEnd = endIdx >= bi
+        end
+        if endIdx == bi then return true end
+        C.log(string.format('raid route: walking %s from breadcrumb %d to %d of %d', toEnd and 'up' or 'down', bi, endIdx, #r))
+        local i, step = bi, toEnd and 1 or -1
+        local lastUsed = r[bi]
+        local fails = 0
+        while alive() and ((toEnd and i <= endIdx) or (not toEnd and i >= endIdx)) do
+            local pt = r[i]
+            local hrpNow = C.root()
+            local near = hrpNow and Pure.dist(C.toPos(hrpNow.Position), pt) < 7
+            if not near and (i == endIdx or i == 1 or i == #r or Pure.dist(pt, lastUsed) >= 5) then
+                -- Log e480f02a: the character floats ~3-4 studs above the ground, the breadcrumbs are ground positions, and the
+                -- 4 stud arrival test never passed on the first one: 22 s lost at the door. Aim at hover height instead.
+                local goal = { x = pt.x, y = pt.y + 3.5, z = pt.z }
+                local ok = C.navigate(goal, alive, 8)
+                if not ok and alive() then fails = fails + 1 C.log(string.format('raid route: leg to breadcrumb %d failed (%d)', i, fails)) end
+                if fails >= 3 then return false end
+                lastUsed = pt
+            end
+            i = i + step
+        end
+        return alive()
+    end
+
+    -- ---------- noclip (client): parts of the character stop colliding ----------
+    local noclipConn, noclipPS
+    -- Log cd52ede7: every noclip step through a wall made the server note "OverlapHead Noclip Detection" about every 0.35 s,
+    -- AntiCheatTriggers climbed 1..17 in under a minute and the 17th was followed by DisconnectLuaKick. Automation therefore may
+    -- only noclip while the counter is low and no such note was seen recently; one note switches noclip off and bans it for a while.
+    C.noclipBanUntil = -1e9
+    function C.noclipAllowed()
+        if os.clock() < C.noclipBanUntil then return false, 'banned after a Noclip Detection note' end
+        local char = C.character()
+        local ac = char and tonumber(char:GetAttribute('AntiCheatTriggers')) or 0
+        local maxAc = optv('GPONoclipMaxAC', 6)
+        if ac >= maxAc then return false, string.format('AntiCheatTriggers is %d (limit %d)', ac, maxAc) end
+        return true
+    end
+    function C.setNoclip(on, force)
+        if on and not noclipConn and not force then
+            local okNc, why = C.noclipAllowed()
+            if not okNc then
+                if os.clock() - (C.noclipRefusedAt or -1e9) > 10 then C.noclipRefusedAt = os.clock() C.log('noclip refused: ' .. why) end
+                return false
+            end
+        end
+        -- Log of the Law raid: noclip crossing never moved the character down through a floor, because the Humanoid keeps standing
+        -- on parts it can raycast (state Running, velocity -80, position unchanged). PlatformStand switches that off while crossing.
+        local hum = C.humanoid()
+        if on and not noclipConn then
+            if hum then noclipPS = hum.PlatformStand hum.PlatformStand = true end
+            C.noclipOn = true
+            C.log('noclip ON (PlatformStand set so floors do not hold you)')
+            noclipConn = RunService.Stepped:Connect(function()
+                local char = C.character()
+                if not char then return end
+                for _, d in ipairs(char:GetDescendants()) do
+                    if d:IsA('BasePart') and d.CanCollide then d.CanCollide = false end
+                end
+            end)
+        elseif not on and noclipConn then
+            noclipConn:Disconnect()
+            noclipConn = nil
+            if hum and noclipPS ~= nil and os.clock() >= C.skillBusyUntil then hum.PlatformStand = noclipPS end
+            noclipPS = nil
+            C.noclipOn = false
+            C.log('noclip OFF')
+        end
+        return true
+    end
+    ui.moveTools:AddToggle('GPONoclip', { Text = 'Noclip (client)', Default = false,
+        Tooltip = 'The server has a "Noclip Detection" note and kicked a run after 17 of them; the script switches it off at the first note.',
+        Callback = function(v) C.setNoclip(v, true) end })
+    ui.moveTools:AddSlider('GPONoclipMaxAC', { Text = 'Automatic noclip allowed below AntiCheatTriggers', Default = 6, Min = 1, Max = 16, Rounding = 0,
+        Tooltip = 'The automatic noclip (pathing last resort, return after death) refuses once the character attribute AntiCheatTriggers reaches this.' })
+
+    -- ---------- lava floor ----------
+    local scanning = false
+    local function scanLava()
+        local fac = factoryModel()
+        local lavaPart = fac and fac:FindFirstChild('Lava')
+        if lavaPart and lavaPart:IsA('BasePart') then -- the exact part from the dump: Factory.Lava
+            local top = lavaPart.Position.Y + lavaPart.Size.Y / 2
+            local was = Guard.minY
+            Guard.minY = top + 12
+            if not was or math.abs(was - Guard.minY) > 2 then C.log(string.format('Factory.Lava top at Y=%.1f; floor set to %.1f', top, Guard.minY)) end
+            return
+        end
+        if scanning then return end
+        scanning = true
+        task.spawn(function()
+            local top, n = nil, 0
+            for _, d in ipairs(workspace:GetDescendants()) do
+                n = n + 1
+                if n % 4000 == 0 then task.wait() end
+                if d:IsA('BasePart') and d.Size.X > 15 and d.Size.Z > 15 then
+                    local nm = d.Name:lower()
+                    local pn = d.Parent and d.Parent.Name:lower() or ''
+                    if nm:find('lava', 1, true) or pn:find('lava', 1, true) then
+                        local y = d.Position.Y + d.Size.Y / 2
+                        if not top or y > top then top = y end
+                    end
+                end
+            end
+            local was = Guard.minY
+            Guard.minY = top and (top + 12) or nil
+            if top and (not was or math.abs(was - (top + 12)) > 2) then
+                C.log(string.format('lava surface found at Y=%.1f; floor set to %.1f', top, top + 12))
+            elseif not top and was then
+                C.log('no lava parts found any more; floor cleared')
+            end
+            scanning = false
+        end)
+    end
+
+    local scanAt, healAt = 0, 0
+    C.onHeartbeat(function(dt)
+        local on = Toggles.GPORaidGuard.Value
+        if not on then
+            if raid.retreating then raid.retreating = false end
+            Guard.minY = nil
+            return
+        end
+        local now = os.clock()
+        if Toggles.GPORaidLava.Value then
+            local gap = (now - raid.lavaNote < 90) and 1 or 4
+            if now >= scanAt then scanAt = now + gap scanLava() end
+        else
+            Guard.minY = nil
+        end
+        local hrp, hum = C.root(), C.humanoid()
+        if not hrp or not hum or hum.Health <= 0 or raid.returning then return end
+        local frac = Pure.healthFraction(hum.Health, hum.MaxHealth) or 1
+        local limit = Options.GPORaidHP.Value / 100
+        if not raid.retreating and frac < limit then
+            raid.retreating = true
+            -- the server flags "Greater Flight Strike ... Distance from Floor: >15", so climb to 13 above the floor only
+            local floorY = GPOSafe.floorY(C.toPos(hrp.Position))
+            raid.retreatY = (floorY and floorY + 13) or (hrp.Position.Y + 13)
+            C.log(string.format('raid retreat: HP %.0f%%, moving to Y=%.0f', frac * 100, raid.retreatY))
+        elseif raid.retreating and frac >= math.max(limit + 0.2, 0.8) then
+            raid.retreating = false
+            C.log('raid retreat over: HP back to ' .. math.floor(frac * 100) .. '%')
+        end
+        local below = Guard.minY and hrp.Position.Y < Guard.minY - 2
+        if raid.retreating or below then
+            local targetY = raid.retreating and raid.retreatY or (Guard.minY + 10)
+            if Guard.minY and targetY < Guard.minY then targetY = Guard.minY + 10 end
+            local vy = math.clamp((targetY - hrp.Position.Y) * 4, -20, 70)
+            hrp.AssemblyLinearVelocity = Vector3.new(0, vy, 0)
+            GPOMove.velAt = now
+            GPOMove.pulse(Vector3.new(0, 1, 0))
+            if raid.retreating and now >= healAt then
+                healAt = now + 2
+                if C.castByName('Self Repair') then C.log('raid retreat: Self Repair started') end
+            end
+        end
+    end)
+
+    -- ---------- return after dying ----------
+    local returnGen = 0
+    function C.raidReturn()
+        if not raid.doorPoint() and not raid.arenaPoint() then
+            return C.notify('No door or arena point: save them, or be close enough to the Factory for it to load.')
+        end
+        if not (raid.noteOpen or raid.between or raid.isActive(0)) then
+            return C.log('raid return: skipped, no raid has been seen running this session')
+        end
+        returnGen = returnGen + 1
+        local mine, travel = returnGen, C.travelGen
+        raid.returning = true
+        task.spawn(function()
+            C.log('raid return: started')
+            if C.webhook then C.webhook('raid', 'Law raid: you died, walking back to the raid.') end
+            task.wait(1.5) -- let the respawn settle
+            local userNoclip = Toggles.GPONoclip.Value
+            local function alive() return returnGen == mine and C.travelGen == travel and raid.returning end
+            for pi, pt in ipairs({ raid.doorPoint(), raid.arenaPoint() }) do
+                if pi == 2 and raid.route and alive() then
+                    if raid.walkRoute(alive, true) then break end
+                end
+                if pt and alive() then
+                    -- the real map first (no wall crossed); only if there is no path, cross walls with noclip
+                    if not C.pathTo(pt, alive, 90) and alive() then
+                        if C.setNoclip(true) then
+                            C.log('raid return: no walkable path, crossing with noclip')
+                            C.glideTo(pt, alive, 60)
+                            if not userNoclip then C.setNoclip(false) end
+                        else
+                            C.log('raid return: no walkable path and noclip is not allowed, stopping here')
+                            break
+                        end
+                    end
+                end
+            end
+            if returnGen == mine then raid.returning = false end
+            C.log('raid return: finished')
+            if C.webhook then C.webhook('raid', 'Law raid: back at the raid.') end
+        end)
+    end
+    C.conns[#C.conns + 1] = LP.CharacterAdded:Connect(function()
+        if Toggles.GPORaidReturn.Value and (raid.doorPoint() or raid.arenaPoint()) then
+            raid.retreating = false
+            C.raidReturn()
+        end
+    end)
+
+    -- ---------- Law raid farm ----------
+    -- Each stage has a Slime Core (HP grows per stage: 8000 / 16000 / 24000 / 32000 on the video), then Law. The Slime Core
+    -- name is not in the dump, so the target names are a setting; anything whose name contains one of them counts.
+    ui.farmBoss:AddDivider()
+    ui.farmBoss:AddLabel('Law raid (Factory)')
+    C.T(ui.farmBoss, 'GALawRaid', 'Law raid farm', false,
+        'Fights the Slime Core of each stage, then Law, near the Factory. Turn on Raid survival (Safety tab) too: it keeps you above Factory.Lava and retreats at low HP.')
+    ui.farmBoss:AddInput('GPORaidTargets', { Text = 'Raid target names', Default = 'Slime, Core, Law', Placeholder = 'comma separated',
+        Tooltip = 'A guess: the real Slime Core name is not in the dumps. Read it off the health bar in the raid and fix it here.' })
+    -- live raid targets inside the Factory: names from the setting, Scientists and Law, and anything with at least the big-HP
+    -- threshold (the Slime Core). Returns all of them and the Scientists alone (they make the core vulnerable, so they go first).
+    -- Which Y separates the Factory's two floors. Factory.floor1 and Factory["2floor"] (dump) give it directly; if either is
+    -- missing, a gap of at least 14 studs between the lowest and highest live target splits them. nil = one floor.
+    local function partY(name)
+        local f = factoryModel()
+        local o = f and f:FindFirstChild(name)
+        if not o then return nil end
+        if o:IsA('BasePart') then return o.Position.Y end
+        local ok, y = pcall(function() local cf = o:GetBoundingBox() return cf.Position.Y end)
+        return ok and y or nil
+    end
+    function raid.floorSplit(live, area)
+        local y1, y2 = partY('floor1'), partY('2floor')
+        local thr
+        if y1 and y2 and math.abs(y2 - y1) > 8 then thr = (y1 + y2) / 2 end
+        if not thr then
+            local lo, hi = math.huge, -math.huge
+            for _, m in ipairs(live) do
+                if not area or Pure.dist(m.pos, area) <= 400 then lo, hi = math.min(lo, m.pos.y), math.max(hi, m.pos.y) end
+            end
+            if hi - lo >= 14 then thr = (hi + lo) / 2 end
+        end
+        if thr and raid.floorLogged ~= math.floor(thr) then
+            raid.floorLogged = math.floor(thr)
+            C.log(string.format('raid floors: split at Y=%.1f (floor1=%s, 2floor=%s)', thr, tostring(y1), tostring(y2)))
+        end
+        return thr
+    end
+    local function raidTargets()
+        local area = factoryPoint('factoryArea')
+        local pats = Pure.splitList(Options.GPORaidTargets.Value)
+        for _, p in ipairs(CFG.FACTORY_PATTERNS) do pats[#pats + 1] = p end
+        local bigHP = optv('GPORaidCoreHP', 7500)
+        local list, sci = {}, {}
+        -- Log 3a69d8e3: stage-1 Scientists stood on the ground floor (Y~66) while the player was at the core (Y~454), the 80 stud
+        -- band dropped all of them, and the farm sat on targets=0 for the whole stage. With a recorded route the levels are reachable.
+        local live = C.liveMobs(nil)
+        if not raid.route then live = C.bandFilter(live) end
+        local thr = raid.floorSplit(live, area)
+        raid.lastSplit = thr
+        for _, m in ipairs(live) do
+            m.floor = (thr and m.pos.y > thr) and 'top' or 'bottom'
+            if not area or Pure.dist(m.pos, area) <= 400 then -- only inside the Factory
+                local big = m.hum.MaxHealth >= bigHP
+                if big and not raid.bigSeen then
+                    raid.bigSeen = true
+                    C.log(string.format('raid: big target "%s" maxHP %.0f at %.0f %.0f %.0f', m.name, m.hum.MaxHealth, m.pos.x, m.pos.y, m.pos.z))
+                end
+                if Pure.matchesAny(m.name, pats) or big then
+                    list[#list + 1] = m
+                    if m.name:lower():find('scientist', 1, true) then sci[#sci + 1] = m end
+                end
+            end
+        end
+        -- bottom floor first: a second floor above the first cannot be reached cleanly while enemies below are still shooting
+        -- Levels (logs 3a69d8e3, e480f02a): Scientists spawn on the ground (Y~66), on a bridge (Y~206, still the bottom floor)
+        -- and on floor 2 (Y~290). Everything at or under the split is "bottom" and is cleared before any floor-2 target;
+        -- Law is always kept. The split is a setting (default 250).
+        if tog('GPORaidBottomFirst', true) then
+            local split = optv('GPORaidFloorSplit', 250)
+            local base = #sci > 0 and sci or list
+            local anyBottom = false
+            for _, m in ipairs(base) do if m.pos.y <= split then anyBottom = true break end end
+            if anyBottom then
+                local nl, ns = {}, {}
+                for _, m in ipairs(list) do if m.pos.y <= split or m.name:lower():find('law', 1, true) then nl[#nl + 1] = m end end
+                for _, m in ipairs(sci) do if m.pos.y <= split then ns[#ns + 1] = m end end
+                list, sci = nl, ns
+            end
+        end
+        return list, sci
+    end
+    -- Order inside a stage (your notes): Scientists first (they make the Core vulnerable and keep spawning), then at alert level 4
+    -- Law (he must die before the Core can be damaged), then the Slime Core. Stage = Core max HP / 8000 (8000, 16000, 24000,
+    -- 32000 on the video; the dumps do not give the Core's name or HP), and 4 as soon as a target named Law/Trafalgar is live.
+    local function isLaw(m) local n = m.name:lower() return n:find('law', 1, true) ~= nil or n:find('trafalgar', 1, true) ~= nil end
+    local function isSci(m) return m.name:lower():find('scientist', 1, true) ~= nil end
+    function raid.pool(list, sci)
+        local law, core = {}, {}
+        for _, m in ipairs(list) do
+            if isLaw(m) then law[#law + 1] = m elseif not isSci(m) then core[#core + 1] = m end
+        end
+        -- Law first: Scientists keep spawning in his stage and the core cannot be damaged while he lives
+        if #law > 0 then return law, 'law' end
+        if #sci > 0 then return sci, 'scientists' end
+        if #core > 0 then return core, 'core' end
+        return list, 'other'
+    end
+    -- The raid announces itself (log 3a69d8e3): these server notes are the authoritative stage markers.
+    function raid.onNote(text)
+        local t = text:lower()
+        local function stage(n, why)
+            raid.stage, raid.wasActive, raid.coreVulnerable, raid.noteOpen, raid.between, raid.scoutIdx, raid.bottomCheckedAt = n, true, false, true, false, 0, nil
+            C.log(string.format('raid stage: %d (%s)', n, why))
+            if C.webhook then C.webhook('raid', string.format('Law raid: stage %d (%s)', n, why)) end
+        end
+        if t:find('factory has opened', 1, true) then stage(1, 'factory opened')
+        elseif t:find('refortified', 1, true) then stage(2, 'scientists refortified the core')
+        elseif t:find('sped up the lava', 1, true) then stage(3, 'lava sped up, devil fruit scientists')
+        elseif t:find('higher up', 1, true) then stage(4, 'Law arrived')
+        elseif t:find('has become vulnerable', 1, true) then
+            raid.coreVulnerable = true
+            C.log('raid: the slime core is now vulnerable (second floor)')
+            if C.webhook then C.webhook('raid', 'Law raid: the slime core is vulnerable') end
+            task.spawn(function() task.wait(0.5) raid.coreScan('core vulnerable note') end)
+        elseif t:find('successfully destroyed', 1, true) then
+            local finished = raid.stage == 4
+            raid.coreVulnerable, raid.wasActive, raid.noteOpen = false, false, false
+            raid.between = not finished -- stages 1-3: the next stage starts by itself; stage 4: the raid is over
+            C.log('raid: stage ' .. tostring(raid.stage) .. ' cleared, the slime core was destroyed' .. (finished and ' (raid complete, back outside the door)' or ''))
+            if finished then raid.stage = nil end
+            if C.webhook then C.webhook('raid', 'Law raid: stage ' .. tostring(raid.stage) .. ' cleared') end
+        elseif t:find('filled with lava', 1, true) then
+            raid.coreVulnerable, raid.wasActive, raid.noteOpen, raid.between, raid.stage = false, false, false, false, nil
+            C.log('raid: FAILED, the factory filled with lava (stage ' .. tostring(raid.stage) .. ')')
+            if C.webhook then C.webhook('raid', 'Law raid: failed, the factory filled with lava') end
+        elseif t:find('critical state', 1, true) then
+            C.log('raid: critical state reached (lava)')
+        end
+    end
+    -- The Slime Core never showed up as a Humanoid target (log 3a69d8e3: no "big target" line, targets=0 at the core). This lists
+    -- what sits near you and near the saved aim point inside the Factory: names, classes, positions and any health values,
+    -- so its real name and type can be read off the next log. Runs on the "vulnerable" note, or from the button.
+    function raid.coreScan(why)
+        local f = factoryModel()
+        local hrp = C.root()
+        if not f or not hrp then return C.log('core scan (' .. why .. '): no Factory loaded or no character') end
+        local origin = raid.coreAim or C.toPos(hrp.Position)
+        local n, seen = 0, 0
+        C.log(string.format('core scan (%s): around %.0f %.0f %.0f', why, origin.x, origin.y, origin.z))
+        for _, d in ipairs(f:GetDescendants()) do
+            seen = seen + 1
+            if n >= 40 then break end
+            local pos
+            if d:IsA('BasePart') then pos = d.Position elseif d:IsA('Model') then local ok, cf = pcall(function() return d:GetPivot() end) if ok then pos = cf.Position end end
+            if pos and Pure.dist(C.toPos(pos), origin) <= 90 then
+                local nm = d.Name:lower()
+                local hum = d:IsA('Model') and d:FindFirstChildOfClass('Humanoid')
+                local attrs = {}
+                for k, v in pairs(d:GetAttributes()) do if type(v) == 'number' or type(v) == 'string' or type(v) == 'boolean' then attrs[#attrs + 1] = k .. '=' .. tostring(v) end end
+                local hv = d:IsA('NumberValue') or d:IsA('IntValue')
+                if hum or hv or nm:find('core') or nm:find('slime') or nm:find('heart') or #attrs > 0 then
+                    n = n + 1
+                    C.log(string.format('core scan: %s [%s] at %.0f %.0f %.0f%s%s', d:GetFullName():gsub('^Workspace%.Islands%.Rose Kingdom%.', ''), d.ClassName, pos.x, pos.y, pos.z,
+                        hum and string.format(' hum=%d/%d', hum.Health, hum.MaxHealth) or '', #attrs > 0 and (' attrs: ' .. table.concat(attrs, ',', 1, math.min(#attrs, 8))) or ''))
+                end
+            end
+        end
+        C.log(string.format('core scan: %d entries listed of %d factory descendants', n, seen))
+    end
+    function raid.trackStage(list)
+        local stage, hp
+        for _, m in ipairs(list) do
+            if isLaw(m) then stage = 4 break end
+            if not isSci(m) and m.hum.MaxHealth >= optv('GPORaidCoreHP', 7500) then hp = math.max(hp or 0, m.hum.MaxHealth) end
+        end
+        if not stage and hp then stage = math.clamp(math.floor(hp / 8000 + 0.5), 1, 4) end
+        if stage and not raid.stage then
+            C.log(string.format('raid stage: %s -> %d (core max HP %s)', tostring(raid.stage), stage, tostring(hp)))
+            if C.webhook then C.webhook('raid', 'Law raid: stage ' .. stage) end
+            raid.stage = stage
+        end
+        return raid.stage
+    end
+    -- one log line describing the raid: where you are against the lava, door, arena and core spot, and the nearest targets
+    function raid.describe()
+        local hrp = C.root()
+        local here = hrp and C.toPos(hrp.Position)
+        local parts = {}
+        local f = factoryModel()
+        local lava = f and f:FindFirstChild('Lava')
+        parts[#parts + 1] = string.format('factory=%s lavaY=%s minY=%s', f and 'loaded' or 'NOT loaded (streamed out)',
+            (lava and lava:IsA('BasePart')) and string.format('%.1f', lava.Position.Y) or '?', Guard.minY and string.format('%.1f', Guard.minY) or '-')
+        local function d(label, pt) parts[#parts + 1] = label .. '=' .. ((pt and here) and string.format('%.0f', Pure.dist(here, pt)) or '?') end
+        d('toDoor', raid.doorPoint()) d('toArena', raid.arenaPoint()) d('toFactoryArea', factoryPoint('factoryArea'))
+        d('toCoreStand', raid.coreStand) d('toCoreAim', raid.coreAim)
+        parts[#parts + 1] = string.format('returning=%s retreating=%s', tostring(raid.returning), tostring(raid.retreating))
+        local list, sci = raidTargets()
+        local _, phase = raid.pool(list, sci)
+        parts[#parts + 1] = string.format('targets=%d scientists=%d stage=%s phase=%s', #list, #sci, tostring(raid.stage), phase)
+        if here then
+            table.sort(list, function(a, b) return Pure.dist(a.pos, here) < Pure.dist(b.pos, here) end)
+            for i = 1, math.min(6, #list) do
+                local m = list[i]
+                parts[#parts + 1] = string.format('[%s %s %d/%d d=%.0f y=%.0f]', m.name, m.floor or '?', m.hum.Health, m.hum.MaxHealth, Pure.dist(here, m.pos), m.pos.y)
+            end
+        end
+        return table.concat(parts, ' ')
+    end
+
+    C.job('GALawRaid', function(alive)
+        while alive() do
+            local reason = C.pauseReason('boss')
+            if reason then
+                C.setStatus('paused: ' .. reason)
+                task.wait(0.5)
+            else
+                local list, sci = raidTargets()
+                raid.trackStage(list)
+                local pool, phase = raid.pool(list, sci)
+                -- once the core is announced vulnerable (and Law is not alive) it is the only thing that matters: the lava is running
+                local coreTime = raid.coreVulnerable and phase ~= 'law' and raid.coreStand and raid.coreAim and tog('GPORaidSpot', true)
+                local target = (not coreTime) and C.nearestOf(pool) or nil
+                -- Ground and bridge Scientists are often not streamed in while floor-2 ones are. Before (and every 40 s while)
+                -- fighting on floor 2, look at the bottom first, so "bottom enemies first" holds with unloaded enemies too.
+                if target and raid.route and raid.noteOpen and raid.stage ~= 4 and phase == 'scientists'
+                    and target.pos.y > optv('GPORaidFloorSplit', 250) and os.clock() - (raid.bottomCheckedAt or -1e9) > 40 then
+                    raid.bottomCheckedAt = os.clock()
+                    local r = raid.route
+                    local br, bd = 1, math.huge
+                    for i, pt in ipairs(r) do local d = math.abs(pt.y - 206) if d < bd then br, bd = i, d end end
+                    C.log('raid: floor-2 target found, checking the ground and the bridge first')
+                    for _, sp in ipairs({ r[1], r[br] }) do
+                        C.setStatus(string.format('Law raid: checking the bottom floor first (Y %.0f)', sp.y))
+                        raid.walkRoute(alive, true, sp)
+                        task.wait(2)
+                        local l2, s2 = raidTargets()
+                        local p2 = raid.pool(l2, s2)
+                        local low = false
+                        for _, m in ipairs(p2) do if m.pos.y <= optv('GPORaidFloorSplit', 250) then low = true end end
+                        if low then break end
+                    end
+                    list, sci = raidTargets()
+                    pool, phase = raid.pool(list, sci)
+                    target = C.nearestOf(pool)
+                end
+                if target then
+                    if phase ~= raid.phaseLogged then raid.phaseLogged = phase C.log('raid phase: ' .. phase .. ' (' .. #pool .. ' live)') end
+                    -- the staircase is the only link between the floors: take the recorded route instead of fighting the wall
+                    local me = C.root()
+                    local thr = raid.lastSplit
+                    if me and raid.route and math.abs(me.Position.Y - target.pos.y) > 25 and os.clock() - (raid.floorWalkAt or -1e9) > 6 then
+                        raid.floorWalkAt = os.clock()
+                        C.setStatus(string.format('Law raid: taking the route to the target level (Y %.0f)', target.pos.y))
+                        raid.walkRoute(alive, true, target.pos)
+                    end
+                    -- Law and everything in stage 3 (the Devil Fruit users) hit harder: hover a little higher, still under the Flight Strike limit
+                    local high = isLaw(target) or raid.stage == 3 -- stage 3 as a whole: the Devil Fruit Scientists' names are not known
+                    if C.fight(target, alive, C.fightOptions('boss', { height = high and optv('GPORaidHighHover', 20) or nil, label = 'Law raid (' .. tostring(target.floor) .. ' floor): ', nextList = function()
+                        local l, sc = raidTargets()
+                        return (raid.pool(l, sc))
+                    end })) then
+                        C.bump('Raid kills')
+                        if C.webhook then C.webhook('raid', 'Law raid: killed ' .. target.name) end
+                    end
+                elseif coreTime then
+                    local hrp = C.root()
+                    if hrp and Pure.dist(C.toPos(hrp.Position), raid.coreStand) > 8 then
+                        C.setStatus('Law raid: going to the saved core stand point')
+                        if not (raid.route and raid.walkRoute(alive, true, raid.coreStand) and Pure.dist(C.toPos((C.root() or hrp).Position), raid.coreStand) <= 8) then
+                            C.glideTo(raid.coreStand, alive, 40)
+                        end
+                    else
+                        C.setStatus('Law raid: shooting the saved core spot')
+                        C.castNextSkill(raid.coreAim, function() return raid.coreAim end)
+                        task.wait(0.3)
+                    end
+                else
+                    local hrp = C.root()
+                    if raid.route and (raid.noteOpen or raid.lavaRisen()) and #pool == 0 then
+                        -- the raid is running but nothing is loaded: look at each level in turn, lowest first. Stage 4 has no
+                        -- Scientists (Law and the core only), so there it waits at the middle level where Law spawns.
+                        local r = raid.route
+                        local mid, md, br, bd = 1, math.huge, 1, math.huge
+                        for i, pt in ipairs(r) do
+                            local d = math.abs(pt.y - 290) if d < md then mid, md = i, d end
+                            local d2 = math.abs(pt.y - 206) if d2 < bd then br, bd = i, d2 end
+                        end
+                        local spots = (raid.stage == 4) and { r[mid] } or { r[1], r[br], r[mid] }
+                        raid.scoutIdx = (raid.scoutIdx or 0) % #spots + 1
+                        local sp = spots[raid.scoutIdx]
+                        C.setStatus(string.format('Law raid: looking for targets at Y %.0f (stage %s)', sp.y, tostring(raid.stage)))
+                        C.log(string.format('raid scout: level %d of %d (Y %.0f), stage %s', raid.scoutIdx, #spots, sp.y, tostring(raid.stage)))
+                        raid.walkRoute(alive, true, sp)
+                        task.wait(2.5)
+                    elseif raid.between then
+                        C.setStatus('Law raid: stage cleared, waiting for the next stage')
+                        task.wait(1)
+                    elseif not raid.noteOpen and not raid.lavaRisen() then
+                        -- the raid has not opened (or is over): wait OUTSIDE at the door until "the factory has opened", then go in
+                        local door = raid.doorPoint()
+                        if door and hrp and Pure.dist(C.toPos(hrp.Position), door) > 25 then
+                            C.setStatus('Law raid: going to the door to wait for the factory to open')
+                            if not C.pathTo({ x = door.x, y = door.y + 3, z = door.z }, alive, 60) then task.wait(3) end
+                        else
+                            C.setStatus('Law raid: waiting outside the door for the factory to open')
+                            task.wait(1)
+                        end
+                    else
+                        C.setStatus('Law raid: waiting for the next wave')
+                        task.wait(1)
+                    end
+                end
+            end
+        end
+    end, true)
+
+    C.onCleanup(function()
+        C.setNoclip(false)
+        Guard.minY = nil
+    end)
+end
+
+-- ================================================================
+--  BUILDER webhook: Discord webhook, saved to GPO_webhook.txt so it is typed once.
+--  Posts plain text only (game notes and raid events). A Discord webhook URL is a secret: anyone who has it can post to the
+--  channel, so it is kept in the executor workspace file and never written to the debug log.
+-- ================================================================
+local function buildWebhook(C)
+    local Options, Toggles, g = C.Options, C.Toggles, C.ui.gSafe
+    local FILE = 'GPO_webhook.txt'
+    local HttpService = game:GetService('HttpService')
+    local function validUrl(u)
+        return type(u) == 'string' and (u:match('^https://discord%.com/api/webhooks/%d+/[%w_%-]+$') or u:match('^https://discordapp%.com/api/webhooks/%d+/[%w_%-]+$')
+            or u:match('^https://canary%.discord%.com/api/webhooks/%d+/[%w_%-]+$') or u:match('^https://ptb%.discord%.com/api/webhooks/%d+/[%w_%-]+$')) ~= nil
+    end
+    local saved = ''
+    if type(readfile) == 'function' and type(isfile) == 'function' then
+        local okF, exists = pcall(isfile, FILE)
+        if okF and exists then
+            local okR, text = pcall(readfile, FILE)
+            if okR and type(text) == 'string' then saved = text:match('^%s*(.-)%s*$') or '' end
+        end
+    end
+    g:AddDivider()
+    g:AddLabel('Discord webhook')
+    g:AddInput('GPOWebhookURL', { Text = 'Webhook URL', Default = saved, Finished = true, Placeholder = 'https://discord.com/api/webhooks/...',
+        Tooltip = 'Press Enter after pasting. It is saved to GPO_webhook.txt in your executor workspace and loaded next time.',
+        Callback = function(v)
+            v = type(v) == 'string' and (v:match('^%s*(.-)%s*$') or '') or ''
+            if type(writefile) == 'function' then pcall(writefile, FILE, v) end
+            if v ~= '' and not validUrl(v) then C.notify('That does not look like a Discord webhook URL.') end
+        end })
+    g:AddToggle('GPOWebhookOn', { Text = 'Send to the webhook', Default = true })
+    g:AddToggle('GPOWebhookNotes', { Text = '  ...boss, fruit drop, lava and Soul King notes', Default = true })
+    g:AddToggle('GPOWebhookRaid', { Text = '  ...Law raid events (died, returned, kills)', Default = true })
+
+    local req = (syn and syn.request) or http_request or request or (http and http.request)
+    local queue, working = {}, false
+    local function worker()
+        if working then return end
+        working = true
+        task.spawn(function()
+            while #queue > 0 do
+                local item = table.remove(queue, 1)
+                local url = Options.GPOWebhookURL and Options.GPOWebhookURL.Value
+                if type(req) == 'function' and validUrl(url) then
+                    local ok, res = pcall(req, {
+                        Url = url, Method = 'POST', Headers = { ['Content-Type'] = 'application/json' },
+                        Body = HttpService:JSONEncode({ content = item, username = 'GPO', allowed_mentions = { parse = {} } }),
+                    })
+                    local code = ok and type(res) == 'table' and (res.StatusCode or res.status_code) or nil
+                    if not ok then C.log('webhook: request failed: ' .. tostring(res))
+                    elseif code and code >= 300 then C.log('webhook: Discord answered ' .. tostring(code)) end
+                end
+                task.wait(1.3) -- stay under Discord's rate limit
+            end
+            working = false
+        end)
+    end
+    -- kind: 'notes' | 'raid' | 'test'
+    function C.webhook(kind, text)
+        if kind ~= 'test' then
+            if not Toggles.GPOWebhookOn or not Toggles.GPOWebhookOn.Value then return end
+            if kind == 'notes' and not Toggles.GPOWebhookNotes.Value then return end
+            if kind == 'raid' and not Toggles.GPOWebhookRaid.Value then return end
+        end
+        if not validUrl(Options.GPOWebhookURL and Options.GPOWebhookURL.Value) then return end
+        if #queue >= 15 then table.remove(queue, 1) end
+        queue[#queue + 1] = tostring(text):sub(1, 1800)
+        worker()
+    end
+    g:AddButton({ Text = 'Send a test message', Func = function()
+        if type(req) ~= 'function' then return C.notify('This executor has no request function (syn.request / http_request / request).') end
+        if not validUrl(Options.GPOWebhookURL.Value) then return C.notify('Paste a valid Discord webhook URL first and press Enter.') end
+        C.webhook('test', 'GPO webhook test: it works.')
+        C.notify('Test message queued.')
+    end })
+end
+
+-- ================================================================
+--  BUILDER telemetry: what the script is doing and what the game answers, in the log, until the kick.
+--  Passive only: it reads and connects to signals, it fires nothing.
+-- ================================================================
+local function buildTelemetry(C)
+    local Toggles, Options = C.Toggles, C.Options
+    local Players, RunService = C.Players, C.RunService
+    local LP = C.LocalPlayer
+    local function v3(p)
+        local ok, text = pcall(function() return string.format('%.1f %.1f %.1f', p.X or p.x, p.Y or p.y, p.Z or p.z) end)
+        return ok and text or '?'
+    end
+
+    -- ---- kick and disconnect messages: written and flushed at once
+    task.spawn(function()
+        local ok, GuiService = pcall(game.GetService, game, 'GuiService')
+        if ok and GuiService then
+            pcall(function()
+                C.conns[#C.conns + 1] = GuiService.ErrorMessageChanged:Connect(function(msg)
+                    C.log('!!! CLIENT ERROR MESSAGE (kick or disconnect): ' .. tostring(msg) .. ' | code ' .. tostring(pcall(GuiService.GetErrorCode, GuiService) and GuiService:GetErrorCode() or '?'))
+                    C.log('!!! last state: ' .. tostring(C.lastState))
+                    C.flushLog()
+                end)
+            end)
+        end
+        pcall(function()
+            local overlay = game:GetService('CoreGui'):WaitForChild('RobloxPromptGui', 5):WaitForChild('promptOverlay', 5)
+            C.conns[#C.conns + 1] = overlay.ChildAdded:Connect(function(ch)
+                task.wait(0.15)
+                local texts = {}
+                for _, d in ipairs(ch:GetDescendants()) do
+                    if d:IsA('TextLabel') and d.Text ~= '' then texts[#texts + 1] = d.Text end
+                end
+                C.log('!!! PROMPT ' .. ch.Name .. ': ' .. table.concat(texts, ' | '))
+                C.log('!!! last state: ' .. tostring(C.lastState))
+                C.flushLog()
+            end)
+        end)
+        pcall(function()
+            C.conns[#C.conns + 1] = Players.PlayerRemoving:Connect(function(p)
+                if p == LP then C.log('!!! local player is leaving the game') C.log('!!! last state: ' .. tostring(C.lastState)) C.flushLog() end
+            end)
+        end)
+        pcall(function()
+            C.conns[#C.conns + 1] = game:GetService('TeleportService').TeleportInitFailed:Connect(function(_, res, msg)
+                C.log('!!! teleport failed: ' .. tostring(res) .. ' ' .. tostring(msg)) C.flushLog()
+            end)
+        end)
+    end)
+
+    -- ---- the console: errors and warnings (game and script)
+    pcall(function()
+        local LogService = game:GetService('LogService')
+        local n, windowAt = 0, 0
+        C.conns[#C.conns + 1] = LogService.MessageOut:Connect(function(msg, kind)
+            if kind ~= Enum.MessageType.MessageError and kind ~= Enum.MessageType.MessageWarning then return end
+            local now = os.clock()
+            if now - windowAt > 1 then windowAt, n = now, 0 end
+            n = n + 1
+            if n <= 6 then C.log('console ' .. (kind == Enum.MessageType.MessageError and 'ERROR' or 'WARN') .. ': ' .. tostring(msg):sub(1, 300)) end
+        end)
+    end)
+
+    -- ---- server events (every RemoteEvent under ReplicatedStorage.Events, except the noisy ones)
+    local SKIP = { note = true }
+    local NOISE = { 'stream', 'vfx', 'aim', 'camera', 'sound', 'effect', 'replic', 'tween', 'anim', 'particle', 'mouse', 'cursor' }
+    local hooked = {}
+    local function hookRemote(r)
+        if hooked[r] or not r:IsA('RemoteEvent') or SKIP[r.Name] then return end
+        local low = r.Name:lower()
+        for _, w in ipairs(NOISE) do if low:find(w, 1, true) then return end end
+        hooked[r] = true
+        local n, windowAt = 0, 0
+        pcall(function()
+            C.conns[#C.conns + 1] = r.OnClientEvent:Connect(function(...)
+                local now = os.clock()
+                if now - windowAt > 1 then windowAt, n = now, 0 end
+                n = n + 1
+                if n > 4 then return end
+                local args = table.pack(...)
+                local out = {}
+                for i = 1, math.min(args.n, 4) do
+                    local v = args[i]
+                    local t = typeof(v)
+                    out[#out + 1] = (t == 'string' or t == 'number' or t == 'boolean' or t == 'Vector3' or t == 'Instance' or t == 'nil') and tostring(v):sub(1, 80) or t
+                end
+                C.log('server event ' .. r.Name .. '(' .. table.concat(out, ', ') .. ')')
+            end)
+        end)
+    end
+    pcall(function()
+        local ev = C.RS:FindFirstChild('Events')
+        if ev then
+            for _, r in ipairs(ev:GetChildren()) do hookRemote(r) end
+            C.conns[#C.conns + 1] = ev.ChildAdded:Connect(hookRemote)
+        end
+    end)
+
+    -- ---- the character: attributes, flags, state, health, death
+    local charConns = {}
+    local function clearChar() for _, c in ipairs(charConns) do pcall(function() c:Disconnect() end) end charConns = {} end
+    C.onCleanup(clearChar)
+    local function hookChar(char)
+        clearChar()
+        if not char then return end
+        local hum = char:WaitForChild('Humanoid', 5)
+        C.log(string.format('character ready at %s', v3(char:GetPivot().Position)))
+        local seen, win = {}, 0
+        charConns[#charConns + 1] = char.AttributeChanged:Connect(function(name)
+            local now = os.clock()
+            if (seen[name] or 0) + 0.25 > now then return end
+            seen[name] = now
+            C.log('character attribute ' .. name .. ' = ' .. tostring(char:GetAttribute(name)))
+        end)
+        charConns[#charConns + 1] = char.ChildAdded:Connect(function(ch) C.log('character +' .. ch.ClassName .. ' ' .. ch.Name) end)
+        charConns[#charConns + 1] = char.ChildRemoved:Connect(function(ch) C.log('character -' .. ch.ClassName .. ' ' .. ch.Name) end)
+        if hum then
+            local last = hum.Health
+            charConns[#charConns + 1] = hum.StateChanged:Connect(function(old, new) C.log('humanoid state ' .. tostring(old) .. ' -> ' .. tostring(new)) end)
+            charConns[#charConns + 1] = hum.HealthChanged:Connect(function(h)
+                local drop = last - h
+                last = h
+                if drop >= hum.MaxHealth * 0.04 then
+                    local near, nd = nil, math.huge
+                    local hrp = char:FindFirstChild('HumanoidRootPart')
+                    if hrp then
+                        for _, m in ipairs(C.liveMobs(nil)) do
+                            local d = (m.pos.x - hrp.Position.X) ^ 2 + (m.pos.z - hrp.Position.Z) ^ 2
+                            if d < nd then near, nd = m, d end
+                        end
+                    end
+                    C.log(string.format('damage taken: -%.0f -> %.0f/%.0f | nearest enemy %s at %.0f studs', drop, h, hum.MaxHealth, near and near.name or 'none', math.sqrt(nd)))
+                end
+            end)
+            charConns[#charConns + 1] = hum.Died:Connect(function()
+                C.log('!!! DIED at ' .. v3(char:GetPivot().Position) .. ' | last state: ' .. tostring(C.lastState))
+                if C.raid and C.raid.describe then C.log('!!! raid at death: ' .. C.raid.describe()) end
+                C.flushLog()
+            end)
+        end
+    end
+    task.spawn(function() hookChar(LP.Character) end)
+    C.conns[#C.conns + 1] = LP.CharacterAdded:Connect(function(ch) task.spawn(hookChar, ch) end)
+
+    -- ---- the state line, every 2 s: where you are, what you are doing, what you are targeting
+    local nextState, nextRaid = 0, 0
+    local function telemetryTick()
+        local now = os.clock()
+        if now >= nextState then
+            nextState = now + 2
+            local char, hum, hrp = C.character(), C.humanoid(), C.root()
+            local jobs = {}
+            for _, id in ipairs(C.toggleIds) do
+                if Toggles[id] and Toggles[id].Value then jobs[#jobs + 1] = id end
+            end
+            local parts = { string.format('state: jobs=[%s] status="%s"', table.concat(jobs, ','), tostring(C.status)) }
+            if char and hum and hrp then
+                local floor = GPOSafe.floorY(C.toPos(hrp.Position))
+                local vel = hrp.AssemblyLinearVelocity
+                local sv, sm = GPOMove.stamina()
+                parts[#parts + 1] = string.format('pos=(%s) aboveFloor=%s vel=(%s) speed=%.0f hum=%s hp=%.0f/%.0f stam=%s/%s', v3(hrp.Position),
+                    floor and string.format('%.1f', hrp.Position.Y - floor) or '?', v3(vel), vel.Magnitude, tostring(hum:GetState()), hum.Health, hum.MaxHealth,
+                    sv and math.floor(sv) or '?', sm and math.floor(sm) or '?')
+                local tool = char:FindFirstChildWhichIsA('Tool')
+                parts[#parts + 1] = string.format('tool=%s mover=%s fires=%d flight=%s ac=%s notes=%d scale=%.2f', tool and tool.Name or 'none', GPOMove.mode(), GPOMove.pulses,
+                    tostring(GPOMove.flightActive and GPOMove.flightActive() or false), tostring(char:GetAttribute('AntiCheatTriggers')), Guard.alerts, Guard.scale)
+                local ft = C.fightTarget
+                if ft and now - (C.fightAt or 0) < 1.5 and ft.model.Parent and C.rootOf(ft.model) then
+                    local tr = C.rootOf(ft.model)
+                    local g = C.fightGoal
+                    parts[#parts + 1] = string.format('target=%s hp=%.0f/%.0f at (%s) dist=%.0f goal=(%s)', ft.name, ft.hum.Health, ft.hum.MaxHealth, v3(tr.Position),
+                        (tr.Position - hrp.Position).Magnitude, g and v3(g) or '?')
+                else
+                    parts[#parts + 1] = 'target=none'
+                end
+                parts[#parts + 1] = string.format('skill: cast=%s busy=%.1fs', tostring(C.castWhy), math.max(0, C.skillBusyUntil - now))
+                if C.navNote and now - (C.navAt or 0) < 2 then parts[#parts + 1] = 'nav: ' .. C.navNote end
+                local nearP = 0
+                for _, p in ipairs(Players:GetPlayers()) do
+                    local c2 = p ~= LP and p.Character
+                    local r2 = c2 and c2:FindFirstChild('HumanoidRootPart')
+                    if r2 and (r2.Position - hrp.Position).Magnitude <= 120 then nearP = nearP + 1 end
+                end
+                parts[#parts + 1] = 'players<=120=' .. nearP
+            else
+                parts[#parts + 1] = 'no character'
+            end
+            C.lastState = table.concat(parts, ' | ')
+            C.log(C.lastState)
+        end
+        if now >= nextRaid and C.raid and C.raid.describe and ((Toggles.GALawRaid and Toggles.GALawRaid.Value) or C.raid.returning) then
+            nextRaid = now + 3
+            local ok, text = pcall(C.raid.describe)
+            C.log('raid: ' .. (ok and text or ('describe failed: ' .. tostring(text))))
+        end
+    end
+    local tickErrAt = 0
+    C.onHeartbeat(function()
+        local ok, err = pcall(telemetryTick)
+        if not ok and os.clock() - tickErrAt > 10 then
+            tickErrAt = os.clock()
+            C.log('telemetry error: ' .. tostring(err))
+        end
+    end)
+    C.onCleanup(clearChar)
+    C.log('telemetry on: state every 2 s, raid every 3 s, server notes and events, kick messages, damage, attributes, console errors')
+end
+
+-- ================================================================
+--  ENTRY: build everything. Each builder is wrapped so one failing cannot stop the others.
+-- ================================================================
+local GATES = {
+    'Auto Kraken (Shocker mode): no Kraken boss, shock remote or Shocker data in the dump. Needs a remote-spy log while you do it.',
+    'Auto Candy / Auto Buy / Buy All: only Inventory.Halloween26Candy exists in the dump. The merchant buy call in the Record looks like TravelingMerchentRemote:InvokeServer(<item>, <number>, <uuid>), but the number and uuid come from the shop UI, which is not in the dump.',
+    'Gun Aura prediction: no bullet speed per gun in the dump (only the fire / reload argument layout).',
+    'Sea Events: Mega Farm, BuyBaleia, Shark: zero hits in the dump.',
+    'Stack Mega ACC Anchor / ACC Kill: needs the sea-event remotes above plus ship control.',
+    'No Stun Dash: Dash only checks _G.check.inspect; covered by Anti-Stun, not separately.',
+}
+
+return function(State, Tabs, Services, Library)
+    if not Tabs.GPO then return end
+    local C = {
+        State = State, Tabs = Tabs, Services = Services, Library = Library,
+        Players = Services.Players, RunService = Services.RunService, RS = Services.ReplicatedStorage,
+        UIS = Services.UserInputService, LocalPlayer = Services.LocalPlayer,
+        Options = getgenv().Options, Toggles = getgenv().Toggles, ui = {},
+    }
+
+    local ok, err = pcall(buildEngine, C)
+    if not ok then warn('[GPO] engine failed, nothing else can run: ' .. tostring(err)) return end
+    for _, part in ipairs({
+        { 'layout', buildLayout }, { 'farms', buildFarms }, { 'tools', buildTools },
+        { 'visuals', buildVisuals }, { 'movement', buildMovement }, { 'raid', buildRaid }, { 'webhook', buildWebhook }, { 'telemetry', buildTelemetry },
+    }) do
+        local okPart, errPart = pcall(part[2], C)
+        if not okPart then warn('[GPO] ' .. part[1] .. ' failed: ' .. tostring(errPart)) end
+    end
+
+    -- a keybind on every farm / tool toggle (press to flip it). The BG_ toggles got theirs in the visuals builder.
+    for _, id in ipairs(C.toggleIds) do
+        local t = C.Toggles[id]
+        if t and id:sub(1, 3) ~= 'BG_' and type(t.AddKeyPicker) == 'function' then
+            pcall(function() t:AddKeyPicker(id .. 'Key', { Default = 'None', SyncToggleState = true, Mode = 'Toggle', Text = t.Text or id }) end)
+        end
+    end
+
+    if C.ui.gates then for _, text in ipairs(GATES) do C.ui.gates:AddLabel(text, true) end end
+    C.showCounter(tog('GALoopCounter', true))
+
+    -- Full teardown. It is idempotent and also reachable as getgenv().GPO_UNLOAD, which the UI Settings > Unload button calls first:
+    -- Linoria builds differ in how many Library:OnUnload callbacks they keep, so nothing here may depend on that.
+    local function fullUnload()
+        if C.unloaded then return end
+        C.unloaded = true
+        pcall(C.log, 'unload: switching every GPO toggle off and releasing everything')
+        for id, t in pairs(C.Toggles) do
+            if t and t.Value == true and (id:sub(1, 3) == 'GPO' or id:sub(1, 2) == 'GA' or id:sub(1, 2) == 'GR' or id:sub(1, 3) == 'BG_') then
+                pcall(function() t:SetValue(false) end)
+            end
+        end
+        C.travelGen = C.travelGen + 1
+        for k in pairs(C.jobs) do C.jobs[k] = C.jobs[k] + 1 end
+        for _, c in ipairs(C.conns) do pcall(function() c:Disconnect() end) end
+        for i = #C.cleanups, 1, -1 do pcall(C.cleanups[i]) end
+        pcall(function() if C.setNoclip then C.setNoclip(false, true) end end)
+        for _, c in ipairs(GPOInput.focusConns or {}) do pcall(function() c:Disconnect() end) end
+        GPOInput.releaseAll()
+        pcall(C.log, 'unload: done')
+        pcall(C.flushLog)
+    end
+    pcall(function() (getgenv and getgenv() or _G).GPO_UNLOAD = fullUnload end)
+    Library:OnUnload(fullUnload)
+
+    if game.PlaceId ~= CFG.BUILD.placeId then
+        C.notify('PlaceId differs from the dumped build (' .. CFG.BUILD.placeId .. '). Paths unverified here.')
+    end
+end
