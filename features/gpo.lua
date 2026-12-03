@@ -4806,7 +4806,7 @@ local function buildRaid(C)
             end
         end)
     end })
-    g:AddInput('GPORaidIgnore', { Text = 'Never target (quest NPC names)', Default = 'Warren, Jackson', Placeholder = 'comma separated',
+    g:AddInput('GPORaidIgnore', { Text = 'Never target (quest NPC names)', Default = 'Warren, Jackson, AE10', Placeholder = 'comma separated',
         Tooltip = 'Quest givers near the Factory door. Any name that contains one of these is skipped by the Law raid farm.' })
     g:AddSlider('GPORaidTopWait', { Text = 'Seconds the bottom must be empty before floor 2', Default = 10, Min = 0, Max = 30, Rounding = 0,
         Tooltip = 'Floor 2 enemies are not attacked until no ground or bridge enemy has been seen for this long (they spawn in waves and stream in late).' })
@@ -5155,7 +5155,7 @@ local function buildRaid(C)
         if not thr then
             local lo, hi = math.huge, -math.huge
             for _, m in ipairs(live) do
-                if not area or Pure.dist(m.pos, area) <= 400 then lo, hi = math.min(lo, m.pos.y), math.max(hi, m.pos.y) end
+                if not area or math.sqrt((m.pos.x-area.x)^2 + (m.pos.z-area.z)^2) <= 450 then lo, hi = math.min(lo, m.pos.y), math.max(hi, m.pos.y) end
             end
             if hi - lo >= 14 then thr = (hi + lo) / 2 end
         end
@@ -5179,7 +5179,7 @@ local function buildRaid(C)
         raid.lastSplit = thr
         for _, m in ipairs(live) do
             m.floor = (thr and m.pos.y > thr) and 'top' or 'bottom'
-            if not area or Pure.dist(m.pos, area) <= 400 then -- only inside the Factory
+            if not area or math.sqrt((m.pos.x-area.x)^2 + (m.pos.z-area.z)^2) <= 450 then -- only inside the Factory
                 local big = m.hum.MaxHealth >= bigHP
                 if big and not raid.bigSeen then
                     raid.bigSeen = true
@@ -5193,7 +5193,7 @@ local function buildRaid(C)
                 -- Warren is the quest giver who stands outside, at the door start: never an enemy (by name, and anything that is
                 -- not a Scientist/Law standing within 25 studs of the door)
                 local doorPt = raid.doorPoint()
-                local ignoreNames = Pure.splitList(Options.GPORaidIgnore and Options.GPORaidIgnore.Value or 'Warren, Jackson')
+                local ignoreNames = Pure.splitList(Options.GPORaidIgnore and Options.GPORaidIgnore.Value or 'Warren, Jackson, AE10')
                 local isWarren = Pure.matchesAny(m.name, ignoreNames)
                     or (doorPt and not isLawName and not lname:find('scientist', 1, true) and Pure.dist(m.pos, doorPt) <= 25)
                 if isWarren then
@@ -5365,7 +5365,7 @@ local function buildRaid(C)
             local groups, order = {}, {}
             local area = factoryPoint('factoryArea')
             for _, m in ipairs(C.liveMobs(nil)) do
-                if not area or Pure.dist(m.pos, area) <= 600 then
+                if not area or math.sqrt((m.pos.x-area.x)^2 + (m.pos.z-area.z)^2) <= 600 then
                     local lv = m.pos.y < 150 and 'G' or (m.pos.y < 250 and 'B' or 'T')
                     local key = m.name .. '@' .. lv
                     if not groups[key] then groups[key] = 0 order[#order + 1] = key end
