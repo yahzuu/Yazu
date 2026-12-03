@@ -569,6 +569,20 @@ function Pure.seaRoute(boxes, from, to, margin)
     return { S = S, E = E, sea = path, seaLength = len, startIsland = sb and sb.name, endIsland = eb and eb.name }
 end
 
+-- Open spot near `center` for luring an enemy out of cover: rings at the given radii, `steps` points each; probe(x, z) says whether the
+-- point is on the same floor with open sky above it. Returns the closest accepted point {x, z, r} (closest ring first, ties by angle), or nil.
+function Pure.openSpot(center, probe, radii, steps)
+    steps = steps or 12
+    for _, r in ipairs(radii or { 25, 40, 60, 85 }) do
+        for i = 0, steps - 1 do
+            local a = (i / steps) * 2 * math.pi
+            local x, z = center.x + math.cos(a) * r, center.z + math.sin(a) * r
+            if probe(x, z) then return { x = x, z = z, r = r } end
+        end
+    end
+    return nil
+end
+
 -- remaining seconds -> "m:ss"
 function Pure.etaText(sec)
     if type(sec) ~= 'number' or sec ~= sec or sec == math.huge then return '--:--' end
@@ -1896,29 +1910,75 @@ local function buildEngine(C)
         return nil
     end
 
-    -- A leg over open water at `lift` studs above the wave surface (the server flags "Distance from Floor: >15"; the sea counts as floor).
-    local function seaLeg(pt, alive, timeout)
-        local t0 = os.clock()
-        local cap = optv('GAIslandSeaSpeed', 60)
-        local lift = optv('GAIslandSeaLift', 5)
+    -- Terrain-hugging leg. Every heartbeat the height of what is under you and under four points ahead (Islands and Ships parts, else the
+    -- wave surface) sets the goal height: highest of them + lift, so hills, cliffs and ship decks are climbed over and the water is skimmed.
+    -- The server flags "Distance from Floor: >15", "+Y too fast" and "TP Check", so: lift stays under 12, the vertical change is spread over a
+    -- 60 stud lookahead, speed is capped (GAIslandSeaSpeed, default 50) and goes through GPOSafe.step (adaptive TP cap). No pathfinding and no
+    -- noclip on these legs: a wall that is not on the height probes raises the lift 8 studs after 2 s without progress instead.
+    local hugParams = RaycastParams.new()
+    hugParams.FilterType = Enum.RaycastFilterType.Include
+    hugParams.IgnoreWater = true
+    local function hugTop(x, z, fromY)
+        local list = {}
+        for _, n in ipairs({ 'Islands', 'Ships' }) do
+            local f = workspace:FindFirstChild(n)
+            if f then list[#list + 1] = f end
+        end
+        local top
+        if #list > 0 then
+            hugParams.FilterDescendantsInstances = list
+            local ok, hit = pcall(function() return workspace:Raycast(Vector3.new(x, fromY + 150, z), Vector3.new(0, -700, 0), hugParams) end)
+            if ok and hit then top = hit.Position.Y end
+        end
+        local wy = GPOSafe.wave({ x = x, y = 0, z = z })
+        if wy and (not top or wy > top) then top = wy end
+        return top
+    end
+    local function hugLeg(pt, alive, timeout, label)
+        local t0, lastProg, lastD = os.clock(), os.clock(), nil
+        local cap = optv('GAIslandSeaSpeed', 50)
+        local lift = math.min(optv('GAIslandSeaLift', 6), 11)
+        local extra = 0
+        local lastLog = 0
         while alive() do
             local h = C.root()
             if not h then return false end
             local dt = RunService.Heartbeat:Wait()
             local cur = C.toPos(h.Position)
-            local wy = GPOSafe.wave(cur) or cur.y
-            local nxt, arrived = GPOSafe.step(cur, { x = pt.x, y = wy + lift, z = pt.z }, math.min(optv('GPOSpeed', 44), cap), dt)
-            if not C.placeAt(nxt, { x = pt.x, y = nxt.y, z = pt.z }) then return false end
-            if arrived or Pure.flatDist(cur, pt) < 6 then return true end
-            if timeout and os.clock() - t0 > timeout then return false end
+            local d = Pure.flatDist(cur, pt)
+            if d < 8 then return true end
+            local ux, uz = (pt.x - cur.x) / d, (pt.z - cur.z) / d
+            local best = hugTop(cur.x, cur.z, cur.y)
+            for _, ahead in ipairs({ 15, 30, 45, 60 }) do
+                local a = math.min(ahead, d)
+                local t = hugTop(cur.x + ux * a, cur.z + uz * a, cur.y)
+                if t and (not best or t > best) then best = t end
+            end
+            best = best or cur.y
+            local want = best + lift + extra
+            local la = math.min(60, d)
+            local goal = { x = cur.x + ux * la, y = math.clamp(want, cur.y - 25, cur.y + 25), z = cur.z + uz * la }
+            local nxt = GPOSafe.step(cur, goal, math.min(optv('GPOSpeed', 44), cap), dt)
+            if not C.placeAt(nxt, { x = goal.x, y = nxt.y, z = goal.z }) then return false end
+            local now = os.clock()
+            if not lastD or d < lastD - 3 then lastD, lastProg = d, now extra = 0
+            elseif now - lastProg > 2 then
+                extra = math.min(extra + 8, 24)
+                lastProg = now
+                C.log(string.format('travel %s: no progress for 2 s at (%.0f, %.0f, %.0f), raising the line by %d', label or '?', cur.x, cur.y, cur.z, extra))
+            end
+            if now - lastLog > 5 then
+                lastLog = now
+                C.log(string.format('travel %s: hug (%.0f, %.0f, %.0f) %.0f studs left, ground %.0f, height over it %.1f', label or '?', cur.x, cur.y, cur.z, d, best, cur.y - best))
+            end
+            if timeout and now - t0 > timeout then return false end
         end
         return false
     end
 
-    -- Travel to goal (a position table). Short trips and trips inside one island are the normal glide. Between islands: walk/fly to the
-    -- shore of the island you are on, cross the open water hugging the surface and going round every other island's footprint, then
-    -- walk/fly from the other shore to the goal. Island footprints are the boxes in workspace.Islands (islandPosition / islandSize);
-    -- real terrain inside a box is NOT known, so the shore legs use the normal smart glide (it sees solid parts) with a raw glide as fallback.
+    -- Travel to goal (a position table). Short trips (under 150 studs) use the normal smart glide. Anything longer is flown by hugLeg: it
+    -- never uses pathfinding or noclip. Between islands the route is shore point, sea waypoints round every other island box, shore point,
+    -- goal (Pure.seaRoute). Box edges are only a guess for the shore, so the legs on land follow the terrain by raycast, not a straight line in the air.
     function C.travelTo(goal, alive, timeout, label)
         local hrp = C.root()
         if not hrp or not goal then return false end
@@ -1930,15 +1990,12 @@ local function buildEngine(C)
             route = Pure.seaRoute(boxes, here, goal, 30)
             if route.startIsland == route.endIsland or route.seaLength < 150 then route = nil end
         end
-        local lift = optv('GAIslandSeaLift', 5)
-        local function seaPoint(p) return { x = p.x, y = (GPOSafe.wave({ x = p.x, y = 0, z = p.z }) or here.y) + lift, z = p.z } end
         local pts, kinds = {}, {}
         if route then
             for i, p in ipairs(route.sea) do
                 pts[#pts + 1] = p
                 kinds[#kinds + 1] = (i == 1) and ('to shore of ' .. tostring(route.startIsland)) or ((i == #route.sea) and ('to shore of ' .. tostring(route.endIsland)) or 'round an island')
             end
-            -- the sea part is the S..E points; leg 1 is the walk to S, the last leg the walk from E to the goal
             pts[#pts + 1] = { x = goal.x, z = goal.z }
             kinds[#kinds + 1] = 'to the point'
             C.log(string.format('travel %s: %s -> %s, %d sea leg(s), %.0f studs of water', label, tostring(route.startIsland), tostring(route.endIsland), #route.sea - 1, route.seaLength))
@@ -1948,22 +2005,19 @@ local function buildEngine(C)
         end
         C.tripStart(label, pts)
         local ok = true
-        local function legTimeout(a, b) return math.max(30, Pure.flatDist(a, b) / 15 + 15) end
+        local function legTimeout(a, b) return math.max(30, Pure.flatDist(a, b) / 12 + 15) end
         for i, p in ipairs(pts) do
             if not alive() then ok = false break end
             C.tripLeg(i, kinds[i])
             local cur = C.root() and C.toPos(C.root().Position) or here
             local tmo = timeout and math.min(timeout, legTimeout(cur, p)) or legTimeout(cur, p)
-            local legOk
-            if route and i > 1 and i < #pts then
-                legOk = seaLeg(seaPoint(p), alive, tmo)
-            else
-                local target = (i == #pts) and goal or seaPoint(p)
-                legOk = C.glideTo(target, alive, tmo)
-                if not legOk and alive() then
-                    C.log(string.format('travel %s: smart glide failed on leg %d, flying it raw', label, i))
-                    legOk = C.glideRaw(target, alive, tmo)
-                end
+            local legOk = true
+            if Pure.flatDist(cur, p) > 150 then
+                legOk = hugLeg(p, alive, tmo, label)
+            end
+            if legOk and i == #pts then
+                legOk = C.glideTo(goal, alive, math.min(60, tmo))
+                if not legOk and alive() then legOk = C.glideRaw(goal, alive, 30) end
             end
             if not legOk then ok = false C.log(string.format('travel %s: leg %d (%s) did not finish', label, i, kinds[i])) break end
         end
@@ -4013,7 +4067,7 @@ local function buildTools(C)
         Tooltip = 'Between islands: to the shore, over the sea hugging the wave surface and round other islands, then to the point. Off = the old straight glide.' })
     ui.travel:AddSlider('GAIslandSeaLift', { Text = 'Height over the water (studs)', Default = 5, Min = 2, Max = 12, Rounding = 0,
         Tooltip = 'The server flags "Greater Flight Strike ... Distance from Floor: >15". Over water the floor is the wave surface.' })
-    ui.travel:AddSlider('GAIslandSeaSpeed', { Text = 'Speed over the water (studs/s)', Default = 60, Min = 20, Max = 120, Rounding = 0 })
+    ui.travel:AddSlider('GAIslandSeaSpeed', { Text = 'Speed over the water (studs/s)', Default = 50, Min = 20, Max = 120, Rounding = 0 })
     ui.travel:AddButton({ Text = 'Travel', Func = function()
         local f = RS:FindFirstChild(CFG.COMPASS)
         local v = f and Options.GAIsland.Value and f:FindFirstChild(Options.GAIsland.Value)
@@ -5321,6 +5375,7 @@ local function buildRaid(C)
     end })
     g:AddInput('GPORaidIgnore', { Text = 'Never target (quest NPC names)', Default = 'Warren, Jackson, AE10', Placeholder = 'comma separated',
         Tooltip = 'Quest givers near the Factory door. Any name that contains one of these is skipped by the Law raid farm.' })
+    g:AddToggle('GPORaidLure', { Text = 'Lure Scientists out from under cover', Default = true, Tooltip = 'A Scientist under a roof or bridge: go to open sky next to it, wait up to 6 s for it to come out, then fight.' })
     g:AddSlider('GPORaidTopWait', { Text = 'Seconds the bottom must be empty before floor 2', Default = 10, Min = 0, Max = 30, Rounding = 0,
         Tooltip = 'Floor 2 enemies are not attacked until no ground or bridge enemy has been seen for this long (they spawn in waves and stream in late).' })
     g:AddSlider('GPORaidGroundSplit', { Text = 'Ground / bridge split (Y)', Default = 150, Min = 80, Max = 220, Rounding = 0,
@@ -6165,6 +6220,42 @@ local function buildRaid(C)
                             C.setStatus(string.format('Law raid: taking the route down to the target level (Y %.0f)', target.pos.y))
                             C.log(string.format('raid: target is %.0f below the floor you stand over, walking the route down', myLevel - target.pos.y))
                             raid.walkRoute(alive, false, target.pos)
+                        end
+                    end
+                    if not above and not isLaw(target) and os.clock() - (raid.lureAt or -1e9) > 25 and tog('GPORaidLure', true) then
+                    -- Scientists under a roof or bridge: the Missile Shower and the hover are shielded by the ceiling over them. Go to open sky
+                    -- close to them, let them come out, and only then fight (the lure point is on the same floor as the target).
+                        local tpos = target.pos
+                        local floorT = GPOSafe.floorY({ x = tpos.x, y = tpos.y + 2, z = tpos.z }) or tpos.y
+                        local covered = C.headroom({ x = tpos.x, y = floorT + 3, z = tpos.z }) < 45
+                        if covered then
+                            raid.lureAt = os.clock()
+                            local spot = Pure.openSpot(tpos, function(x, z)
+                                local gy = GPOSafe.floorY({ x = x, y = tpos.y + 2, z = z })
+                                if not gy or math.abs(gy - floorT) > 6 then return false end
+                                local pt = { x = x, y = gy + 3, z = z }
+                                return C.headroom(pt) >= 60 and C.lineClear({ x = tpos.x, y = floorT + 3, z = tpos.z }, pt, 2)
+                            end)
+                            if spot then
+                                local gy = GPOSafe.floorY({ x = spot.x, y = tpos.y + 2, z = spot.z }) or floorT
+                                local lurePt = { x = spot.x, y = gy + 3, z = spot.z }
+                                C.log(string.format('raid: %s is under cover (headroom %.0f), luring to open sky at (%.0f, %.0f, %.0f), %.0f studs from it', target.name, C.headroom({ x = tpos.x, y = floorT + 3, z = tpos.z }), spot.x, lurePt.y, spot.z, spot.r))
+                                C.setStatus('Law raid: luring ' .. target.name .. ' out of cover')
+                                if C.glideTo(lurePt, alive, 30) then
+                                    local t0, hit = os.clock(), false
+                                    while alive() and os.clock() - t0 < 6 do
+                                        task.wait(0.25)
+                                        local live = target.hum and target.hum.Health > 0 and C.rootOf(target.model)
+                                        if not live then hit = true break end
+                                        local pp = C.toPos(live.Position)
+                                        local gy2 = GPOSafe.floorY({ x = pp.x, y = pp.y + 2, z = pp.z }) or floorT
+                                        if C.headroom({ x = pp.x, y = gy2 + 3, z = pp.z }) >= 45 then hit = true break end
+                                    end
+                                    C.log('raid: lure ' .. (hit and 'worked, the target is in the open (or dead)' or 'timed out after 6 s, fighting it where it stands'))
+                                end
+                            else
+                                C.log('raid: ' .. target.name .. ' is under cover and no open spot was found within 85 studs, fighting it there')
+                            end
                         end
                     end
                     if not above then
