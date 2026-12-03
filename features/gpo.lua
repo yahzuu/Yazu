@@ -1179,8 +1179,8 @@ local function buildLayout(C)
     ui.skills:AddSlider('GPOChainRange', { Text = 'Next-target range (studs)', Default = 120, Min = 30, Max = 400, Rounding = 0 })
     ui.skills:AddSlider('GPOLaserHold', { Text = 'Laser Pulsar charge (s)', Default = 1.5, Min = 0.5, Max = 10, Rounding = 1,
         Tooltip = 'Held after a 0.4 s windup. The laser fires on release, along the way your character faces; it is turned to the target while charging.' })
-    ui.skills:AddSlider('GPOMissileHold', { Text = 'Missile Shower hold (s)', Default = 8, Min = 2, Max = 10, Rounding = 1,
-        Tooltip = 'How long the skill key is held after the lift. The game ends it itself at 10 s, when the target dies, or when you stop the farm. Missiles land where the target is; your real mouse is not moved.' })
+    ui.skills:AddSlider('GPOMissileHold', { Text = 'Missile Shower hold limit (s)', Default = 13, Min = 2, Max = 14, Rounding = 1,
+        Tooltip = 'Upper limit for the hold. Log 3a69d8e3: the full shower runs about 11 s, and the old 9.1 s hold cut the last ~2 s. The hold now ends when the game removes the CyborgUlting marker from your character, or at this limit.' })
     ui.skills:AddButton({ Text = 'Refresh skills', Func = function() Options.GPOSkills:SetValues(C.skillNames()) end })
 end
 
@@ -1208,7 +1208,7 @@ local CFG = {
         -- Cyborg.lua MissleShower: 0.4 s windup, Events.Skill:InvokeServer("Missle Shower", mouseCF), a 0.55 s lift
         -- (BodyVelocity "geppo", up 60), then a hold on X (up to 10 s) while AimStream.send(..., mouseCF.Position)
         -- every 0.09 s. lift = seconds from the call until the hold starts; holdOption = the slider that sets the hold.
-        ['Missle Shower'] = { cd = 19, hold = 8, lift = 1.1, cdFromRelease = true, holdOption = 'GPOMissileHold', fallbackKey = 'X', method = 'MissleShower' },
+        ['Missle Shower'] = { cd = 20, hold = 13, lift = 1.1, cdFromRelease = true, endMarker = 'CyborgUlting', holdOption = 'GPOMissileHold', fallbackKey = 'X', method = 'MissleShower' },
         ['Self Repair'] = { cd = 25, hold = 1.5, fallbackKey = 'Z', method = 'SelfRepair' },
     },
     DEFAULT_SKILLS = { 'Machine Gun Blows', 'Laser Pulsar', 'Missle Shower', 'Self Repair' },
@@ -2006,9 +2006,11 @@ local function buildEngine(C)
                 -- counted from the end of the hold in the log (success 27.4 s after the previous cast = 9 s hold + 19 s).
                 local took = os.clock() - started
                 if took < 1 then
-                    readyAt[name] = os.clock() + 5
+                    readyAt[name] = os.clock() + (def.cdFromRelease and 1.5 or 5)
                 elseif def.cdFromRelease then
-                    readyAt[name] = math.max(os.clock() + 0.2, (releasedAt or os.clock()) + skillCooldown(name) + 2.5)
+                    -- Log 3a69d8e3: the game's own call returns ~20 s after the cast started, and that is when the skill is ready
+                    -- again (you re-cast every 20.3 s by hand). The old release+19+2.5 wait cost ~10 s per cycle.
+                    readyAt[name] = os.clock() + 0.1
                 else
                     readyAt[name] = os.clock() + 0.2
                 end
@@ -2025,10 +2027,21 @@ local function buildEngine(C)
                     local t0, lost = os.clock(), nil
                     local minHold = (def.lift or 0) + (def.windup or 0)
                     local nextSample = t0 + 0.5
+                    local seenMarker = false
                     -- hold until the time is up, the skill ended by itself, the target has been gone 0.6 s, or stop
                     while os.clock() - t0 < total and not finished do
                         if fn and os.clock() - t0 > minHold then
                             if fn() then lost = nil else lost = lost or os.clock() if os.clock() - lost > 0.6 then C.log(name .. ': target lost, releasing') break end end
+                        end
+                        if def.endMarker then
+                            local cm = C.character()
+                            if cm and cm:FindFirstChild(def.endMarker) then seenMarker = true
+                            elseif seenMarker and os.clock() - t0 > minHold then
+                                C.log(string.format('%s: the game ended it itself after %.2fs (%s gone)', name, os.clock() - t0, def.endMarker))
+                                C.skillBusyUntil = math.min(C.skillBusyUntil, os.clock() + 0.3)
+                                Guard.pulseBlockUntil = math.min(Guard.pulseBlockUntil or 0, os.clock() + 0.3)
+                                break
+                            end
                         end
                         if os.clock() >= nextSample then
                             nextSample = os.clock() + 0.5
@@ -3486,6 +3499,7 @@ local function buildTools(C)
     if noteRemote then
         C.conns[#C.conns + 1] = noteRemote.OnClientEvent:Connect(function(text)
             C.log('server note: ' .. Pure.stripTags(tostring(text)))
+            if C.raid and C.raid.onNote then C.raid.onNote(Pure.stripTags(tostring(text))) end
             local kind, a, b = Pure.parseNote(text)
             if not kind then return end
             C.log('note: ' .. kind .. ' | ' .. Pure.stripTags(text) .. ' | mover=' .. GPOMove.mode() .. ' fire=' .. tostring(tog('GPOFireSkill', true)))
@@ -4656,7 +4670,7 @@ local function buildRaid(C)
             local y = lava.Position.Y
             if not raid.lavaBase or y < raid.lavaBase then raid.lavaBase = y end
             -- while the Factory is loaded the answer is live (so the latch drops when the raid has ended); streamed out, it is kept
-            raid.wasActive = (y > raid.lavaBase + 3) or os.clock() - raid.lavaNote < 1500 or (nTargets or 0) > 0
+            raid.wasActive = raid.noteOpen == true or (y > raid.lavaBase + 3) or os.clock() - raid.lavaNote < 1500 or (nTargets or 0) > 0
         elseif os.clock() - raid.lavaNote < 1500 or (nTargets or 0) > 0 then
             raid.wasActive = true
         end
@@ -4706,6 +4720,9 @@ local function buildRaid(C)
             end
         end)
     end })
+    g:AddSlider('GPORaidHighHover', { Text = 'Hover over Law / Fruit Scientists (studs)', Default = 20, Min = 8, Max = 30, Rounding = 0,
+        Tooltip = 'Normal Scientists use the usual hover. The hover trial was clean up to about 20 above the floor and noted ("Greater Flight Strike") at 30.' })
+    g:AddButton({ Text = 'Log what is near the core (scan)', Func = function() raid.coreScan('button') end })
     g:AddToggle('GPORaidBottomFirst', { Text = 'Bottom floor enemies first', Default = true,
         Tooltip = 'Splits live targets by floor (Factory.floor1 / 2floor heights, or a 14 stud height gap) and clears the bottom floor before going up. The log shows "raid floors: split at Y=...".' })
     g:AddToggle('GPORaidSpot', { Text = 'Shoot the saved core spot when no core is detected', Default = true,
@@ -4771,7 +4788,7 @@ local function buildRaid(C)
     end })
     -- walk the recorded route from the closest breadcrumb to its end (toEnd = true, up) or to its start (false, down).
     -- false when there is no route, you are more than 60 studs from every breadcrumb, or a leg fails twice.
-    function raid.walkRoute(alive, toEnd)
+    function raid.walkRoute(alive, toEnd, targetPos)
         local r = raid.route
         if not r or #r < 2 then return false end
         local hrp = C.root()
@@ -4783,12 +4800,23 @@ local function buildRaid(C)
             if d < bd then bi, bd = i, d end
         end
         if bd > 60 then C.log(string.format('raid route: %.0f studs from the nearest breadcrumb, not used', bd)) return false end
-        C.log(string.format('raid route: walking %s from breadcrumb %d of %d', toEnd and 'up' or 'down', bi, #r))
+        -- with a target position, walk only as far as the breadcrumb closest to it (the farm then flies the rest)
+        local endIdx = toEnd and #r or 1
+        if targetPos then
+            local ed = math.huge
+            for j, pt in ipairs(r) do
+                local d = Pure.dist(targetPos, pt)
+                if d < ed then endIdx, ed = j, d end
+            end
+            toEnd = endIdx >= bi
+        end
+        if endIdx == bi then return true end
+        C.log(string.format('raid route: walking %s from breadcrumb %d to %d of %d', toEnd and 'up' or 'down', bi, endIdx, #r))
         local i, step = bi, toEnd and 1 or -1
         local lastUsed = r[bi]
-        while alive() and i >= 1 and i <= #r do
+        while alive() and ((toEnd and i <= endIdx) or (not toEnd and i >= endIdx)) do
             local pt = r[i]
-            if i == #r or i == 1 or Pure.dist(pt, lastUsed) >= 5 then
+            if i == endIdx or i == 1 or i == #r or Pure.dist(pt, lastUsed) >= 5 then
                 local ok = C.navigate(pt, alive, 12)
                 if not ok and alive() then ok = C.navigate(pt, alive, 12) end
                 if not ok then C.log(string.format('raid route: leg to breadcrumb %d failed', i)) return false end
@@ -5026,7 +5054,10 @@ local function buildRaid(C)
         for _, p in ipairs(CFG.FACTORY_PATTERNS) do pats[#pats + 1] = p end
         local bigHP = optv('GPORaidCoreHP', 7500)
         local list, sci = {}, {}
-        local live = C.bandFilter(C.liveMobs(nil))
+        -- Log 3a69d8e3: stage-1 Scientists stood on the ground floor (Y~66) while the player was at the core (Y~454), the 80 stud
+        -- band dropped all of them, and the farm sat on targets=0 for the whole stage. With a recorded route the levels are reachable.
+        local live = C.liveMobs(nil)
+        if not raid.route then live = C.bandFilter(live) end
         local thr = raid.floorSplit(live, area)
         raid.lastSplit = thr
         for _, m in ipairs(live) do
@@ -5044,11 +5075,18 @@ local function buildRaid(C)
             end
         end
         -- bottom floor first: a second floor above the first cannot be reached cleanly while enemies below are still shooting
+        -- The raid has three levels (log 3a69d8e3: Scientists at Y~66 and Y~290, Law at Y~290, the core at Y~454). Lowest level first:
+        -- only targets within 25 studs of the lowest live Scientist (or target) are kept.
         if tog('GPORaidBottomFirst', true) then
-            local bl, bs = {}, {}
-            for _, m in ipairs(list) do if m.floor == 'bottom' then bl[#bl + 1] = m end end
-            for _, m in ipairs(sci) do if m.floor == 'bottom' then bs[#bs + 1] = m end end
-            if #bl > 0 then list, sci = bl, bs end
+            local base = #sci > 0 and sci or list
+            local lo = math.huge
+            for _, m in ipairs(base) do lo = math.min(lo, m.pos.y) end
+            if lo < math.huge then
+                local nl, ns = {}, {}
+                for _, m in ipairs(list) do if m.pos.y <= lo + 25 or m.name:lower():find('law', 1, true) then nl[#nl + 1] = m end end
+                for _, m in ipairs(sci) do if m.pos.y <= lo + 25 then ns[#ns + 1] = m end end
+                if #nl > 0 then list, sci = nl, ns end
+            end
         end
         return list, sci
     end
@@ -5058,14 +5096,74 @@ local function buildRaid(C)
     local function isLaw(m) local n = m.name:lower() return n:find('law', 1, true) ~= nil or n:find('trafalgar', 1, true) ~= nil end
     local function isSci(m) return m.name:lower():find('scientist', 1, true) ~= nil end
     function raid.pool(list, sci)
-        if #sci > 0 then return sci, 'scientists' end
         local law, core = {}, {}
         for _, m in ipairs(list) do
             if isLaw(m) then law[#law + 1] = m elseif not isSci(m) then core[#core + 1] = m end
         end
+        -- Law first: Scientists keep spawning in his stage and the core cannot be damaged while he lives
         if #law > 0 then return law, 'law' end
+        if #sci > 0 then return sci, 'scientists' end
         if #core > 0 then return core, 'core' end
         return list, 'other'
+    end
+    -- The raid announces itself (log 3a69d8e3): these server notes are the authoritative stage markers.
+    function raid.onNote(text)
+        local t = text:lower()
+        local function stage(n, why)
+            raid.stage, raid.wasActive, raid.coreVulnerable, raid.noteOpen = n, true, false, true
+            C.log(string.format('raid stage: %d (%s)', n, why))
+            if C.webhook then C.webhook('raid', string.format('Law raid: stage %d (%s)', n, why)) end
+        end
+        if t:find('factory has opened', 1, true) then stage(1, 'factory opened')
+        elseif t:find('refortified', 1, true) then stage(2, 'scientists refortified the core')
+        elseif t:find('sped up the lava', 1, true) then stage(3, 'lava sped up, devil fruit scientists')
+        elseif t:find('higher up', 1, true) then stage(4, 'Law arrived')
+        elseif t:find('has become vulnerable', 1, true) then
+            raid.coreVulnerable = true
+            C.log('raid: the slime core is now vulnerable (second floor)')
+            if C.webhook then C.webhook('raid', 'Law raid: the slime core is vulnerable') end
+            task.spawn(function() task.wait(0.5) raid.coreScan('core vulnerable note') end)
+        elseif t:find('successfully destroyed', 1, true) then
+            raid.coreVulnerable, raid.wasActive, raid.noteOpen = false, false, false
+            C.log('raid: stage ' .. tostring(raid.stage) .. ' cleared, the slime core was destroyed')
+            if C.webhook then C.webhook('raid', 'Law raid: stage ' .. tostring(raid.stage) .. ' cleared') end
+        elseif t:find('filled with lava', 1, true) then
+            raid.coreVulnerable, raid.wasActive, raid.noteOpen = false, false, false
+            C.log('raid: FAILED, the factory filled with lava (stage ' .. tostring(raid.stage) .. ')')
+            if C.webhook then C.webhook('raid', 'Law raid: failed, the factory filled with lava') end
+        elseif t:find('critical state', 1, true) then
+            C.log('raid: critical state reached (lava)')
+        end
+    end
+    -- The Slime Core never showed up as a Humanoid target (log 3a69d8e3: no "big target" line, targets=0 at the core). This lists
+    -- what sits near you and near the saved aim point inside the Factory: names, classes, positions and any health values,
+    -- so its real name and type can be read off the next log. Runs on the "vulnerable" note, or from the button.
+    function raid.coreScan(why)
+        local f = factoryModel()
+        local hrp = C.root()
+        if not f or not hrp then return C.log('core scan (' .. why .. '): no Factory loaded or no character') end
+        local origin = raid.coreAim or C.toPos(hrp.Position)
+        local n, seen = 0, 0
+        C.log(string.format('core scan (%s): around %.0f %.0f %.0f', why, origin.x, origin.y, origin.z))
+        for _, d in ipairs(f:GetDescendants()) do
+            seen = seen + 1
+            if n >= 40 then break end
+            local pos
+            if d:IsA('BasePart') then pos = d.Position elseif d:IsA('Model') then local ok, cf = pcall(function() return d:GetPivot() end) if ok then pos = cf.Position end end
+            if pos and Pure.dist(C.toPos(pos), origin) <= 90 then
+                local nm = d.Name:lower()
+                local hum = d:IsA('Model') and d:FindFirstChildOfClass('Humanoid')
+                local attrs = {}
+                for k, v in pairs(d:GetAttributes()) do if type(v) == 'number' or type(v) == 'string' or type(v) == 'boolean' then attrs[#attrs + 1] = k .. '=' .. tostring(v) end end
+                local hv = d:IsA('NumberValue') or d:IsA('IntValue')
+                if hum or hv or nm:find('core') or nm:find('slime') or nm:find('heart') or #attrs > 0 then
+                    n = n + 1
+                    C.log(string.format('core scan: %s [%s] at %.0f %.0f %.0f%s%s', d:GetFullName():gsub('^Workspace%.Islands%.Rose Kingdom%.', ''), d.ClassName, pos.x, pos.y, pos.z,
+                        hum and string.format(' hum=%d/%d', hum.Health, hum.MaxHealth) or '', #attrs > 0 and (' attrs: ' .. table.concat(attrs, ',', 1, math.min(#attrs, 8))) or ''))
+                end
+            end
+        end
+        C.log(string.format('core scan: %d entries listed of %d factory descendants', n, seen))
     end
     function raid.trackStage(list)
         local stage, hp
@@ -5074,7 +5172,7 @@ local function buildRaid(C)
             if not isSci(m) and m.hum.MaxHealth >= optv('GPORaidCoreHP', 7500) then hp = math.max(hp or 0, m.hum.MaxHealth) end
         end
         if not stage and hp then stage = math.clamp(math.floor(hp / 8000 + 0.5), 1, 4) end
-        if stage and stage ~= raid.stage then
+        if stage and not raid.stage then
             C.log(string.format('raid stage: %s -> %d (core max HP %s)', tostring(raid.stage), stage, tostring(hp)))
             if C.webhook then C.webhook('raid', 'Law raid: stage ' .. stage) end
             raid.stage = stage
@@ -5117,32 +5215,35 @@ local function buildRaid(C)
                 local list, sci = raidTargets()
                 raid.trackStage(list)
                 local pool, phase = raid.pool(list, sci)
-                local target = C.nearestOf(pool)
+                -- once the core is announced vulnerable (and Law is not alive) it is the only thing that matters: the lava is running
+                local coreTime = raid.coreVulnerable and phase ~= 'law' and raid.coreStand and raid.coreAim and tog('GPORaidSpot', true)
+                local target = (not coreTime) and C.nearestOf(pool) or nil
                 if target then
                     if phase ~= raid.phaseLogged then raid.phaseLogged = phase C.log('raid phase: ' .. phase .. ' (' .. #pool .. ' live)') end
                     -- the staircase is the only link between the floors: take the recorded route instead of fighting the wall
                     local me = C.root()
                     local thr = raid.lastSplit
-                    if me and thr and raid.route and target.floor and Pure.dist(C.toPos(me.Position), target.pos) > 14 then
-                        local myFloor = (me.Position.Y > thr) and 'top' or 'bottom'
-                        if myFloor ~= target.floor and os.clock() - (raid.floorWalkAt or -1e9) > 6 then
-                            raid.floorWalkAt = os.clock()
-                            C.setStatus('Law raid: taking the stairs to the ' .. target.floor .. ' floor')
-                            raid.walkRoute(alive, target.floor == 'top')
-                        end
+                    if me and raid.route and math.abs(me.Position.Y - target.pos.y) > 25 and os.clock() - (raid.floorWalkAt or -1e9) > 6 then
+                        raid.floorWalkAt = os.clock()
+                        C.setStatus(string.format('Law raid: taking the route to the target level (Y %.0f)', target.pos.y))
+                        raid.walkRoute(alive, true, target.pos)
                     end
-                    if C.fight(target, alive, C.fightOptions('boss', { label = 'Law raid (' .. tostring(target.floor) .. ' floor): ', nextList = function()
+                    -- Law and (stage 3) the Devil Fruit Scientists hit harder: hover a little higher, still under the Flight Strike limit
+                    local high = isLaw(target) or (raid.stage == 3 and isSci(target))
+                    if C.fight(target, alive, C.fightOptions('boss', { height = high and optv('GPORaidHighHover', 20) or nil, label = 'Law raid (' .. tostring(target.floor) .. ' floor): ', nextList = function()
                         local l, sc = raidTargets()
                         return (raid.pool(l, sc))
                     end })) then
                         C.bump('Raid kills')
                         if C.webhook then C.webhook('raid', 'Law raid: killed ' .. target.name) end
                     end
-                elseif tog('GPORaidSpot', true) and raid.coreStand and raid.coreAim then
+                elseif coreTime or (tog('GPORaidSpot', true) and raid.coreStand and raid.coreAim and raid.stage == nil) then
                     local hrp = C.root()
                     if hrp and Pure.dist(C.toPos(hrp.Position), raid.coreStand) > 8 then
                         C.setStatus('Law raid: going to the saved core stand point')
-                        C.glideTo(raid.coreStand, alive, 40)
+                        if not (raid.route and raid.walkRoute(alive, true, raid.coreStand) and Pure.dist(C.toPos((C.root() or hrp).Position), raid.coreStand) <= 8) then
+                            C.glideTo(raid.coreStand, alive, 40)
+                        end
                     else
                         C.setStatus('Law raid: shooting the saved core spot')
                         C.castNextSkill(raid.coreAim, function() return raid.coreAim end)
@@ -5150,7 +5251,19 @@ local function buildRaid(C)
                     end
                 else
                     local arena, hrp = raid.arenaPoint(), C.root()
-                    if not raid.isActive(#list) then
+                    if raid.route and raid.noteOpen and #pool == 0 then
+                        -- Scientists spawn in waves on different levels and are not always streamed in: look at each level in turn
+                        local r = raid.route
+                        local mid, md = 1, math.huge
+                        for i, pt in ipairs(r) do local d = math.abs(pt.y - 290) if d < md then mid, md = i, d end end
+                        local spots = { r[1], r[mid], r[#r] }
+                        raid.scoutIdx = (raid.scoutIdx or 0) % #spots + 1
+                        local sp = spots[raid.scoutIdx]
+                        C.setStatus(string.format('Law raid: looking for Scientists at Y %.0f', sp.y))
+                        C.log(string.format('raid scout: level %d of 3 (Y %.0f), stage %s', raid.scoutIdx, sp.y, tostring(raid.stage)))
+                        raid.walkRoute(alive, true, sp)
+                        task.wait(2.5)
+                    elseif not raid.isActive(#list) then
                         C.setStatus('Law raid: waiting for a raid to start (lava not rising, no targets)')
                         task.wait(2)
                     elseif arena and hrp and Pure.dist(C.toPos(hrp.Position), arena) > 60 then
