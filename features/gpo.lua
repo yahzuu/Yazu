@@ -1185,6 +1185,8 @@ local function buildLayout(C)
         Tooltip = 'Held after a 0.4 s windup. The laser fires on release, along the way your character faces; it is turned to the target while charging.' })
     ui.skills:AddSlider('GPOMissileRaise', { Text = 'Rise before a hold skill (studs)', Default = 6, Min = 0, Max = 6, Rounding = 1,
         Tooltip = 'During the 0.4 s windup of Missile Shower / Laser Pulsar the character is held from falling and rises this far (15 studs/s, under the server limit of 17 up). Log e480f02a: it fell about 10 studs there.' })
+    ui.skills:AddSlider('GPOMissileClimb', { Text = 'Missile Shower: climb to (studs above the floor)', Default = 70, Min = 0, Max = 90, Rounding = 0,
+        Tooltip = 'While Missile Shower is held the character climbs at 15 studs/s (server limit 17 up) to this height over the floor and stays there, out of the enemies\' reach. 0 = off. Capped by the ceiling above you. Log 6222557f: 60 studs up during the shower raised no Flight Strike; they only came after it ended. Whether the shower still hits from this high is not known: lower it if it misses.' })
     ui.skills:AddSlider('GPOMissileHold', { Text = 'Missile Shower hold limit (s)', Default = 13, Min = 2, Max = 14, Rounding = 1,
         Tooltip = 'Upper limit for the hold. Log 3a69d8e3: the full shower runs about 11 s, and the old 9.1 s hold cut the last ~2 s. The hold now ends when the game removes the CyborgUlting marker from your character, or at this limit.' })
     ui.skills:AddButton({ Text = 'Refresh skills', Func = function() Options.GPOSkills:SetValues(C.skillNames()) end })
@@ -2116,23 +2118,44 @@ local function buildEngine(C)
                     if finished then return end -- refused by the server: nothing to hold
                     local hrp0 = C.root()
                     local y0 = hrp0 and hrp0.Position.Y
-                    C.log(y0 and string.format('skill hover: holding Y=%.1f', y0) or 'skill hover: no character')
+                    -- climb: up to GPOMissileClimb over the floor at 15 studs/s, but never into a ceiling (a CFrame through geometry is
+                    -- what "OverlapHead Noclip Detection" counts): a ray straight up bounds it.
+                    local climbY
+                    local climb = optv('GPOMissileClimb', 70)
+                    if y0 and climb > 0 and name == 'Missle Shower' then
+                        local fl = GPOSafe.floorY(C.toPos(hrp0.Position))
+                        climbY = (fl or y0) + climb
+                        local okRay, hit = pcall(function()
+                            local rp = RaycastParams.new()
+                            rp.FilterType = Enum.RaycastFilterType.Exclude
+                            rp.FilterDescendantsInstances = { C.character() }
+                            return workspace:Raycast(hrp0.Position, Vector3.new(0, climbY - y0 + 8, 0), rp)
+                        end)
+                        if okRay and hit then climbY = math.max(y0, hit.Position.Y - 8) end
+                        if climbY <= y0 + 1 then climbY = nil end
+                    end
+                    C.log(y0 and string.format('skill hover: holding Y=%.1f%s', y0, climbY and string.format(', climbing to Y=%.1f', climbY) or '') or 'skill hover: no character')
                     -- Log 6222557f: the hold kept restoring Y for ~10 s after the hold was released (60 studs up, 4 Greater Flight Strikes) and
                     -- it undid the server's door teleport (X/Z moved, Y put back to 493). It ends on release, and on any teleport/check hold.
                     local function teleported()
                         local ch = C.character()
                         return os.clock() < (C.acHoldUntil or 0) or (ch and (ch:GetAttribute('TPBypass') ~= nil or ch:GetAttribute('TeleportID') ~= nil))
                     end
+                    local climbDt = 1 / 60
                     while y0 and not finished and not releasedAt and os.clock() - started < total + 0.8 and not teleported() do
                         local hrp = C.root()
-                        if hrp and os.clock() - C.inFight > 0.25 then
+                        if hrp and climbY and hrp.Position.Y < climbY - 0.5 then
+                            hrp.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+                            hrp.CFrame = hrp.CFrame + Vector3.new(0, math.min(15 * climbDt, climbY - hrp.Position.Y), 0)
+                            y0 = hrp.Position.Y
+                        elseif hrp and os.clock() - C.inFight > 0.25 then
                             local v = hrp.AssemblyLinearVelocity
                             hrp.AssemblyLinearVelocity = Vector3.new(v.X, 0, v.Z)
                             if hrp.Position.Y < y0 - 0.5 then
                                 hrp.CFrame = hrp.CFrame + Vector3.new(0, y0 - hrp.Position.Y, 0)
                             end
                         end
-                        RunService.Heartbeat:Wait()
+                        climbDt = RunService.Heartbeat:Wait()
                     end
                     -- the game ends its platform-stand when the skill ends: come down at a steady pace to 8 above the
                     -- floor instead of falling the whole way (no fight placing us)
@@ -4824,7 +4847,7 @@ local function buildRaid(C)
         Tooltip = 'Enemies at or below this height are the ground floor and are cleared first (ground ~66, bridge ~206).' })
     g:AddSlider('GPORaidFloorSplit', { Text = 'Bridge / floor 2 split (Y)', Default = 250, Min = 100, Max = 400, Rounding = 0,
         Tooltip = 'Scientists at or below this height (ground and the bridge) are cleared before any above it. Logs: ground ~66, bridge ~206, floor 2 ~290.' })
-    g:AddSlider('GPORaidHighHover', { Text = 'Hover over Law / Fruit Scientists (studs)', Default = 20, Min = 8, Max = 30, Rounding = 0,
+    g:AddSlider('GPORaidHighHover', { Text = 'Hover over Law / Fruit Scientists (studs)', Default = 28, Min = 8, Max = 30, Rounding = 0,
         Tooltip = 'Used for Law and for every target while the raid is in stage 3. Other stages use the usual hover. The hover trial was clean up to about 20 above the floor and noted ("Greater Flight Strike") at 30.' })
     g:AddButton({ Text = 'Log what is near the core (scan)', Func = function() raid.coreScan('button') end })
     g:AddToggle('GPORaidBottomFirst', { Text = 'Bottom floor enemies first', Default = true,
@@ -5060,15 +5083,18 @@ local function buildRaid(C)
         else
             Guard.minY = nil
         end
+        -- Log 620a6b3a: after dying, the returning walk was clamped above the (rising) lava top, 28 studs over the floor: 8 Greater Flight
+        -- Strikes and a kick. Walking back from the spawn there is no lava to avoid.
+        if raid.returning then Guard.minY = nil end
         local hrp, hum = C.root(), C.humanoid()
         if not hrp or not hum or hum.Health <= 0 or raid.returning then return end
         local frac = Pure.healthFraction(hum.Health, hum.MaxHealth) or 1
         local limit = Options.GPORaidHP.Value / 100
         if not raid.retreating and frac < limit then
             raid.retreating = true
-            -- the server flags "Greater Flight Strike ... Distance from Floor: >15", so climb to 13 above the floor only
+            -- the server flags "Greater Flight Strike ... Distance from Floor: >15" (a few are survivable, dying is not): climb well above the enemies
             local floorY = GPOSafe.floorY(C.toPos(hrp.Position))
-            raid.retreatY = (floorY and floorY + 13) or (hrp.Position.Y + 13)
+            raid.retreatY = (floorY and floorY + 40) or (hrp.Position.Y + 40) -- log 620a6b3a: 13 over the floor was inside the Scientists' reach, died
             C.log(string.format('raid retreat: HP %.0f%%, moving to Y=%.0f', frac * 100, raid.retreatY))
         elseif raid.retreating and frac >= math.max(limit + 0.2, 0.8) then
             raid.retreating = false
@@ -5298,6 +5324,7 @@ local function buildRaid(C)
         local t = text:lower()
         local function stage(n, why)
             raid.stage, raid.wasActive, raid.coreVulnerable, raid.noteOpen, raid.between, raid.scoutIdx, raid.bottomCheckedAt, raid.ignoreLava = n, true, false, true, false, 0, nil, false
+            raid.waveSeenAt = nil
             raid.lowSeenAt = os.clock() -- a new stage: hold the top floor back for a few seconds while the bottom spawns and streams in
             C.log(string.format('raid stage: %d (%s)', n, why))
             if C.webhook then C.webhook('raid', string.format('Law raid: stage %d (%s)', n, why)) end
@@ -5388,6 +5415,16 @@ local function buildRaid(C)
             if C.webhook then C.webhook('raid', 'Law raid: stage ' .. stage) end
             raid.stage = stage
         end
+        -- Log 620a6b3a: the Devil Fruit Scientists were alive ~15 s before the stage-3 note. Their name says it already.
+        if (raid.stage or 0) < 3 then
+            for _, m in ipairs(list) do
+                if m.name:lower():find('devil fruit', 1, true) then
+                    C.log(string.format('raid stage: %s -> 3 (a "%s" is alive)', tostring(raid.stage), m.name))
+                    raid.stage = 3
+                    break
+                end
+            end
+        end
         return raid.stage
     end
     -- one log line describing the raid: where you are against the lava, door, arena and core spot, and the nearest targets
@@ -5446,10 +5483,15 @@ local function buildRaid(C)
                 -- once the core is announced vulnerable (and Law is not alive) it is the only thing that matters: the lava is running
                 local coreTime = raid.coreVulnerable and phase ~= 'law' and raid.coreStand and raid.coreAim and tog('GPORaidSpot', true)
                 local target = (not coreTime) and C.nearestOf(pool) or nil
+                do -- when did the current wave first show up (log 620a6b3a: floor 2 was loaded before the ground, so it went up first)
+                    local nowT = os.clock()
+                    if #pool > 0 then raid.waveSeenAt = raid.waveSeenAt or nowT raid.waveLastAt = nowT
+                    elseif nowT - (raid.waveLastAt or -1e9) > 4 then raid.waveSeenAt = nil end
+                end
                 -- Floor 2 only after the ground and the bridge have been empty for a while: a Scientist that is not streamed in yet,
                 -- or has not spawned yet, must not send you up first. Law is never held back.
                 if target and phase == 'scientists' and raid.stage ~= 4 and target.pos.y > optv('GPORaidFloorSplit', 250)
-                    and os.clock() - (raid.lowSeenAt or -1e9) < optv('GPORaidTopWait', 10) then
+                    and (os.clock() - (raid.lowSeenAt or -1e9) < optv('GPORaidTopWait', 10) or os.clock() - (raid.waveSeenAt or os.clock()) < optv('GPORaidTopWait', 10)) then
                     C.setStatus(string.format('Law raid: floor 2 is waiting, making sure the bottom is clear (%.0fs)', optv('GPORaidTopWait', 10) - (os.clock() - (raid.lowSeenAt or 0))))
                     task.wait(0.5)
                     target = nil
@@ -5474,7 +5516,20 @@ local function buildRaid(C)
                                 C.pathTo({ x = st.x, y = st.y + 3, z = st.z }, alive, 60)
                             end
                             C.setStatus(string.format('Law raid: taking the route up to the target level (Y %.0f)', target.pos.y))
-                            raid.walkRoute(alive, true, target.pos)
+                            -- leave the climb as soon as a lot lower enemy shows up (it streams in late): the bottom is cleared first
+                            local lastChk, tgtY = 0, target.pos.y
+                            local function stillUp()
+                                if not alive() then return false end
+                                local nowT = os.clock()
+                                if nowT - lastChk > 1.2 then
+                                    lastChk = nowT
+                                    for _, m in ipairs((raidTargets())) do
+                                        if m.pos.y < tgtY - 60 then C.log('raid: a lower enemy showed up, leaving the climb') return false end
+                                    end
+                                end
+                                return true
+                            end
+                            raid.walkRoute(stillUp, true, target.pos)
                         end
                         me = C.root()
                         above = me and target.pos.y > me.Position.Y + 20
@@ -5494,8 +5549,8 @@ local function buildRaid(C)
                     end
                     if not above then
                     -- Law and everything in stage 3 (the Devil Fruit users) hit harder: hover a little higher, still under the Flight Strike limit
-                    local high = isLaw(target) or raid.stage == 3 -- stage 3 as a whole: the Devil Fruit Scientists' names are not known
-                    if C.fight(target, alive, C.fightOptions('boss', { height = high and optv('GPORaidHighHover', 20) or nil, label = 'Law raid (' .. tostring(target.floor) .. ' floor): ', nextList = function()
+                    local high = isLaw(target) or raid.stage == 3 or target.name:lower():find('devil fruit', 1, true) ~= nil -- stage 3 as a whole: the Devil Fruit Scientists' names are not known
+                    if C.fight(target, alive, C.fightOptions('boss', { height = high and optv('GPORaidHighHover', 28) or nil, label = 'Law raid (' .. tostring(target.floor) .. ' floor): ', nextList = function()
                         local l, sc = raidTargets()
                         return (raid.pool(l, sc))
                     end })) then
