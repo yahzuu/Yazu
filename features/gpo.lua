@@ -4808,6 +4808,8 @@ local function buildRaid(C)
     end })
     g:AddInput('GPORaidIgnore', { Text = 'Never target (quest NPC names)', Default = 'Warren, Jackson', Placeholder = 'comma separated',
         Tooltip = 'Quest givers near the Factory door. Any name that contains one of these is skipped by the Law raid farm.' })
+    g:AddSlider('GPORaidTopWait', { Text = 'Seconds the bottom must be empty before floor 2', Default = 10, Min = 0, Max = 30, Rounding = 0,
+        Tooltip = 'Floor 2 enemies are not attacked until no ground or bridge enemy has been seen for this long (they spawn in waves and stream in late).' })
     g:AddSlider('GPORaidGroundSplit', { Text = 'Ground / bridge split (Y)', Default = 150, Min = 80, Max = 220, Rounding = 0,
         Tooltip = 'Enemies at or below this height are the ground floor and are cleared first (ground ~66, bridge ~206).' })
     g:AddSlider('GPORaidFloorSplit', { Text = 'Bridge / floor 2 split (Y)', Default = 250, Min = 100, Max = 400, Rounding = 0,
@@ -5220,6 +5222,7 @@ local function buildRaid(C)
             local base = #sci > 0 and sci or list
             local low = 4
             for _, m in ipairs(base) do low = math.min(low, tier(m.pos.y)) end
+            if low <= 2 then raid.lowSeenAt = os.clock() end
             if low <= 3 then
                 local nl, ns = {}, {}
                 for _, m in ipairs(list) do if tier(m.pos.y) <= low or m.name:lower():find('law', 1, true) then nl[#nl + 1] = m end end
@@ -5251,6 +5254,7 @@ local function buildRaid(C)
         local t = text:lower()
         local function stage(n, why)
             raid.stage, raid.wasActive, raid.coreVulnerable, raid.noteOpen, raid.between, raid.scoutIdx, raid.bottomCheckedAt, raid.ignoreLava = n, true, false, true, false, 0, nil, false
+            raid.lowSeenAt = os.clock() -- a new stage: hold the top floor back for a few seconds while the bottom spawns and streams in
             C.log(string.format('raid stage: %d (%s)', n, why))
             if C.webhook then C.webhook('raid', string.format('Law raid: stage %d (%s)', n, why)) end
         end
@@ -5398,6 +5402,15 @@ local function buildRaid(C)
                 -- once the core is announced vulnerable (and Law is not alive) it is the only thing that matters: the lava is running
                 local coreTime = raid.coreVulnerable and phase ~= 'law' and raid.coreStand and raid.coreAim and tog('GPORaidSpot', true)
                 local target = (not coreTime) and C.nearestOf(pool) or nil
+                -- Floor 2 only after the ground and the bridge have been empty for a while: a Scientist that is not streamed in yet,
+                -- or has not spawned yet, must not send you up first. Law is never held back.
+                if target and phase == 'scientists' and raid.stage ~= 4 and target.pos.y > optv('GPORaidFloorSplit', 250)
+                    and os.clock() - (raid.lowSeenAt or -1e9) < optv('GPORaidTopWait', 10) then
+                    C.setStatus(string.format('Law raid: floor 2 is waiting, making sure the bottom is clear (%.0fs)', optv('GPORaidTopWait', 10) - (os.clock() - (raid.lowSeenAt or 0))))
+                    task.wait(0.5)
+                    target = nil
+                    pool = {}
+                end
                 if target then
                     if phase ~= raid.phaseLogged then raid.phaseLogged = phase C.log('raid phase: ' .. phase .. ' (' .. #pool .. ' live)') end
                     -- the staircase is the only link between the floors: take the recorded route instead of fighting the wall
