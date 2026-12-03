@@ -1183,6 +1183,8 @@ local function buildLayout(C)
     ui.skills:AddSlider('GPOChainRange', { Text = 'Next-target range (studs)', Default = 120, Min = 30, Max = 400, Rounding = 0 })
     ui.skills:AddSlider('GPOLaserHold', { Text = 'Laser Pulsar charge (s)', Default = 1.5, Min = 0.5, Max = 10, Rounding = 1,
         Tooltip = 'Held after a 0.4 s windup. The laser fires on release, along the way your character faces; it is turned to the target while charging.' })
+    ui.skills:AddSlider('GPOMissileRaise', { Text = 'Rise before a hold skill (studs)', Default = 6, Min = 0, Max = 6, Rounding = 1,
+        Tooltip = 'During the 0.4 s windup of Missile Shower / Laser Pulsar the character is held from falling and rises this far (15 studs/s, under the server limit of 17 up). Log e480f02a: it fell about 10 studs there.' })
     ui.skills:AddSlider('GPOMissileHold', { Text = 'Missile Shower hold limit (s)', Default = 13, Min = 2, Max = 14, Rounding = 1,
         Tooltip = 'Upper limit for the hold. Log 3a69d8e3: the full shower runs about 11 s, and the old 9.1 s hold cut the last ~2 s. The hold now ends when the game removes the CyborgUlting marker from your character, or at this limit.' })
     ui.skills:AddButton({ Text = 'Refresh skills', Func = function() Options.GPOSkills:SetValues(C.skillNames()) end })
@@ -1957,6 +1959,13 @@ local function buildEngine(C)
             local total = (def.lift or 0) + (def.windup or 0) + hold
             readyAt[name] = now + 60 -- until the game's own call returns (it waits out the cooldown); set again below
             if def.lift then C.moveHoldUntil = now + def.lift end
+            -- Log e480f02a: the first 0.4 s of a hold skill is a windup with nothing holding the character, and gravity took it
+            -- from 21.3 to 10.8 studs above the floor (landed on the bridge) before the lift began, inside the enemies' reach.
+            -- Hold the fall at zero for that window, and rise a little first (<= 15 studs/s: the server note limit is 17 up).
+            if def.fallbackKey then
+                local raise = math.clamp(optv('GPOMissileRaise', 6), 0, 6)
+                C.dropGuard = { raiseUntil = now + raise / 15, windupUntil = now + 0.5, untilT = now + 1.2 }
+            end
             Guard.pulseBlockUntil = now + total + 0.6 -- Geppo fires cost stamina; the laser also ends at 0 stamina
             if def.fallbackKey then C.skillBusyUntil = now + total + 1.5 end
             local fn = targetFn or (targetPos and function() return targetPos end) or nil
@@ -2457,6 +2466,22 @@ local function buildEngine(C)
     --  * idle landing: when nothing is moving or fighting, sink at 25 studs/s to 7 above the floor;
     --  * air fire: above 13 studs, keep firing the real Geppo / Sky Walk skill remote (the same call the movers use).
     do
+        C.onHeartbeat(function()
+            local dg = C.dropGuard
+            if not dg then return end
+            local now = os.clock()
+            if now >= dg.untilT then C.dropGuard = nil return end
+            local hrp = C.root()
+            if not hrp or C.noclipOn then return end
+            local v = hrp.AssemblyLinearVelocity
+            if now < dg.raiseUntil then
+                hrp.AssemblyLinearVelocity = Vector3.new(v.X, 15, v.Z)
+            elseif now < dg.windupUntil and v.Y < 0 then
+                hrp.AssemblyLinearVelocity = Vector3.new(v.X, 0, v.Z)
+            elseif v.Y < -8 then -- after the windup the skill's own lift pushes up; only a real fall is stopped
+                hrp.AssemblyLinearVelocity = Vector3.new(v.X, 0, v.Z)
+            end
+        end)
         C.onHeartbeat(function(dt)
             if C.unloaded or not C.Toggles.GPOIdleLand or not C.Toggles.GPOIdleLand.Value then return end
             local char, hum, hrp = C.character(), C.humanoid(), C.root()
