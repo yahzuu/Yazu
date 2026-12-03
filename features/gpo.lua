@@ -2691,7 +2691,12 @@ local function buildEngine(C)
                 roomAt = os.clock() + 0.5
                 roomClear = C.headroom(tp)
             end
+            local hWanted = h
             h = math.min(h, math.max(3, roomClear - 4)) -- never aim into the ceiling (second floor) above the target
+            if h < hWanted - 1 and os.clock() - (C.hoverCapLogAt or -1e9) > 10 then
+                C.hoverCapLogAt = os.clock()
+                C.log(string.format('hover limited by the ceiling: wanted %.0f, headroom %.0f -> %.0f above %s', hWanted, roomClear, h, tostring(target.name)))
+            end
             local goal = Pure.fightGoal(o.style, tp, { x = look.X, z = look.Z }, C.toPos(hrp.Position), o.dist, h, angle)
             local hereP = C.toPos(hrp.Position)
             C.fightTarget, C.fightGoal, C.fightAt = target, goal, os.clock()
@@ -4081,6 +4086,19 @@ local function buildTools(C)
                         C.notify('AntiCheatTriggers reached ' .. ac .. ': farms stopped to avoid a kick.')
                         if C.webhook then C.webhook('raid', 'Stopped every farm at AntiCheatTriggers ' .. ac .. ' to avoid a kick.') end
                         C.stopAll()
+                        -- Log b2991b20: stopping left the character hovering 60 studs up, standing still: two more strikes, kick. Land at once.
+                        task.spawn(function()
+                            local t0 = os.clock()
+                            while os.clock() - t0 < 8 do
+                                local hrp = C.root()
+                                if not hrp then break end
+                                local fl = GPOSafe.floorY(C.toPos(hrp.Position))
+                                local h = fl and hrp.Position.Y - fl
+                                if not h or h <= 5 then break end
+                                hrp.AssemblyLinearVelocity = Vector3.new(0, -math.clamp(h * 0.9, 6, 40), 0)
+                                C.RunService.Heartbeat:Wait()
+                            end
+                        end)
                         task.delay(5, function() C.acStopped = false end)
                     end
                 end)
@@ -5269,7 +5287,7 @@ local function buildRaid(C)
     g:AddLabel('Raid safety (Law raid)')
     g:AddToggle('GPORaidGuard', { Text = 'Raid survival', Default = true,
         Tooltip = 'Low HP: rise to 13 studs above the floor and Self Repair until healed. Lava: never go under the lava surface. Not in the dumps, so unverified in game.' })
-    g:AddSlider('GPORaidHP', { Text = 'Retreat below HP %', Default = 55, Min = 10, Max = 90, Rounding = 0 })
+    g:AddSlider('GPORaidHP', { Text = 'Retreat below HP %', Default = 35, Min = 10, Max = 90, Rounding = 0 })
     g:AddToggle('GPORaidLava', { Text = 'Stay above lava (finds parts named lava)', Default = true })
     g:AddToggle('GPORaidReturn', { Text = 'Return to the raid after dying', Default = true,
         Tooltip = 'After a respawn: walks the map (pathfinding) to the door, then the arena, and farms resume. Points you saved win; otherwise Factory.FactoryEntrence and Factory.BossSpawn are used. Noclip only if there is no path.' })
@@ -5554,15 +5572,21 @@ local function buildRaid(C)
         if not hrp or not hum or hum.Health <= 0 or raid.returning then return end
         local frac = Pure.healthFraction(hum.Health, hum.MaxHealth) or 1
         local limit = Options.GPORaidHP.Value / 100
-        if not raid.retreating and frac < limit then
+        if not raid.retreating and frac < limit and now >= (raid.retreatCoolUntil or 0) then
             raid.retreating = true
             -- the server flags "Greater Flight Strike ... Distance from Floor: >15" (a few are survivable, dying is not): climb well above the enemies
             local floorY = GPOSafe.floorY(C.toPos(hrp.Position))
-            raid.retreatY = (floorY and floorY + 60) or (hrp.Position.Y + 60) -- log 620a6b3a: 13 over the floor was inside the Scientists' reach, died
+            raid.retreatY = (floorY and floorY + 14) or (hrp.Position.Y + 14)
+            raid.retreatStartAt = now
+            -- Log b2991b20: 60 over the floor did not keep the Scientists off (they hit at 1 stud up there) and standing still that high cost 3
+            -- Flight Strikes in 70 s; the retreat is capped at 12 s and stays under the 15-stud flag.
             C.log(string.format('raid retreat: HP %.0f%%, moving to Y=%.0f', frac * 100, raid.retreatY))
-        elseif raid.retreating and frac >= math.max(limit + 0.2, 0.8) then
+        elseif raid.retreating and (frac >= math.max(limit + 0.2, 0.8) or now - (raid.retreatStartAt or now) > 12
+            or not (Toggles.GALawRaid and Toggles.GALawRaid.Value)
+            or (tonumber(C.character() and C.character():GetAttribute('AntiCheatTriggers')) or 0) >= 8) then
             raid.retreating = false
-            C.log('raid retreat over: HP back to ' .. math.floor(frac * 100) .. '%')
+            raid.retreatCoolUntil = now + 25 -- no endless retreat: fight on for a while before the next one
+            C.log(string.format('raid retreat over: HP %d%%, %.0f s', math.floor(frac * 100), now - (raid.retreatStartAt or now)))
         end
         -- Log e4f104cc: "gripped" is the execution of a knocked (HP ~0) character. Record every knock with who is next to you.
         if hum.Health <= 5 and now - (raid.knockLoggedAt or -1e9) > 15 then
@@ -5958,12 +5982,12 @@ local function buildRaid(C)
         end
         -- Log 620a6b3a: the Devil Fruit Scientists were alive ~15 s before the stage-3 note. Their name says it already.
         if (raid.stage or 0) < 3 then
-            for _, m in ipairs(list) do
-                if m.name:lower():find('devil fruit', 1, true) then
-                    C.log(string.format('raid stage: %s -> 3 (a "%s" is alive)', tostring(raid.stage), m.name))
-                    raid.stage = 3
-                    break
-                end
+            -- every loaded Humanoid counts here, not only the tier being fought: a Devil Fruit Scientist on another level still means stage 3
+            local okM, dfs = pcall(C.liveMobs, { 'devil fruit' })
+            local first = okM and type(dfs) == 'table' and dfs[1]
+            if first then
+                C.log(string.format('raid stage: %s -> 3 (a "%s" is alive)', tostring(raid.stage), first.name))
+                raid.stage = 3
             end
         end
         return raid.stage
