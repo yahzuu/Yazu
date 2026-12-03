@@ -1919,6 +1919,8 @@ local function buildEngine(C)
     hugParams.FilterType = Enum.RaycastFilterType.Include
     hugParams.IgnoreWater = true
     local function hugTop(x, z, fromY)
+        -- the ray starts only 20 studs over the body: a roof, bridge or floor 2 above you is not the ground you are flying over
+        -- (log f2e98b91: from +150 it hit the Factory's bridge at Y 204 and the flight climbed 100+ studs into the wall)
         local list = {}
         for _, n in ipairs({ 'Islands', 'Ships' }) do
             local f = workspace:FindFirstChild(n)
@@ -1927,49 +1929,89 @@ local function buildEngine(C)
         local top
         if #list > 0 then
             hugParams.FilterDescendantsInstances = list
-            local ok, hit = pcall(function() return workspace:Raycast(Vector3.new(x, fromY + 150, z), Vector3.new(0, -700, 0), hugParams) end)
+            local ok, hit = pcall(function() return workspace:Raycast(Vector3.new(x, fromY + 20, z), Vector3.new(0, -300, 0), hugParams) end)
             if ok and hit then top = hit.Position.Y end
         end
         local wy = GPOSafe.wave({ x = x, y = 0, z = z })
         if wy and (not top or wy > top) then top = wy end
         return top
     end
+    -- Heading choice: the direct line to the goal if a 5 stud wide body can fly 40 studs along it, else the nearest clear angle to it.
+    local HUG_OFFSETS = { 0, 20, -20, 40, -40, 65, -65, 90, -90, 130, -130, 180 }
+    local function hugHeading(cur, ux, uz, commit, now)
+        local function dirAt(deg)
+            local r = math.rad(deg)
+            return ux * math.cos(r) - uz * math.sin(r), ux * math.sin(r) + uz * math.cos(r)
+        end
+        local from = { x = cur.x, y = cur.y, z = cur.z }
+        local function clear(deg)
+            local dx, dz = dirAt(deg)
+            return C.lineClear(from, { x = cur.x + dx * 40, y = cur.y, z = cur.z + dz * 40 }, 2.5)
+        end
+        if commit.deg and now < commit.untilAt and clear(commit.deg) then
+            local dx, dz = dirAt(commit.deg)
+            return dx, dz, commit.deg
+        end
+        for _, deg in ipairs(HUG_OFFSETS) do
+            if clear(deg) then
+                local dx, dz = dirAt(deg)
+                commit.deg, commit.untilAt = deg, (deg ~= 0) and (now + 1.2) or nil
+                if deg == 0 then commit.deg = nil end
+                return dx, dz, deg
+            end
+        end
+        return nil
+    end
     local function hugLeg(pt, alive, timeout, label)
-        local t0, lastProg, lastD = os.clock(), os.clock(), nil
+        local t0 = os.clock()
         local cap = optv('GAIslandSeaSpeed', 50)
         local lift = math.min(optv('GAIslandSeaLift', 6), 11)
-        local extra = 0
-        local lastLog = 0
+        local lastLog, winAt, winPos, stuckN = 0, os.clock(), nil, 0
+        local commit = {}
         while alive() do
             local h = C.root()
             if not h then return false end
             local dt = RunService.Heartbeat:Wait()
+            local now = os.clock()
             local cur = C.toPos(h.Position)
             local d = Pure.flatDist(cur, pt)
             if d < 8 then return true end
             local ux, uz = (pt.x - cur.x) / d, (pt.z - cur.z) / d
+            -- no progress in 4 s (a concave wall the angle search cannot get round): path-find a waypoint 200 studs on, a short request
+            winPos = winPos or cur
+            if now - winAt > 4 then
+                if Pure.flatDist(winPos, cur) < 15 then
+                    stuckN = stuckN + 1
+                    C.log(string.format('travel %s: stuck at (%.0f, %.0f, %.0f) %d time(s), %.0f studs from the leg end', label or '?', cur.x, cur.y, cur.z, stuckN, d))
+                    if stuckN > 4 then return false end
+                    local step = math.min(200, d)
+                    local wx, wz = cur.x + ux * step, cur.z + uz * step
+                    local wy = GPOSafe.floorY({ x = wx, y = cur.y + 20, z = wz }) or cur.y
+                    C.pathTo({ x = wx, y = wy + 3, z = wz }, alive, 30)
+                    commit = {}
+                end
+                winAt, winPos = os.clock(), nil
+            end
+            local dx, dz, deg = hugHeading(cur, ux, uz, commit, now)
+            if not dx then
+                -- boxed in on every side: go straight up a little, the next heartbeat tests again
+                dx, dz, deg = 0, 0, 999
+            end
             local best = hugTop(cur.x, cur.z, cur.y)
             for _, ahead in ipairs({ 15, 30, 45, 60 }) do
-                local a = math.min(ahead, d)
-                local t = hugTop(cur.x + ux * a, cur.z + uz * a, cur.y)
+                local t = hugTop(cur.x + dx * ahead, cur.z + dz * ahead, cur.y)
                 if t and (not best or t > best) then best = t end
             end
             best = best or cur.y
-            local want = best + lift + extra
+            local want = best + lift
             local la = math.min(60, d)
-            local goal = { x = cur.x + ux * la, y = math.clamp(want, cur.y - 25, cur.y + 25), z = cur.z + uz * la }
+            if deg == 999 then la = 0 want = cur.y + 8 end
+            local goal = { x = cur.x + dx * la, y = math.clamp(want, cur.y - 25, cur.y + 25), z = cur.z + dz * la }
             local nxt = GPOSafe.step(cur, goal, math.min(optv('GPOSpeed', 44), cap), dt)
             if not C.placeAt(nxt, { x = goal.x, y = nxt.y, z = goal.z }) then return false end
-            local now = os.clock()
-            if not lastD or d < lastD - 3 then lastD, lastProg = d, now extra = 0
-            elseif now - lastProg > 2 then
-                extra = math.min(extra + 8, 24)
-                lastProg = now
-                C.log(string.format('travel %s: no progress for 2 s at (%.0f, %.0f, %.0f), raising the line by %d', label or '?', cur.x, cur.y, cur.z, extra))
-            end
             if now - lastLog > 5 then
                 lastLog = now
-                C.log(string.format('travel %s: hug (%.0f, %.0f, %.0f) %.0f studs left, ground %.0f, height over it %.1f', label or '?', cur.x, cur.y, cur.z, d, best, cur.y - best))
+                C.log(string.format('travel %s: hug (%.0f, %.0f, %.0f) %.0f studs left, heading %+d deg off the line, ground %.0f, height over it %.1f', label or '?', cur.x, cur.y, cur.z, d, deg, best, cur.y - best))
             end
             if timeout and now - t0 > timeout then return false end
         end
