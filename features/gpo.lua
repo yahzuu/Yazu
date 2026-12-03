@@ -1410,6 +1410,7 @@ local function buildEngine(C)
             return result
         end
         while alive() and os.clock() - t0 < (timeout or 90) do
+            while alive() and os.clock() < (C.acHoldUntil or 0) do task.wait(0.1) t0 = t0 + 0.1 end -- a Noclip Detection note just fired
             local hrp = C.root()
             if not hrp then return finish(false) end
             local here = C.toPos(hrp.Position)
@@ -3570,6 +3571,21 @@ local function buildTools(C)
                 C.noclipNotes = C.noclipNotes or {}
                 C.noclipNotes[#C.noclipNotes + 1] = now
                 while #C.noclipNotes > 0 and now - C.noclipNotes[1] > 10 do table.remove(C.noclipNotes, 1) end
+                -- a note while NOT in noclip means our own movement clipped geometry: stand still for 2.5 s, and past the
+                -- AntiCheatTriggers limit stop every farm (kicks came after 17 and after 12 triggers)
+                if not C.noclipOn then C.acHoldUntil = now + 2.5 end
+                task.delay(0.4, function()
+                    local ch = C.character()
+                    local ac = ch and tonumber(ch:GetAttribute('AntiCheatTriggers')) or 0
+                    if ac >= optv('GPOACStop', 10) and not C.acStopped then
+                        C.acStopped = true
+                        C.log(string.format('AntiCheatTriggers is %d (stop limit %d): stopping every farm to avoid a kick', ac, optv('GPOACStop', 10)))
+                        C.notify('AntiCheatTriggers reached ' .. ac .. ': farms stopped to avoid a kick.')
+                        if C.webhook then C.webhook('raid', 'Stopped every farm at AntiCheatTriggers ' .. ac .. ' to avoid a kick.') end
+                        C.stopAll()
+                        task.delay(5, function() C.acStopped = false end)
+                    end
+                end)
                 if #C.noclipNotes >= 3 then
                     C.noclipBanUntil = now + 180
                     if C.noclipOn then
@@ -4868,33 +4884,46 @@ local function buildRaid(C)
             if d < bd then bi, bd = i, d end
         end
         if bd > 60 then C.log(string.format('raid route: %.0f studs from the nearest breadcrumb, not used', bd)) return false end
-        -- with a target position, walk only as far as the breadcrumb closest to it (the farm then flies the rest)
         local endIdx = toEnd and #r or 1
         if targetPos then
+            -- Log 2a34c3f4: the nearest crumb in 3D to a floor-2 target was on the core, 150 studs above it, and the walk
+            -- overshot to Y 477. Prefer crumbs on the target's own level (within 30 studs of its height), nearest sideways.
             local ed = math.huge
             for j, pt in ipairs(r) do
-                local d = Pure.dist(targetPos, pt)
-                if d < ed then endIdx, ed = j, d end
+                if math.abs(pt.y - targetPos.y) <= 30 then
+                    local d = math.sqrt((pt.x - targetPos.x) ^ 2 + (pt.z - targetPos.z) ^ 2)
+                    if d < ed then endIdx, ed = j, d end
+                end
+            end
+            if ed == math.huge then
+                for j, pt in ipairs(r) do
+                    local d = Pure.dist(targetPos, pt)
+                    if d < ed then endIdx, ed = j, d end
+                end
             end
             toEnd = endIdx >= bi
         end
         if endIdx == bi then return true end
-        C.log(string.format('raid route: walking %s from breadcrumb %d to %d of %d', toEnd and 'up' or 'down', bi, endIdx, #r))
+        C.log(string.format('raid route: replaying %s from breadcrumb %d to %d of %d', toEnd and 'up' or 'down', bi, endIdx, #r))
+        -- A plain replay: every crumb in order, exactly where you stood, no shortcuts, no pathfinding, no noclip. Log 2a34c3f4:
+        -- the shortcut walker cut corners through Factory.structure and the server counted 12 "OverlapHead Noclip Detection"
+        -- notes in 37 s before kicking. Your own walk was collision-free, so the crumbs are too.
+        local speed = math.min(optv('GPOSpeed', 44), 60)
         local i, step = bi, toEnd and 1 or -1
-        local lastUsed = r[bi]
-        local fails = 0
         while alive() and ((toEnd and i <= endIdx) or (not toEnd and i >= endIdx)) do
             local pt = r[i]
-            local hrpNow = C.root()
-            local near = hrpNow and Pure.dist(C.toPos(hrpNow.Position), pt) < 7
-            if not near and (i == endIdx or i == 1 or i == #r or Pure.dist(pt, lastUsed) >= 5) then
-                -- Log e480f02a: the character floats ~3-4 studs above the ground, the breadcrumbs are ground positions, and the
-                -- 4 stud arrival test never passed on the first one: 22 s lost at the door. Aim at hover height instead.
-                local goal = { x = pt.x, y = pt.y + 3.5, z = pt.z }
-                local ok = C.navigate(goal, alive, 8)
-                if not ok and alive() then fails = fails + 1 C.log(string.format('raid route: leg to breadcrumb %d failed (%d)', i, fails)) end
-                if fails >= 3 then return false end
-                lastUsed = pt
+            local legEnd = os.clock() + 4
+            while alive() and os.clock() < legEnd do
+                if os.clock() < (C.acHoldUntil or 0) then task.wait(0.1) legEnd = legEnd + 0.1 -- a check note just fired: stand still
+                else
+                    local h2 = C.root()
+                    if not h2 then return false end
+                    local dt = RunService.Heartbeat:Wait()
+                    local pos = C.toPos(h2.Position)
+                    if Pure.dist(pos, pt) <= 3 then break end
+                    local np = GPOSafe.step(pos, pt, speed, dt)
+                    if not C.placeAt(np, nil) then return false end
+                end
             end
             i = i + step
         end
@@ -4950,6 +4979,8 @@ local function buildRaid(C)
     ui.moveTools:AddToggle('GPONoclip', { Text = 'Noclip (client)', Default = false,
         Tooltip = 'The server has a "Noclip Detection" note and kicked a run after 17 of them; the script switches it off at the first note.',
         Callback = function(v) C.setNoclip(v, true) end })
+    ui.moveTools:AddSlider('GPOACStop', { Text = 'Stop every farm at AntiCheatTriggers', Default = 10, Min = 4, Max = 16, Rounding = 0,
+        Tooltip = 'Kicks (DisconnectLuaKick) came after 17 and after 12 Noclip Detection triggers. At this count every farm switches off.' })
     ui.moveTools:AddSlider('GPONoclipMaxAC', { Text = 'Automatic noclip allowed below AntiCheatTriggers', Default = 6, Min = 1, Max = 16, Rounding = 0,
         Tooltip = 'The automatic noclip (pathing last resort, return after death) refuses once the character attribute AntiCheatTriggers reaches this.' })
 
@@ -5244,6 +5275,19 @@ local function buildRaid(C)
         end
         C.log(string.format('core scan: %d entries listed of %d factory descendants', n, seen))
     end
+    -- StreamingEnabled hides Scientists far from you (log 2a34c3f4: the last ground-floor unit was never seen from floor 2).
+    -- While a raid runs, ask the engine to stream the Factory's three levels around fixed points every 4 s, from wherever you are.
+    -- Anchors: runtime positions of Scientists seen in logs 3a69d8e3, e480f02a, 2a34c3f4 (ground ~66, bridge ~206, floor 2 ~290).
+    local STREAM_ANCHORS = { { x = 8800, y = 70, z = 11780 }, { x = 8650, y = 206, z = 11900 }, { x = 8720, y = 290, z = 11850 } }
+    function raid.refreshStream()
+        if raid.streaming or os.clock() - (raid.streamAt or -1e9) < 4 then return end
+        if not (raid.noteOpen or raid.between or raid.lavaRisen()) then return end
+        raid.streaming, raid.streamAt = true, os.clock()
+        task.spawn(function()
+            for _, a in ipairs(STREAM_ANCHORS) do C.streamAround(a, 2) end
+            raid.streaming = false
+        end)
+    end
     function raid.trackStage(list)
         local stage, hp
         for _, m in ipairs(list) do
@@ -5291,41 +5335,19 @@ local function buildRaid(C)
                 C.setStatus('paused: ' .. reason)
                 task.wait(0.5)
             else
+                raid.refreshStream()
                 local list, sci = raidTargets()
                 raid.trackStage(list)
                 local pool, phase = raid.pool(list, sci)
                 -- once the core is announced vulnerable (and Law is not alive) it is the only thing that matters: the lava is running
                 local coreTime = raid.coreVulnerable and phase ~= 'law' and raid.coreStand and raid.coreAim and tog('GPORaidSpot', true)
                 local target = (not coreTime) and C.nearestOf(pool) or nil
-                -- Ground and bridge Scientists are often not streamed in while floor-2 ones are. Before (and every 40 s while)
-                -- fighting on floor 2, look at the bottom first, so "bottom enemies first" holds with unloaded enemies too.
-                if target and raid.route and raid.noteOpen and raid.stage ~= 4 and phase == 'scientists'
-                    and target.pos.y > optv('GPORaidFloorSplit', 250) and os.clock() - (raid.bottomCheckedAt or -1e9) > 40 then
-                    raid.bottomCheckedAt = os.clock()
-                    local r = raid.route
-                    local br, bd = 1, math.huge
-                    for i, pt in ipairs(r) do local d = math.abs(pt.y - 206) if d < bd then br, bd = i, d end end
-                    C.log('raid: floor-2 target found, checking the ground and the bridge first')
-                    for _, sp in ipairs({ r[1], r[br] }) do
-                        C.setStatus(string.format('Law raid: checking the bottom floor first (Y %.0f)', sp.y))
-                        raid.walkRoute(alive, true, sp)
-                        task.wait(2)
-                        local l2, s2 = raidTargets()
-                        local p2 = raid.pool(l2, s2)
-                        local low = false
-                        for _, m in ipairs(p2) do if m.pos.y <= optv('GPORaidFloorSplit', 250) then low = true end end
-                        if low then break end
-                    end
-                    list, sci = raidTargets()
-                    pool, phase = raid.pool(list, sci)
-                    target = C.nearestOf(pool)
-                end
                 if target then
                     if phase ~= raid.phaseLogged then raid.phaseLogged = phase C.log('raid phase: ' .. phase .. ' (' .. #pool .. ' live)') end
                     -- the staircase is the only link between the floors: take the recorded route instead of fighting the wall
                     local me = C.root()
                     local thr = raid.lastSplit
-                    if me and raid.route and math.abs(me.Position.Y - target.pos.y) > 25 and os.clock() - (raid.floorWalkAt or -1e9) > 6 then
+                    if me and raid.route and target.pos.y > me.Position.Y + 25 and os.clock() - (raid.floorWalkAt or -1e9) > 6 then
                         raid.floorWalkAt = os.clock()
                         C.setStatus(string.format('Law raid: taking the route to the target level (Y %.0f)', target.pos.y))
                         raid.walkRoute(alive, true, target.pos)
@@ -5353,22 +5375,10 @@ local function buildRaid(C)
                     end
                 else
                     local hrp = C.root()
-                    if raid.route and (raid.noteOpen or raid.lavaRisen()) and #pool == 0 then
-                        -- the raid is running but nothing is loaded: look at each level in turn, lowest first. Stage 4 has no
-                        -- Scientists (Law and the core only), so there it waits at the middle level where Law spawns.
-                        local r = raid.route
-                        local mid, md, br, bd = 1, math.huge, 1, math.huge
-                        for i, pt in ipairs(r) do
-                            local d = math.abs(pt.y - 290) if d < md then mid, md = i, d end
-                            local d2 = math.abs(pt.y - 206) if d2 < bd then br, bd = i, d2 end
-                        end
-                        local spots = (raid.stage == 4) and { r[mid] } or { r[1], r[br], r[mid] }
-                        raid.scoutIdx = (raid.scoutIdx or 0) % #spots + 1
-                        local sp = spots[raid.scoutIdx]
-                        C.setStatus(string.format('Law raid: looking for targets at Y %.0f (stage %s)', sp.y, tostring(raid.stage)))
-                        C.log(string.format('raid scout: level %d of %d (Y %.0f), stage %s', raid.scoutIdx, #spots, sp.y, tostring(raid.stage)))
-                        raid.walkRoute(alive, true, sp)
-                        task.wait(2.5)
+                    if (raid.noteOpen or raid.lavaRisen()) and #pool == 0 then
+                        -- nothing loaded: the streaming requests in refreshStream() pull the Factory's three levels in; wait for them
+                        C.setStatus(string.format('Law raid: waiting for the next wave (stage %s)', tostring(raid.stage)))
+                        task.wait(1.5)
                     elseif raid.between then
                         C.setStatus('Law raid: stage cleared, waiting for the next stage')
                         task.wait(1)
