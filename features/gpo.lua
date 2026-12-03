@@ -1136,6 +1136,8 @@ local function buildLayout(C)
     ui.gSafe:AddToggle('GAMoveCursor', { Text = 'Move cursor to target (can lock the mouse)', Default = false,
         Callback = function(v) C.setCursorWarp(v) end })
     ui.gSafe:AddLabel('Panic key'):AddKeyPicker('GAPanicKey', { Default = 'RightControl', NoUI = true, Mode = 'Hold', Text = 'Panic key' })
+    ui.gSafe:AddToggle('GPOIdleLand', { Text = 'Idle landing + Geppo fire above 13 studs', Default = true,
+        Tooltip = 'When no fight or travel is moving you, sink to 7 above the floor; above 13 it keeps firing the real Geppo / Sky Walk skill remote. Answers "Greater Flight Strike ... >15" notes while standing still in the air.' })
     ui.gSafe:AddToggle('GPOFallGuard', { Text = 'Fall guard (brake a long fall)', Default = true,
         Tooltip = 'If you fall faster than 45 studs/s with more than 10 studs of floor under you (knocked out of the air, ragdoll, a failed hop), the downward speed is cut to 20 studs/s and a Geppo fire goes out, so you land without the fall damage. It only ever slows a fall.' })
     ui.gSafe:AddToggle('GPOAntiAFK', { Text = 'Anti-AFK (no 20 min idle kick)', Default = true,
@@ -1181,6 +1183,8 @@ local function buildLayout(C)
     ui.skills:AddSlider('GPOChainRange', { Text = 'Next-target range (studs)', Default = 120, Min = 30, Max = 400, Rounding = 0 })
     ui.skills:AddSlider('GPOLaserHold', { Text = 'Laser Pulsar charge (s)', Default = 1.5, Min = 0.5, Max = 10, Rounding = 1,
         Tooltip = 'Held after a 0.4 s windup. The laser fires on release, along the way your character faces; it is turned to the target while charging.' })
+    ui.skills:AddSlider('GPOMissileRaise', { Text = 'Rise before a hold skill (studs)', Default = 6, Min = 0, Max = 6, Rounding = 1,
+        Tooltip = 'During the 0.4 s windup of Missile Shower / Laser Pulsar the character is held from falling and rises this far (15 studs/s, under the server limit of 17 up). Log e480f02a: it fell about 10 studs there.' })
     ui.skills:AddSlider('GPOMissileHold', { Text = 'Missile Shower hold limit (s)', Default = 13, Min = 2, Max = 14, Rounding = 1,
         Tooltip = 'Upper limit for the hold. Log 3a69d8e3: the full shower runs about 11 s, and the old 9.1 s hold cut the last ~2 s. The hold now ends when the game removes the CyborgUlting marker from your character, or at this limit.' })
     ui.skills:AddButton({ Text = 'Refresh skills', Func = function() Options.GPOSkills:SetValues(C.skillNames()) end })
@@ -1955,6 +1959,13 @@ local function buildEngine(C)
             local total = (def.lift or 0) + (def.windup or 0) + hold
             readyAt[name] = now + 60 -- until the game's own call returns (it waits out the cooldown); set again below
             if def.lift then C.moveHoldUntil = now + def.lift end
+            -- Log e480f02a: the first 0.4 s of a hold skill is a windup with nothing holding the character, and gravity took it
+            -- from 21.3 to 10.8 studs above the floor (landed on the bridge) before the lift began, inside the enemies' reach.
+            -- Hold the fall at zero for that window, and rise a little first (<= 15 studs/s: the server note limit is 17 up).
+            if def.fallbackKey then
+                local raise = math.clamp(optv('GPOMissileRaise', 6), 0, 6)
+                C.dropGuard = { raiseUntil = now + raise / 15, windupUntil = now + 0.5, untilT = now + 1.2 }
+            end
             Guard.pulseBlockUntil = now + total + 0.6 -- Geppo fires cost stamina; the laser also ends at 0 stamina
             if def.fallbackKey then C.skillBusyUntil = now + total + 1.5 end
             local fn = targetFn or (targetPos and function() return targetPos end) or nil
@@ -2446,6 +2457,50 @@ local function buildEngine(C)
             if now >= fgNext then
                 fgNext = now + 2
                 C.log(string.format('fall guard: braked %.0f studs/s at %.0f studs above the floor (state %s)', v.Y, h, tostring(hum:GetState())))
+            end
+        end)
+    end
+
+    -- Log e480f02a: after a fight the character stayed ~36 studs above the floor (the Missile Shower lift) and, standing still,
+    -- fired no Geppo, so "Greater Flight Strike ... Distance from Floor: >15" came every ~2.5 s. Two answers:
+    --  * idle landing: when nothing is moving or fighting, sink at 25 studs/s to 7 above the floor;
+    --  * air fire: above 13 studs, keep firing the real Geppo / Sky Walk skill remote (the same call the movers use).
+    do
+        C.onHeartbeat(function()
+            local dg = C.dropGuard
+            if not dg then return end
+            local now = os.clock()
+            if now >= dg.untilT then C.dropGuard = nil return end
+            local hrp = C.root()
+            if not hrp or C.noclipOn then return end
+            local v = hrp.AssemblyLinearVelocity
+            if now < dg.raiseUntil then
+                hrp.AssemblyLinearVelocity = Vector3.new(v.X, 15, v.Z)
+            elseif now < dg.windupUntil and v.Y < 0 then
+                hrp.AssemblyLinearVelocity = Vector3.new(v.X, 0, v.Z)
+            elseif v.Y < -8 then -- after the windup the skill's own lift pushes up; only a real fall is stopped
+                hrp.AssemblyLinearVelocity = Vector3.new(v.X, 0, v.Z)
+            end
+        end)
+        C.onHeartbeat(function(dt)
+            if C.unloaded or not C.Toggles.GPOIdleLand or not C.Toggles.GPOIdleLand.Value then return end
+            local char, hum, hrp = C.character(), C.humanoid(), C.root()
+            if not char or not hum or not hrp or hum.Health <= 0 then return end
+            local now = os.clock()
+            local floor = GPOSafe.floorY(C.toPos(hrp.Position))
+            local h = floor and hrp.Position.Y - floor
+            if not h or h <= 13 then return end
+            if C.noclipOn or GPOMove.flying() or (GPOMove.flightActive and GPOMove.flightActive()) then return end
+            GPOMove.pulse() -- rate-limited and stamina-gated inside; blocked while a charge skill runs
+            local idle = now - (C.inFight or -1e9) > 1.5 and now >= C.skillBusyUntil and not GPOMove.velocityOwned()
+                and now - (C.navAt or -1e9) > 0.6 and now - (C.fightAt or -1e9) > 1.5
+            if idle then
+                local drop = math.min(25 * dt, h - 7)
+                if drop > 0 then hrp.CFrame = hrp.CFrame - Vector3.new(0, drop, 0) hrp.AssemblyLinearVelocity = Vector3.zero end
+                if now - (C.idleLandLogged or -1e9) > 4 then
+                    C.idleLandLogged = now
+                    C.log(string.format('idle landing: %.0f studs above the floor, sinking to 7', h))
+                end
             end
         end)
     end
@@ -4731,6 +4786,8 @@ local function buildRaid(C)
             end
         end)
     end })
+    g:AddSlider('GPORaidFloorSplit', { Text = 'Bottom / floor 2 split (Y)', Default = 250, Min = 100, Max = 400, Rounding = 0,
+        Tooltip = 'Scientists at or below this height (ground and the bridge) are cleared before any above it. Logs: ground ~66, bridge ~206, floor 2 ~290.' })
     g:AddSlider('GPORaidHighHover', { Text = 'Hover over Law / Fruit Scientists (studs)', Default = 20, Min = 8, Max = 30, Rounding = 0,
         Tooltip = 'Used for Law and for every target while the raid is in stage 3. Other stages use the usual hover. The hover trial was clean up to about 20 above the floor and noted ("Greater Flight Strike") at 30.' })
     g:AddButton({ Text = 'Log what is near the core (scan)', Func = function() raid.coreScan('button') end })
@@ -4825,12 +4882,18 @@ local function buildRaid(C)
         C.log(string.format('raid route: walking %s from breadcrumb %d to %d of %d', toEnd and 'up' or 'down', bi, endIdx, #r))
         local i, step = bi, toEnd and 1 or -1
         local lastUsed = r[bi]
+        local fails = 0
         while alive() and ((toEnd and i <= endIdx) or (not toEnd and i >= endIdx)) do
             local pt = r[i]
-            if i == endIdx or i == 1 or i == #r or Pure.dist(pt, lastUsed) >= 5 then
-                local ok = C.navigate(pt, alive, 12)
-                if not ok and alive() then ok = C.navigate(pt, alive, 12) end
-                if not ok then C.log(string.format('raid route: leg to breadcrumb %d failed', i)) return false end
+            local hrpNow = C.root()
+            local near = hrpNow and Pure.dist(C.toPos(hrpNow.Position), pt) < 7
+            if not near and (i == endIdx or i == 1 or i == #r or Pure.dist(pt, lastUsed) >= 5) then
+                -- Log e480f02a: the character floats ~3-4 studs above the ground, the breadcrumbs are ground positions, and the
+                -- 4 stud arrival test never passed on the first one: 22 s lost at the door. Aim at hover height instead.
+                local goal = { x = pt.x, y = pt.y + 3.5, z = pt.z }
+                local ok = C.navigate(goal, alive, 8)
+                if not ok and alive() then fails = fails + 1 C.log(string.format('raid route: leg to breadcrumb %d failed (%d)', i, fails)) end
+                if fails >= 3 then return false end
                 lastUsed = pt
             end
             i = i + step
@@ -5086,17 +5149,19 @@ local function buildRaid(C)
             end
         end
         -- bottom floor first: a second floor above the first cannot be reached cleanly while enemies below are still shooting
-        -- The raid has three levels (log 3a69d8e3: Scientists at Y~66 and Y~290, Law at Y~290, the core at Y~454). Lowest level first:
-        -- only targets within 25 studs of the lowest live Scientist (or target) are kept.
+        -- Levels (logs 3a69d8e3, e480f02a): Scientists spawn on the ground (Y~66), on a bridge (Y~206, still the bottom floor)
+        -- and on floor 2 (Y~290). Everything at or under the split is "bottom" and is cleared before any floor-2 target;
+        -- Law is always kept. The split is a setting (default 250).
         if tog('GPORaidBottomFirst', true) then
+            local split = optv('GPORaidFloorSplit', 250)
             local base = #sci > 0 and sci or list
-            local lo = math.huge
-            for _, m in ipairs(base) do lo = math.min(lo, m.pos.y) end
-            if lo < math.huge then
+            local anyBottom = false
+            for _, m in ipairs(base) do if m.pos.y <= split then anyBottom = true break end end
+            if anyBottom then
                 local nl, ns = {}, {}
-                for _, m in ipairs(list) do if m.pos.y <= lo + 25 or m.name:lower():find('law', 1, true) then nl[#nl + 1] = m end end
-                for _, m in ipairs(sci) do if m.pos.y <= lo + 25 then ns[#ns + 1] = m end end
-                if #nl > 0 then list, sci = nl, ns end
+                for _, m in ipairs(list) do if m.pos.y <= split or m.name:lower():find('law', 1, true) then nl[#nl + 1] = m end end
+                for _, m in ipairs(sci) do if m.pos.y <= split then ns[#ns + 1] = m end end
+                list, sci = nl, ns
             end
         end
         return list, sci
@@ -5121,7 +5186,7 @@ local function buildRaid(C)
     function raid.onNote(text)
         local t = text:lower()
         local function stage(n, why)
-            raid.stage, raid.wasActive, raid.coreVulnerable, raid.noteOpen, raid.between, raid.scoutIdx = n, true, false, true, false, 0
+            raid.stage, raid.wasActive, raid.coreVulnerable, raid.noteOpen, raid.between, raid.scoutIdx, raid.bottomCheckedAt = n, true, false, true, false, 0, nil
             C.log(string.format('raid stage: %d (%s)', n, why))
             if C.webhook then C.webhook('raid', string.format('Law raid: stage %d (%s)', n, why)) end
         end
@@ -5232,6 +5297,29 @@ local function buildRaid(C)
                 -- once the core is announced vulnerable (and Law is not alive) it is the only thing that matters: the lava is running
                 local coreTime = raid.coreVulnerable and phase ~= 'law' and raid.coreStand and raid.coreAim and tog('GPORaidSpot', true)
                 local target = (not coreTime) and C.nearestOf(pool) or nil
+                -- Ground and bridge Scientists are often not streamed in while floor-2 ones are. Before (and every 40 s while)
+                -- fighting on floor 2, look at the bottom first, so "bottom enemies first" holds with unloaded enemies too.
+                if target and raid.route and raid.noteOpen and raid.stage ~= 4 and phase == 'scientists'
+                    and target.pos.y > optv('GPORaidFloorSplit', 250) and os.clock() - (raid.bottomCheckedAt or -1e9) > 40 then
+                    raid.bottomCheckedAt = os.clock()
+                    local r = raid.route
+                    local br, bd = 1, math.huge
+                    for i, pt in ipairs(r) do local d = math.abs(pt.y - 206) if d < bd then br, bd = i, d end end
+                    C.log('raid: floor-2 target found, checking the ground and the bridge first')
+                    for _, sp in ipairs({ r[1], r[br] }) do
+                        C.setStatus(string.format('Law raid: checking the bottom floor first (Y %.0f)', sp.y))
+                        raid.walkRoute(alive, true, sp)
+                        task.wait(2)
+                        local l2, s2 = raidTargets()
+                        local p2 = raid.pool(l2, s2)
+                        local low = false
+                        for _, m in ipairs(p2) do if m.pos.y <= optv('GPORaidFloorSplit', 250) then low = true end end
+                        if low then break end
+                    end
+                    list, sci = raidTargets()
+                    pool, phase = raid.pool(list, sci)
+                    target = C.nearestOf(pool)
+                end
                 if target then
                     if phase ~= raid.phaseLogged then raid.phaseLogged = phase C.log('raid phase: ' .. phase .. ' (' .. #pool .. ' live)') end
                     -- the staircase is the only link between the floors: take the recorded route instead of fighting the wall
@@ -5269,9 +5357,12 @@ local function buildRaid(C)
                         -- the raid is running but nothing is loaded: look at each level in turn, lowest first. Stage 4 has no
                         -- Scientists (Law and the core only), so there it waits at the middle level where Law spawns.
                         local r = raid.route
-                        local mid, md = 1, math.huge
-                        for i, pt in ipairs(r) do local d = math.abs(pt.y - 290) if d < md then mid, md = i, d end end
-                        local spots = (raid.stage == 4) and { r[mid] } or { r[1], r[mid], r[#r] }
+                        local mid, md, br, bd = 1, math.huge, 1, math.huge
+                        for i, pt in ipairs(r) do
+                            local d = math.abs(pt.y - 290) if d < md then mid, md = i, d end
+                            local d2 = math.abs(pt.y - 206) if d2 < bd then br, bd = i, d2 end
+                        end
+                        local spots = (raid.stage == 4) and { r[mid] } or { r[1], r[br], r[mid] }
                         raid.scoutIdx = (raid.scoutIdx or 0) % #spots + 1
                         local sp = spots[raid.scoutIdx]
                         C.setStatus(string.format('Law raid: looking for targets at Y %.0f (stage %s)', sp.y, tostring(raid.stage)))
