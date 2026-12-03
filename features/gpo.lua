@@ -5327,9 +5327,12 @@ local function buildRaid(C)
         Tooltip = 'Enemies at or below this height are the ground floor and are cleared first (ground ~66, bridge ~206).' })
     g:AddSlider('GPORaidFloorSplit', { Text = 'Bridge / floor 2 split (Y)', Default = 250, Min = 100, Max = 400, Rounding = 0,
         Tooltip = 'Scientists at or below this height (ground and the bridge) are cleared before any above it. Logs: ground ~66, bridge ~206, floor 2 ~290.' })
-    g:AddSlider('GPORaidRagdollLift', { Text = 'While ragdolled: climb back to (studs over floor)', Default = 40, Min = 10, Max = 80, Rounding = 0,
+    g:AddSlider('GPORaidRagdollLift', { Text = 'While ragdolled: climb back to (studs over floor)', Default = 30, Min = 10, Max = 36, Rounding = 0,
         Tooltip = 'Devil Fruit moves stun and ragdoll you and you fall next to the enemies. While RagdollTrigger is set during a raid the character is pushed up to this height.' })
-    g:AddSlider('GPORaidHighHover', { Text = 'Hover over Law / Fruit Scientists (studs)', Default = 45, Min = 8, Max = 80, Rounding = 0,
+    -- Logs b2991b20 / adfa25fc / 1f1f2c63 (about 700 state samples): standing still 20-30 studs over the floor drew 0 Flight Strikes in 40 samples,
+    -- 40-50 studs drew one in about every two samples (a strike every ~3 s, kick at 10-12). 60-90 is safe only while a skill (Missile Shower) runs.
+    -- So the stationary hover is capped at 34 whatever the slider or a saved config says.
+    g:AddSlider('GPORaidHighHover', { Text = 'Hover over Law / Fruit Scientists (studs)', Default = 30, Min = 8, Max = 36, Rounding = 0,
         Tooltip = 'Used for Law and for every target while the raid is in stage 3. Other stages use the usual hover. The hover trial was clean up to about 20 above the floor and noted ("Greater Flight Strike") at 30.' })
     g:AddButton({ Text = 'Log what is near the core (scan)', Func = function() raid.coreScan('button') end })
     g:AddToggle('GPORaidBottomFirst', { Text = 'Bottom floor enemies first', Default = true,
@@ -5627,7 +5630,7 @@ local function buildRaid(C)
             if not ch or not hrp or not hum or hum.Health <= 0 then return end
             if ch:GetAttribute('RagdollTrigger') ~= true then return end
             local floorY = GPOSafe.floorY(C.toPos(hrp.Position))
-            local want = optv('GPORaidRagdollLift', 40)
+            local want = math.min(optv('GPORaidRagdollLift', 30), 34)
             if not floorY or hrp.Position.Y - floorY >= want then return end
             local v = hrp.AssemblyLinearVelocity
             hrp.AssemblyLinearVelocity = Vector3.new(v.X * 0.5, 45, v.Z * 0.5)
@@ -6127,7 +6130,10 @@ local function buildRaid(C)
                     -- of them in 30 s, kick. Walk the recorded route down instead, like the way up.
                     do
                         local me2 = C.root()
-                        if me2 and raid.route and target.pos.y < me2.Position.Y - 40 and os.clock() - (raid.floorWalkAt or -1e9) > 6 then
+                        -- Log 1f1f2c63: hovering 45 over floor 2 (and 87 during the shower) made a floor-2 Scientist look "63 below"; compare with the
+                        -- floor under you, not with your height.
+                        local myLevel = me2 and (GPOSafe.floorY(C.toPos(me2.Position)) or me2.Position.Y)
+                        if me2 and raid.route and target.pos.y < myLevel - 40 and os.clock() - (raid.floorWalkAt or -1e9) > 6 then
                             raid.floorWalkAt = os.clock()
                             local here = C.toPos(me2.Position)
                             local bestPt, bestD
@@ -6144,14 +6150,14 @@ local function buildRaid(C)
                                 C.pathTo({ x = bestPt.x, y = bestPt.y + 3, z = bestPt.z }, alive, 60)
                             end
                             C.setStatus(string.format('Law raid: taking the route down to the target level (Y %.0f)', target.pos.y))
-                            C.log(string.format('raid: target is %.0f below, walking the route down', me2.Position.Y - target.pos.y))
+                            C.log(string.format('raid: target is %.0f below the floor you stand over, walking the route down', myLevel - target.pos.y))
                             raid.walkRoute(alive, false, target.pos)
                         end
                     end
                     if not above then
                     -- Law and everything in stage 3 (the Devil Fruit users) hit harder: hover a little higher, still under the Flight Strike limit
                     local high = isLaw(target) or raid.stage == 3 or target.name:lower():find('devil fruit', 1, true) ~= nil -- stage 3 as a whole: the Devil Fruit Scientists' names are not known
-                    if C.fight(target, alive, C.fightOptions('boss', { height = high and optv('GPORaidHighHover', 45) or nil, label = 'Law raid (' .. tostring(target.floor) .. ' floor): ', nextList = function()
+                    if C.fight(target, alive, C.fightOptions('boss', { height = high and math.min(optv('GPORaidHighHover', 30), 34) or nil, label = 'Law raid (' .. tostring(target.floor) .. ' floor): ', nextList = function()
                         local l, sc = raidTargets()
                         return (raid.pool(l, sc))
                     end })) then
