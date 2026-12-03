@@ -526,8 +526,10 @@ local function glog(msg) if Guard.logFn then Guard.logFn(msg) end end
 local GPOInput = { cursorWarp = false, lastWarp = 0, focused = true, down = {} }
 do
     local UIS = game:GetService('UserInputService')
-    UIS.WindowFocused:Connect(function() GPOInput.focused = true end)
-    UIS.WindowFocusReleased:Connect(function() GPOInput.focused = false end)
+    GPOInput.focusConns = {
+        UIS.WindowFocused:Connect(function() GPOInput.focused = true end),
+        UIS.WindowFocusReleased:Connect(function() GPOInput.focused = false end),
+    }
 end
 -- false while the Roblox window is not the active window: every synthetic input stops, so alt-tab / the
 -- Windows key always frees your mouse
@@ -4677,6 +4679,15 @@ local function buildRaid(C)
         return raid.wasActive == true
     end
     raid.loadPoints() -- was never called before: saved door/arena/core points were ignored after a re-execute
+    -- lava above its resting height right now (covers starting the script in the middle of a raid, when no note was seen)
+    function raid.lavaRisen()
+        local f = factoryModel()
+        local lava = f and f:FindFirstChild('Lava')
+        if not (lava and lava:IsA('BasePart')) then return false end
+        local y = lava.Position.Y
+        if not raid.lavaBase or y < raid.lavaBase then raid.lavaBase = y end
+        return y > raid.lavaBase + 3
+    end
     function raid.doorPoint() return raid.door or factoryPoint('FactoryEntrence') end
     function raid.arenaPoint() return raid.arena or factoryPoint('BossSpawn') end
 
@@ -4968,7 +4979,7 @@ local function buildRaid(C)
         if not raid.doorPoint() and not raid.arenaPoint() then
             return C.notify('No door or arena point: save them, or be close enough to the Factory for it to load.')
         end
-        if not raid.isActive(0) then
+        if not (raid.noteOpen or raid.between or raid.isActive(0)) then
             return C.log('raid return: skipped, no raid has been seen running this session')
         end
         returnGen = returnGen + 1
@@ -5110,7 +5121,7 @@ local function buildRaid(C)
     function raid.onNote(text)
         local t = text:lower()
         local function stage(n, why)
-            raid.stage, raid.wasActive, raid.coreVulnerable, raid.noteOpen = n, true, false, true
+            raid.stage, raid.wasActive, raid.coreVulnerable, raid.noteOpen, raid.between, raid.scoutIdx = n, true, false, true, false, 0
             C.log(string.format('raid stage: %d (%s)', n, why))
             if C.webhook then C.webhook('raid', string.format('Law raid: stage %d (%s)', n, why)) end
         end
@@ -5124,11 +5135,14 @@ local function buildRaid(C)
             if C.webhook then C.webhook('raid', 'Law raid: the slime core is vulnerable') end
             task.spawn(function() task.wait(0.5) raid.coreScan('core vulnerable note') end)
         elseif t:find('successfully destroyed', 1, true) then
+            local finished = raid.stage == 4
             raid.coreVulnerable, raid.wasActive, raid.noteOpen = false, false, false
-            C.log('raid: stage ' .. tostring(raid.stage) .. ' cleared, the slime core was destroyed')
+            raid.between = not finished -- stages 1-3: the next stage starts by itself; stage 4: the raid is over
+            C.log('raid: stage ' .. tostring(raid.stage) .. ' cleared, the slime core was destroyed' .. (finished and ' (raid complete, back outside the door)' or ''))
+            if finished then raid.stage = nil end
             if C.webhook then C.webhook('raid', 'Law raid: stage ' .. tostring(raid.stage) .. ' cleared') end
         elseif t:find('filled with lava', 1, true) then
-            raid.coreVulnerable, raid.wasActive, raid.noteOpen = false, false, false
+            raid.coreVulnerable, raid.wasActive, raid.noteOpen, raid.between, raid.stage = false, false, false, false, nil
             C.log('raid: FAILED, the factory filled with lava (stage ' .. tostring(raid.stage) .. ')')
             if C.webhook then C.webhook('raid', 'Law raid: failed, the factory filled with lava') end
         elseif t:find('critical state', 1, true) then
@@ -5237,7 +5251,7 @@ local function buildRaid(C)
                         C.bump('Raid kills')
                         if C.webhook then C.webhook('raid', 'Law raid: killed ' .. target.name) end
                     end
-                elseif coreTime or (tog('GPORaidSpot', true) and raid.coreStand and raid.coreAim and raid.stage == nil) then
+                elseif coreTime then
                     local hrp = C.root()
                     if hrp and Pure.dist(C.toPos(hrp.Position), raid.coreStand) > 8 then
                         C.setStatus('Law raid: going to the saved core stand point')
@@ -5250,32 +5264,35 @@ local function buildRaid(C)
                         task.wait(0.3)
                     end
                 else
-                    local arena, hrp = raid.arenaPoint(), C.root()
-                    if raid.route and raid.noteOpen and #pool == 0 then
-                        -- Scientists spawn in waves on different levels and are not always streamed in: look at each level in turn
+                    local hrp = C.root()
+                    if raid.route and (raid.noteOpen or raid.lavaRisen()) and #pool == 0 then
+                        -- the raid is running but nothing is loaded: look at each level in turn, lowest first. Stage 4 has no
+                        -- Scientists (Law and the core only), so there it waits at the middle level where Law spawns.
                         local r = raid.route
                         local mid, md = 1, math.huge
                         for i, pt in ipairs(r) do local d = math.abs(pt.y - 290) if d < md then mid, md = i, d end end
-                        local spots = { r[1], r[mid], r[#r] }
+                        local spots = (raid.stage == 4) and { r[mid] } or { r[1], r[mid], r[#r] }
                         raid.scoutIdx = (raid.scoutIdx or 0) % #spots + 1
                         local sp = spots[raid.scoutIdx]
-                        C.setStatus(string.format('Law raid: looking for Scientists at Y %.0f', sp.y))
-                        C.log(string.format('raid scout: level %d of 3 (Y %.0f), stage %s', raid.scoutIdx, sp.y, tostring(raid.stage)))
+                        C.setStatus(string.format('Law raid: looking for targets at Y %.0f (stage %s)', sp.y, tostring(raid.stage)))
+                        C.log(string.format('raid scout: level %d of %d (Y %.0f), stage %s', raid.scoutIdx, #spots, sp.y, tostring(raid.stage)))
                         raid.walkRoute(alive, true, sp)
                         task.wait(2.5)
-                    elseif not raid.isActive(#list) then
-                        C.setStatus('Law raid: waiting for a raid to start (lava not rising, no targets)')
-                        task.wait(2)
-                    elseif arena and hrp and Pure.dist(C.toPos(hrp.Position), arena) > 60 then
-                        C.setStatus('Law raid: going to the arena')
-                        if raid.route and raid.walkRoute(alive, true) then
-                            C.log('raid: arrived by the recorded route')
-                        elseif not C.pathTo({ x = arena.x, y = arena.y + 8, z = arena.z }, alive, 60) then
-                            C.setStatus('Law raid: no safe route to the arena (noclip not allowed), waiting')
-                            task.wait(4)
+                    elseif raid.between then
+                        C.setStatus('Law raid: stage cleared, waiting for the next stage')
+                        task.wait(1)
+                    elseif not raid.noteOpen and not raid.lavaRisen() then
+                        -- the raid has not opened (or is over): wait OUTSIDE at the door until "the factory has opened", then go in
+                        local door = raid.doorPoint()
+                        if door and hrp and Pure.dist(C.toPos(hrp.Position), door) > 25 then
+                            C.setStatus('Law raid: going to the door to wait for the factory to open')
+                            if not C.pathTo({ x = door.x, y = door.y + 3, z = door.z }, alive, 60) then task.wait(3) end
+                        else
+                            C.setStatus('Law raid: waiting outside the door for the factory to open')
+                            task.wait(1)
                         end
                     else
-                        C.setStatus('Law raid: waiting for the next stage')
+                        C.setStatus('Law raid: waiting for the next wave')
                         task.wait(1)
                     end
                 end
@@ -5467,6 +5484,7 @@ local function buildTelemetry(C)
     -- ---- the character: attributes, flags, state, health, death
     local charConns = {}
     local function clearChar() for _, c in ipairs(charConns) do pcall(function() c:Disconnect() end) end charConns = {} end
+    C.onCleanup(clearChar)
     local function hookChar(char)
         clearChar()
         if not char then return end
@@ -5615,13 +5633,29 @@ return function(State, Tabs, Services, Library)
     if C.ui.gates then for _, text in ipairs(GATES) do C.ui.gates:AddLabel(text, true) end end
     C.showCounter(tog('GALoopCounter', true))
 
-    Library:OnUnload(function()
+    -- Full teardown. It is idempotent and also reachable as getgenv().GPO_UNLOAD, which the UI Settings > Unload button calls first:
+    -- Linoria builds differ in how many Library:OnUnload callbacks they keep, so nothing here may depend on that.
+    local function fullUnload()
+        if C.unloaded then return end
+        C.unloaded = true
+        pcall(C.log, 'unload: switching every GPO toggle off and releasing everything')
+        for id, t in pairs(C.Toggles) do
+            if t and t.Value == true and (id:sub(1, 3) == 'GPO' or id:sub(1, 2) == 'GA' or id:sub(1, 2) == 'GR' or id:sub(1, 3) == 'BG_') then
+                pcall(function() t:SetValue(false) end)
+            end
+        end
         C.travelGen = C.travelGen + 1
         for k in pairs(C.jobs) do C.jobs[k] = C.jobs[k] + 1 end
         for _, c in ipairs(C.conns) do pcall(function() c:Disconnect() end) end
         for i = #C.cleanups, 1, -1 do pcall(C.cleanups[i]) end
+        pcall(function() if C.setNoclip then C.setNoclip(false, true) end end)
+        for _, c in ipairs(GPOInput.focusConns or {}) do pcall(function() c:Disconnect() end) end
         GPOInput.releaseAll()
-    end)
+        pcall(C.log, 'unload: done')
+        pcall(C.flushLog)
+    end
+    pcall(function() (getgenv and getgenv() or _G).GPO_UNLOAD = fullUnload end)
+    Library:OnUnload(fullUnload)
 
     if game.PlaceId ~= CFG.BUILD.placeId then
         C.notify('PlaceId differs from the dumped build (' .. CFG.BUILD.placeId .. '). Paths unverified here.')
