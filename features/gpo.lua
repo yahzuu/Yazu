@@ -1388,7 +1388,7 @@ local function buildLayout(C)
 
     -- left column: things you switch on
     local farm = Tab:AddLeftTabbox('Farm')
-    ui.farmMobs, ui.farmBoss, ui.farmWorld = farm:AddTab('Mobs'), farm:AddTab('Bosses'), farm:AddTab('World')
+    ui.farmMobs, ui.farmBoss, ui.farmJozu, ui.farmRaid, ui.farmWorld = farm:AddTab('Mobs'), farm:AddTab('Bosses'), farm:AddTab('Jozu'), farm:AddTab('Raid'), farm:AddTab('World')
     local combat = Tab:AddLeftTabbox('Combat')
     ui.attack, ui.skills, ui.misc = combat:AddTab('Attack'), combat:AddTab('Skills'), combat:AddTab('Misc')
     local vis = Tab:AddLeftTabbox('Visuals')
@@ -1397,7 +1397,7 @@ local function buildLayout(C)
     -- right column: status and the settings every feature shares
     ui.status = Tab:AddRightGroupbox('Status')
     local general = Tab:AddRightTabbox('General Settings')
-    ui.gMove, ui.gPlace, ui.gSafe = general:AddTab('Move'), general:AddTab('Place'), general:AddTab('Safety')
+    ui.gMove, ui.gPlace, ui.gSafe, ui.gHook = general:AddTab('Move'), general:AddTab('Place'), general:AddTab('Safety'), general:AddTab('Hook')
     local go = Tab:AddRightTabbox('Go')
     ui.travel, ui.moveTools = go:AddTab('Travel'), go:AddTab('Move tools')
     local world = Tab:AddRightTabbox('World')
@@ -1548,7 +1548,7 @@ local CFG = {
     JOZU_PATTERNS = { 'Jozu', 'Juzo', 'Diamondback' },
     -- Factory quests "Help Warren" / "Help Admiral Jackson": TargetNPC "Scientist" / "Law" (QuestHandle, QuestTracker).
     FACTORY_PATTERNS = { 'Scientist', 'Law' },
-    BOUNTY_BOSS_DEFAULT = 'Ghost Princess, Ryuma',
+    BOUNTY_BOSS_DEFAULT = 'Ghost Princess, Ryuma, Borj', -- Borj: the user's spelling, unconfirmed against a dump
     -- Skills with a direct callback on Backpack.SkillCallbacks.Skills.<STYLE> (Cyborg.lua). Every other skill is
     -- used through its bound key. hold = how long the game's charge key is held, fallbackKey = its default key.
     STYLE = 'Cyborg',
@@ -4931,6 +4931,8 @@ local function buildFarms(C)
     T(B, 'GPOEventBoss', 'World boss from the server announcement', false,
         'Reads Events.note ("<boss> has arrived at <island>!"), travels to that island (it must be in CompassGuider) and fights it. Boss model names are unconfirmed.')
     T(B, 'GABounty', 'Auto Bounty')
+    B:AddToggle('GABountyBoard', { Text = 'Take the poster at the Impel Down board first', Default = true,
+        Tooltip = 'The bounty targets rotate on the Impel Down board (Borj, Ryuma, Ghost Princess). Flies there, fires BountyHunting.Remotes.Interact for the target, then goes to the fight.' })
     B:AddInput('GABountyBosses', { Text = 'Bounty boss names', Default = CFG.BOUNTY_BOSS_DEFAULT, Placeholder = 'comma separated' })
 
     local function waitSpot()
@@ -4977,17 +4979,34 @@ local function buildFarms(C)
     -- "...Poster..." near the island / the kill, tries its ProximityPrompt, ClickDetector or touch, and logs what it found.
     local juzo = { lastSeen = nil, lastKill = nil, killPos = nil, posterTries = 0 }
     do
-        local g = B
+        local g = ui.farmJozu
+        g:AddLabel('Where and when')
         g:AddInput('GAJozuIsland', { Text = 'Jozu island (name contains)', Default = 'Turtleback', Placeholder = 'Turtleback',
             Tooltip = 'Looked up in CompassGuider first, then in workspace.Islands (islandPosition).' })
         g:AddSlider('GAJozuRespawn', { Text = 'Jozu respawn (minutes, for the timer)', Default = 15, Min = 5, Max = 30, Rounding = 0 })
-        g:AddToggle('GAJozuPoster', { Text = "Grab Juzo's bounty poster when it is there", Default = true })
         g:AddToggle('GAJozuHome', { Text = 'Wait at Impel Down, go when the board shows Juzo', Default = true,
             Tooltip = "Juzo's poster only appears on the Impel Down board while he is alive (BountyCharacters). The farm waits at the board, takes the poster, then flies to him." })
-        g:AddToggle('GAJozuDrown', { Text = 'After the kill: drown to respawn at Impel Down', Default = true,
-            Tooltip = 'Needs your spawn point set at Impel Down (Robo NPC). Flies out to the drown spot and sinks; the shark executes you and the game respawns you at your spawn. If you respawn anywhere else, it flies back and stops using this.' })
+        g:AddToggle('GAJozuSetSpawn', { Text = 'Set my spawn at Impel Down (Robo) when Auto Jozu starts', Default = true,
+            Tooltip = 'Walks to the Robo NPC and fires the same SetSpawn call as his dialog, once per start, and again when a drown respawn lands somewhere else. Needed for the drown to bring you back to Impel Down.' })
+        g:AddToggle('GAJozuPoster', { Text = "Grab Juzo's bounty poster when it is there", Default = true })
+        g:AddDivider()
+        g:AddLabel('Fight')
         g:AddSlider('GAJozuHover', { Text = 'Hover height over Juzo (studs)', Default = 16, Min = 10, Max = 60, Rounding = 0,
             Tooltip = 'How far above Juzo the fight holds you. Log 9801ab10: 33 to 34 studs over the floor drew Greater Flight Strike notes, 21 to 26 drew none. The cave ceiling still caps it (4 studs under the roof). Higher = fewer hits, but the skills need a clear line to him.' })
+        g:AddSlider('GAJozuResumeHP', { Text = 'Resume the fight at HP %', Default = 75, Min = 50, Max = 100, Rounding = 0,
+            Tooltip = 'After a low-HP retreat the farm heals at the cave mouth (Self Repair) and goes back at this HP. Juzo regenerates while you are away, so lower = faster return.' })
+        g:AddDivider()
+        g:AddLabel('Guard (Laser Pulsar)')
+        g:AddDropdown('GAJozuPulsarMode', { Text = 'Laser Pulsar vs his guard', Values = { 'Charge, release on guard', 'Cast when he guards', 'Missile Shower only' }, Default = 3,
+            Tooltip = "Charge, release on guard: charge the Pulsar when it is ready (he sees an attack coming and guards), release the moment his guard (the child Blocking) is up, so it should break it. Cast when he guards: wait for the guard first, then cast. Missile Shower only: no guard logic, the old flow. Works whether or not Laser Pulsar is ticked in Combat > Skills. Not yet seen in game: whether the charge makes him guard and whether the release breaks and stuns him; the fight log records both." })
+        g:AddSlider('GAJozuPulsarMaxCharge', { Text = 'Pulsar: longest wait for his guard (s)', Default = 4, Min = 1, Max = 8, Rounding = 1,
+            Tooltip = 'Charge, release on guard: if he has not guarded after this long, the Pulsar is released anyway (it is a hit, and the hold cannot hang).' })
+        g:AddSlider('GAJozuPulsarHold', { Text = 'Guard-break Pulsar charge (s)', Default = 1.0, Min = 0.5, Max = 10, Rounding = 1,
+            Tooltip = 'Cast when he guards mode only: how long the Pulsar charges for a guard break (the game allows up to 10 s). Log 052c542f: his guard (Blocking) lasted 4 to 6 s, so the cast has to land within about 2 s of seeing it. Longer charges outlast the guard.' })
+        g:AddSlider('GAJozuPulsarHover', { Text = 'Hover during the Pulsar (studs)', Default = 13, Min = 2, Max = 18, Rounding = 0,
+            Tooltip = 'Hover height over Juzo only while the Pulsar charges and fires, so the beam (48 studs long, 6 to 9 wide) lines up with him. The normal hover applies the rest of the time.' })
+        g:AddDivider()
+        g:AddLabel('Low HP retreat')
         g:AddInput('GAJozuSafeSpot', { Text = 'Retreat spot x,y,z (empty: cave mouth)', Default = '', Placeholder = '1700,40,-10700',
             Tooltip = 'A position you recorded where Juzo cannot reach you but stays on you (so he does not regenerate). The low-HP retreat flies here and heals with Self Repair instead of going to the Bomi NPC at the cave mouth. Empty = the cave mouth.' })
         g:AddButton({ Text = 'Save my position as the retreat spot', Func = function()
@@ -5016,16 +5035,10 @@ local function buildFarms(C)
             Tooltip = 'The server kicks for Greater Flight Strike (more than 15 studs over the floor; log 52bfbc44 ended in a kick). A recorded spot higher than 13 over the floor is held 12 over it instead. Off: held exactly where you recorded it, kick risk.' })
         g:AddToggle('GAJozuSpotLand', { Text = 'Retreat spot: land on the floor before Self Repair', Default = false,
             Tooltip = 'Self Repair is a Grounded skill. Off (default): you are held at the exact x, y, z you recorded, and Self Repair is tried from there (the log says if the game refuses it). On: drops to the floor under the spot first, which changes Y if you recorded it in the air.' })
-        g:AddSlider('GAJozuResumeHP', { Text = 'Resume the fight at HP %', Default = 75, Min = 50, Max = 100, Rounding = 0,
-            Tooltip = 'After a low-HP retreat the farm heals at the cave mouth (Self Repair) and goes back at this HP. Juzo regenerates while you are away, so lower = faster return.' })
-        g:AddDropdown('GAJozuPulsarMode', { Text = 'Laser Pulsar vs his guard', Values = { 'Charge, release on guard', 'Cast when he guards', 'Missile Shower only' }, Default = 3,
-            Tooltip = "Charge, release on guard: charge the Pulsar when it is ready (he sees an attack coming and guards), release the moment his guard (the child Blocking) is up, so it should break it. Cast when he guards: wait for the guard first, then cast. Missile Shower only: no guard logic, the old flow. Works whether or not Laser Pulsar is ticked in Combat > Skills. Not yet seen in game: whether the charge makes him guard and whether the release breaks and stuns him; the fight log records both." })
-        g:AddSlider('GAJozuPulsarMaxCharge', { Text = 'Pulsar: longest wait for his guard (s)', Default = 4, Min = 1, Max = 8, Rounding = 1,
-            Tooltip = 'Charge, release on guard: if he has not guarded after this long, the Pulsar is released anyway (it is a hit, and the hold cannot hang).' })
-        g:AddSlider('GAJozuPulsarHold', { Text = 'Guard-break Pulsar charge (s)', Default = 1.0, Min = 0.5, Max = 10, Rounding = 1,
-            Tooltip = 'Cast when he guards mode only: how long the Pulsar charges for a guard break (the game allows up to 10 s). Log 052c542f: his guard (Blocking) lasted 4 to 6 s, so the cast has to land within about 2 s of seeing it. Longer charges outlast the guard.' })
-        g:AddSlider('GAJozuPulsarHover', { Text = 'Hover during the Pulsar (studs)', Default = 13, Min = 2, Max = 18, Rounding = 0,
-            Tooltip = 'Hover height over Juzo only while the Pulsar charges and fires, so the beam (48 studs long, 6 to 9 wide) lines up with him. The normal hover applies the rest of the time.' })
+        g:AddDivider()
+        g:AddLabel('After the kill: drown')
+        g:AddToggle('GAJozuDrown', { Text = 'After the kill: drown to respawn at Impel Down', Default = true,
+            Tooltip = 'Needs your spawn point set at Impel Down (Robo NPC). Flies out to the drown spot and sinks; the shark executes you and the game respawns you at your spawn. If you respawn anywhere else, it flies back and stops using this.' })
         g:AddToggle('GAJozuDrownAuto', { Text = 'Drown in deep water next to Bomi (auto)', Default = true,
             Tooltip = 'After the kill, scans rings around the Bomi NPC at the cave mouth (40 to 320 studs) for open water at least the depth below, flies to the nearest such spot, checks the depth again on arrival, and lets go there. Off, or nothing found: the spot below is used.' })
         g:AddSlider('GAJozuDrownDepth', { Text = 'Drown spot: least water depth (studs)', Default = 40, Min = 15, Max = 120, Rounding = 0,
@@ -5166,9 +5179,52 @@ local function buildFarms(C)
         end
         return IMPEL_FALLBACK, nil
     end
-    local function takeJuzoPoster(alive)
-        local model, board = bountyJuzo(), findBoard()
-        if not model then return false, 'Juzo is not on the board (not spawned)' end
+    -- Impel Down spawn point. The Robo NPC's talk (dump, Talks.Misc.Robo) ends in
+    -- ReplicatedStorage.Events.SetSpawn:FireServer(nil, <the NPC model that was talked to>), so the farm stands next to Robo and fires the
+    -- same call. Whether the server accepts it (marine/pirate refusals exist in that talk) is only visible from where the next respawn
+    -- lands. The current spawn cannot be read: "SpawnPoint" is only a key name in the player-data list in the dumps.
+    local ROBO_FALLBACK = { x = 5937, y = 6, z = -9471 } -- from log 10fc3d0b (humanoids line), used until Robo is streamed in
+    local function findRobo()
+        local npcs = workspace:FindFirstChild('NPCs')
+        local m = npcs and npcs:FindFirstChild('Robo')
+        return (m and m:IsA('Model')) and m or nil
+    end
+    local function setImpelSpawn(alive)
+        local ev = RS:FindFirstChild('Events') and RS.Events:FindFirstChild('SetSpawn')
+        if not ev then C.log('jozu: spawn: ReplicatedStorage.Events.SetSpawn not found, cannot set the Impel Down spawn') return false end
+        local robo = findRobo()
+        local goal = ROBO_FALLBACK
+        if robo and C.rootOf(robo) then goal = C.toPos(C.rootOf(robo).Position) end
+        setStatus('Jozu: setting the spawn point at Impel Down (Robo)')
+        local hrp = C.root()
+        if not hrp or Pure.flatDist(C.toPos(hrp.Position), goal) > 12 then
+            if not C.travelTo({ x = goal.x + 4, y = goal.y + 3, z = goal.z }, alive, 300, 'Jozu: Robo (spawn)') or not alive() then return false end
+        end
+        local t0 = os.clock()
+        while alive() and not findRobo() and os.clock() - t0 < 8 do task.wait(0.5) end -- StreamingEnabled: Robo appears once you are close
+        robo = findRobo()
+        if not robo then C.log('jozu: spawn: Robo is not streamed in next to ' .. string.format('(%.0f, %.0f, %.0f)', goal.x, goal.y, goal.z) .. ', not firing') return false end
+        local ok, err = pcall(function() ev:FireServer(nil, robo) end)
+        C.log(ok and 'jozu: spawn: fired SetSpawn(nil, Robo) at Impel Down; the next respawn shows if the server took it'
+            or ('jozu: spawn: SetSpawn failed: ' .. tostring(err)))
+        task.wait(1.5)
+        return ok
+    end
+    -- Any board target: the model is in workspace.BountyCharacters while that boss is alive, the poster tool is "<name>'s Bounty Poster".
+    local function hasPosterNamed(name)
+        local LPx, want = C.LocalPlayer, tostring(name or ''):lower()
+        if want == '' then return false end
+        for _, holder in ipairs({ LPx:FindFirstChildOfClass('Backpack'), LPx.Character }) do
+            for _, t in ipairs(holder and holder:GetChildren() or {}) do
+                local n = t.Name:lower()
+                if t:IsA('Tool') and n:find('poster', 1, true) and n:find(want, 1, true) then return true end
+            end
+        end
+        return false
+    end
+    local function takePosterOf(model, alive)
+        local board = findBoard()
+        if not model then return false, 'the boss is not on the board (not spawned)' end
         if not board then return false, 'the Impel Down board is not streamed in yet' end
         local id = board:GetAttribute('ID')
         if id == nil then return false, 'the board has no ID attribute' end
@@ -5182,9 +5238,22 @@ local function buildFarms(C)
             local ok, err = C.callRemote('fire', interact, { ID = id, Board = board, Wanted = model })
             C.log(string.format('poster: Interact fired for "%s" (try %d, ok=%s, board ID %s)%s', model.Name, try, tostring(ok), tostring(id), ok and '' or (' error ' .. tostring(err))))
             task.wait(1.2)
-            if hasJuzoPoster() then return true, 'poster in the backpack' end
+            if hasPosterNamed(model.Name) then return true, 'poster in the backpack' end
         end
-        return false, 'fired Interact 3 times, no Juzo poster showed up in the backpack'
+        return false, 'fired Interact 3 times, no "' .. model.Name .. '" poster showed up in the backpack'
+    end
+    local function takeJuzoPoster(alive) return takePosterOf(bountyJuzo(), alive) end
+    -- Auto Bounty: fly to the Impel Down board, take the poster of this boss, come back for the fight
+    C.takeBoardPoster = function(model, alive)
+        if not model or model.Parent == nil or hasPosterNamed(model.Name) then return true end
+        local home = homePoint()
+        setStatus('bounty: going to the Impel Down board for ' .. model.Name .. "'s poster")
+        if not C.travelTo({ x = home.x, y = home.y + 3, z = home.z }, alive, 400, 'Bounty: board') or not alive() then return false end
+        local t0 = os.clock()
+        while alive() and not findBoard() and os.clock() - t0 < 8 do task.wait(0.5) end
+        local ok, why = takePosterOf(model, alive)
+        C.log('bounty: poster for ' .. model.Name .. ': ' .. tostring(why))
+        return ok
     end
     -- sink at sea so the shark executes you and the game respawns you at your spawn point (devil fruit users cannot swim)
     local function drownToSpawn(alive)
@@ -5240,8 +5309,13 @@ local function buildFarms(C)
             local hp = C.root() and C.toPos(C.root().Position)
             C.log(string.format('jozu: respawned after %.0f s at (%.0f, %.0f, %.0f)', os.clock() - t0, hp and hp.x or 0, hp and hp.y or 0, hp and hp.z or 0))
             if hp and Pure.flatDist(hp, IMPEL_FALLBACK) > 250 then
-                C.log('jozu: that is NOT Impel Down: set your spawn there (Robo NPC) or turn the drown off; flying back and not drowning again')
-                juzo.drownOff = true
+                C.log('jozu: that is NOT Impel Down: set your spawn there (Robo NPC) or turn the drown off; flying back and not drowning again (unless the spawn setter retries)')
+                if tog('GAJozuSetSpawn', true) and (juzo.spawnRetries or 0) < 1 then
+                    juzo.spawnRetries, juzo.spawnSet = (juzo.spawnRetries or 0) + 1, false
+                    C.log('jozu: that is NOT Impel Down: setting the spawn at Robo and trying the drown once more')
+                else
+                    juzo.drownOff = true
+                end
             end
             return true
         end
@@ -5353,6 +5427,9 @@ local function buildFarms(C)
         while alive() do
             local charAtStart = C.character()
             local reason = C.pauseReason('boss')
+            if not reason and not juzo.spawnSet and tog('GAJozuSetSpawn', true) then
+                if setImpelSpawn(alive) then juzo.spawnSet = true else juzo.spawnFails = (juzo.spawnFails or 0) + 1 if juzo.spawnFails >= 3 then juzo.spawnSet = true C.log('jozu: spawn: giving up after 3 tries (Robo not reachable); set it by hand') end end
+            end
             if reason == 'health below limit' then
                 local goal0 = jozuLocation()
                 recoverHp(alive, goal0)
@@ -5576,6 +5653,12 @@ local function buildFarms(C)
                 end
                 local target = C.nearestOf(list)
                 if target then
+                    local onBoard = bc and bc:FindFirstChild(target.name)
+                    if tog('GABountyBoard', true) and C.takeBoardPoster and onBoard then
+                        local okP = C.takeBoardPoster(onBoard, alive)
+                        if not okP then C.log('bounty: no poster for ' .. target.name .. ', fighting anyway') end
+                        if not alive() then break end
+                    end
                     if bossFight(target, alive, 'Bounty: ') then C.bump('Bounty') end
                 else
                     setStatus('bounty: no target loaded (BountyCharacters empty, no named boss live)')
@@ -7107,7 +7190,7 @@ end
 -- ================================================================
 local function buildRaid(C)
     local Options, Toggles, ui, LP, RunService = C.Options, C.Toggles, C.ui, C.LocalPlayer, C.RunService
-    local g = ui.gSafe
+    local g = ui.farmRaid
     local raid = { door = nil, arena = nil, returning = false, retreating = false, retreatY = nil, lavaNote = -1e9 }
     C.raid = raid
 
@@ -7183,8 +7266,13 @@ local function buildRaid(C)
     -- No wall is crossed, so no Noclip Detection note. false when there is no path.
     function C.pathTo(goal, alive, timeout) return C.navigate(goal, alive, timeout) end
 
+    g:AddLabel('Law raid farm')
+    C.T(g, 'GALawRaid', 'Law raid farm', false,
+        'Fights the Slime Core of each stage, then Law, near the Factory. Turn on Raid survival (below) too: it keeps you above Factory.Lava and retreats at low HP.')
+    g:AddInput('GPORaidTargets', { Text = 'Raid target names', Default = 'Slime, Core, Law', Placeholder = 'comma separated',
+        Tooltip = 'A guess: the real Slime Core name is not in the dumps. Read it off the health bar in the raid and fix it here.' })
     g:AddDivider()
-    g:AddLabel('Raid safety (Law raid)')
+    g:AddLabel('Raid safety')
     g:AddToggle('GPORaidGuard', { Text = 'Raid survival', Default = true,
         Tooltip = 'Low HP: rise to 13 studs above the floor and Self Repair until healed. Lava: never go under the lava surface. Not in the dumps, so unverified in game.' })
     g:AddSlider('GPORaidHP', { Text = 'Retreat below HP %', Default = 35, Min = 10, Max = 90, Rounding = 0 })
@@ -7628,12 +7716,6 @@ local function buildRaid(C)
     -- ---------- Law raid farm ----------
     -- Each stage has a Slime Core (HP grows per stage: 8000 / 16000 / 24000 / 32000 on the video), then Law. The Slime Core
     -- name is not in the dump, so the target names are a setting; anything whose name contains one of them counts.
-    ui.farmBoss:AddDivider()
-    ui.farmBoss:AddLabel('Law raid (Factory)')
-    C.T(ui.farmBoss, 'GALawRaid', 'Law raid farm', false,
-        'Fights the Slime Core of each stage, then Law, near the Factory. Turn on Raid survival (Safety tab) too: it keeps you above Factory.Lava and retreats at low HP.')
-    ui.farmBoss:AddInput('GPORaidTargets', { Text = 'Raid target names', Default = 'Slime, Core, Law', Placeholder = 'comma separated',
-        Tooltip = 'A guess: the real Slime Core name is not in the dumps. Read it off the health bar in the raid and fix it here.' })
     -- live raid targets inside the Factory: names from the setting, Scientists and Law, and anything with at least the big-HP
     -- threshold (the Slime Core). Returns all of them and the Scientists alone (they make the core vulnerable, so they go first).
     -- Which Y separates the Factory's two floors. Factory.floor1 and Factory["2floor"] (dump) give it directly; if either is
@@ -8177,7 +8259,7 @@ end
 --  channel, so it is kept in the executor workspace file and never written to the debug log.
 -- ================================================================
 local function buildWebhook(C)
-    local Options, Toggles, g = C.Options, C.Toggles, C.ui.gSafe
+    local Options, Toggles, g = C.Options, C.Toggles, C.ui.gHook
     local FILE = 'GPO_webhook.txt'
     local HttpService = game:GetService('HttpService')
     local function validUrl(u)
@@ -8194,7 +8276,6 @@ local function buildWebhook(C)
     end
     -- The user's own webhook, used when GPO_webhook.txt has nothing saved. It is a secret: do not share this file.
     if saved == '' then saved = 'https://discord.com/api/webhooks/1324701716465061950/meOo2qaYrtXZJIDPRUi_7k-dzW7X7C5w0LtPKDT_McUPJvxWq5JCRf9ATco75x9X5e2Z' end
-    g:AddDivider()
     g:AddLabel('Discord webhook')
     g:AddInput('GPOWebhookURL', { Text = 'Webhook URL', Default = saved, Finished = true, Placeholder = 'https://discord.com/api/webhooks/...',
         Tooltip = 'Press Enter after pasting. It is saved to GPO_webhook.txt in your executor workspace and loaded next time.',
