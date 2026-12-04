@@ -3278,6 +3278,9 @@ local function buildEngine(C)
                     -- what "OverlapHead Noclip Detection" counts): a ray straight up bounds it.
                     local climbY
                     local climb = optv('GPOMissileClimb', 70)
+                    -- Log 52bfbc44: eight Missile Showers in the open each climbed to 70 studs over the floor (Y 103 over a floor at 33); the server noted
+                    -- Greater Flight Strike (>15 from the floor) twice and kicked (DisconnectLuaKick) 0.03 s after the second. Same cap as the hover.
+                    if tog('GPOCapHover', true) and GPOMove.mode() ~= 'flight' then climb = math.min(climb, 13) end
                     -- log 576e3895: with the fight goal far away (outside the cave) the ray up is clear and the climb carried the character 70 above the roof
                     local farFromGoal = false
                     if hrp0 and C.fightGoal and os.clock() - (C.fightAt or -1e9) < 1 then
@@ -4047,6 +4050,12 @@ local function buildEngine(C)
             if os.clock() < (C.pulsarHoverUntil or 0) then h = math.min(h, optv('GAJozuPulsarHover', 13)) end
             local hWanted = h
             h = math.min(h, math.max(3, roomClear - 4)) -- never aim into the ceiling (second floor) above the target
+            -- the hover is over the target, and the target is held 6 over its floor: the character sat 24 over the floor with a hover of 18. The cap
+            -- (GPOHoverCap, Greater Flight Strike starts at 15) now counts from the floor under the target.
+            if o.kind == 'boss' and tog('GPOCapHover', true) and GPOMove.mode() ~= 'flight' then
+                local fT2 = GPOSafe.floorY(tp)
+                if fT2 then h = math.min(h, math.max(3, optv('GPOHoverCap', 18) - math.max(0, tp.y - fT2))) end
+            end
             if h < hWanted - 1 and os.clock() - (C.hoverCapLogAt or -1e9) > 10 then
                 C.hoverCapLogAt = os.clock()
                 C.log(string.format('hover limited by the ceiling: wanted %.0f, headroom %.0f -> %.0f above %s', hWanted, roomClear, h, tostring(target.name)))
@@ -5003,6 +5012,10 @@ local function buildFarms(C)
                 end
             end
         end)
+        g:AddToggle('GAJozuSpotClamp', { Text = 'Retreat spot: stay under the flight limit', Default = true,
+            Tooltip = 'The server kicks for Greater Flight Strike (more than 15 studs over the floor; log 52bfbc44 ended in a kick). A recorded spot higher than 13 over the floor is held 12 over it instead. Off: held exactly where you recorded it, kick risk.' })
+        g:AddToggle('GAJozuSpotLand', { Text = 'Retreat spot: land on the floor before Self Repair', Default = false,
+            Tooltip = 'Self Repair is a Grounded skill. Off (default): you are held at the exact x, y, z you recorded, and Self Repair is tried from there (the log says if the game refuses it). On: drops to the floor under the spot first, which changes Y if you recorded it in the air.' })
         g:AddSlider('GAJozuResumeHP', { Text = 'Resume the fight at HP %', Default = 75, Min = 50, Max = 100, Rounding = 0,
             Tooltip = 'After a low-HP retreat the farm heals at the cave mouth (Self Repair) and goes back at this HP. Juzo regenerates while you are away, so lower = faster return.' })
         g:AddDropdown('GAJozuPulsarMode', { Text = 'Laser Pulsar vs his guard', Values = { 'Charge, release on guard', 'Cast when he guards', 'Missile Shower only' }, Default = 3,
@@ -5249,8 +5262,19 @@ local function buildFarms(C)
         if x and y and z and Pure.validPos({ x = x, y = y, z = z }) then return { x = x, y = y, z = z } end
         return nil
     end
-    local function recoverHp(alive, near)
+    local function recoverHpInner(alive, near)
         local spot = safeSpot()
+        -- Y of a recorded spot: the old code always dropped to the floor before Self Repair (it is a Grounded skill), which moved you off a spot
+        -- recorded in the air. Now a recorded spot is held at its own x, y, z unless "land first" is ticked.
+        if spot and tog('GAJozuSpotClamp', true) and GPOMove.mode() ~= 'flight' then
+            local fl = GPOSafe.floorY(spot)
+            if fl and spot.y - fl > 13 then
+                C.log(string.format('jozu: the retreat spot is %.0f studs over the floor (%.0f): over the 15-stud flight limit, holding %.0f studs over it instead', spot.y - fl, fl, 12))
+                spot = { x = spot.x, y = fl + 12, z = spot.z }
+            end
+        end
+        local land = (not spot) or tog('GAJozuSpotLand', false)
+        if spot and not land then C.retreatHold = spot else C.retreatHold = nil end
         local ent = spot or (near and C.turtlebackEntrance(near))
         local hrp = C.root()
         local what = spot and 'your recorded retreat spot' or 'the cave mouth'
@@ -5267,7 +5291,7 @@ local function buildFarms(C)
         end
         -- Self Repair is a Grounded skill (Cyborg.lua): stand on the floor first
         hrp = C.root()
-        if hrp and alive() then
+        if hrp and alive() and land then
             local fl = GPOSafe.floorY(C.toPos(hrp.Position))
             if fl and hrp.Position.Y - fl > 3.5 then C.glideRaw({ x = hrp.Position.X, y = fl + 2.5, z = hrp.Position.Z }, alive, 8) end
         end
@@ -5299,6 +5323,20 @@ local function buildFarms(C)
             task.wait(0.5)
         end
     end
+    local function recoverHp(alive, near)
+        local ok, err = pcall(recoverHpInner, alive, near)
+        C.retreatHold = nil
+        if not ok then error(err, 0) end
+    end
+    -- hold the recorded retreat spot's exact position (x, y, z) while recovering there
+    C.onHeartbeat(function()
+        local sp = C.retreatHold
+        local h = sp and C.root()
+        if sp and h and os.clock() >= (C.unclipUntil or 0) then
+            local lv = h.CFrame.LookVector
+            pcall(C.placeAt, { x = sp.x, y = sp.y, z = sp.z }, { x = sp.x + lv.X, y = sp.y, z = sp.z + lv.Z })
+        end
+    end)
     job('GAAutoJozu', function(alive)
         local nextPosterAt, lastStream, deadSince, failedTrips = 0, 0, nil, 0
         while alive() do
@@ -8205,6 +8243,7 @@ local function buildWebhook(C)
     end
     local function enabled(kind)
         if kind == 'test' then return true end
+        if kind == 'alert' then return Toggles.GPOWebhookOn and Toggles.GPOWebhookOn.Value or false end -- a kick is always sent when the webhook is on
         if not Toggles.GPOWebhookOn or not Toggles.GPOWebhookOn.Value then return false end
         local gate = ({ notes = 'GPOWebhookNotes', raid = 'GPOWebhookRaid', world = 'GPOWebhookWorld', rewards = 'GPOWebhookRewards' })[kind]
         return not gate or (Toggles[gate] and Toggles[gate].Value) or false
@@ -8212,7 +8251,7 @@ local function buildWebhook(C)
     -- kind: 'notes' | 'raid' | 'world' | 'test'. Plain status lines: a grey embed.
     function C.webhook(kind, text)
         if not enabled(kind) or not validUrl(Options.GPOWebhookURL and Options.GPOWebhookURL.Value) then return end
-        send({ title = 'GPO', description = tostring(text):sub(1, 1800), color = kind == 'test' and 0x3BA55D or GREY })
+        send({ title = 'GPO', description = tostring(text):sub(1, 1800), color = kind == 'test' and 0x3BA55D or (kind == 'alert' and 0xED4245 or GREY) })
     end
     -- A report: what was gained since the last report (Peli, EXP, level, bounty, tools that appeared in the backpack). Waits 3 s so the drop has landed.
     -- Nothing gained: grey and "no rewards". Anything gained: the color of the best tool rarity, else Common (white) for currency only.
@@ -8365,6 +8404,9 @@ local function buildTelemetry(C)
             pcall(function()
                 C.conns[#C.conns + 1] = GuiService.ErrorMessageChanged:Connect(function(msg)
                     C.log('!!! CLIENT ERROR MESSAGE (kick or disconnect): ' .. tostring(msg) .. ' | code ' .. tostring(pcall(GuiService.GetErrorCode, GuiService) and GuiService:GetErrorCode() or '?'))
+                    pcall(function()
+                        if C.webhook then C.webhook('alert', 'KICKED / DISCONNECTED: ' .. tostring(msg) .. '\nLast state: ' .. tostring(C.lastState):sub(1, 400)) end
+                    end)
                     C.log('!!! last state: ' .. tostring(C.lastState))
                     C.flushLog()
                 end)
