@@ -3353,7 +3353,7 @@ local function buildEngine(C)
     -- checks stay in charge. Untuned: the charge time, and whether his guard lasts long enough.
     function C.guardPulsarStep(target, tp, aimFn, on)
         local now = os.clock()
-        local mode = Options.GAJozuPulsarMode and Options.GAJozuPulsarMode.Value or 'Charge, release on guard'
+        local mode = Options.GAJozuPulsarMode and Options.GAJozuPulsarMode.Value or 'Missile Shower only'
         if mode == 'Missile Shower only' then return false end
         local reactive = mode ~= 'Charge, release on guard'
         if (readyAt['Laser Pulsar'] or 0) > now or now < C.skillBusyUntil or now < (C.stamWaitUntil or 0) then return false end
@@ -3762,7 +3762,7 @@ local function buildEngine(C)
         C.fightStats = stats
         if o.guardPulsar == nil then
             local pm = Options.GAJozuPulsarMode and Options.GAJozuPulsarMode.Value
-            o.guardPulsar = (o.kind == 'boss' and o.label and o.label:find('^Jozu') and pm ~= 'Missile Shower only') and true or false
+            o.guardPulsar = (o.kind == 'boss' and o.label and o.label:find('^Jozu') and pm ~= nil and pm ~= 'Missile Shower only') and true or false
         end
         C.pulsarHoverUntil = 0
         task.spawn(function()
@@ -4853,9 +4853,18 @@ local function buildFarms(C)
             Tooltip = 'Needs your spawn point set at Impel Down (Robo NPC). Flies out to the drown spot and sinks; the shark executes you and the game respawns you at your spawn. If you respawn anywhere else, it flies back and stops using this.' })
         g:AddSlider('GAJozuHover', { Text = 'Hover height over Juzo (studs)', Default = 16, Min = 10, Max = 60, Rounding = 0,
             Tooltip = 'How far above Juzo the fight holds you. Log 9801ab10: 33 to 34 studs over the floor drew Greater Flight Strike notes, 21 to 26 drew none. The cave ceiling still caps it (4 studs under the roof). Higher = fewer hits, but the skills need a clear line to him.' })
+        g:AddInput('GAJozuSafeSpot', { Text = 'Retreat spot x,y,z (empty: cave mouth)', Default = '', Placeholder = '1700,40,-10700',
+            Tooltip = 'A position you recorded where Juzo cannot reach you but stays on you (so he does not regenerate). The low-HP retreat flies here and heals with Self Repair instead of going to the Bomi NPC at the cave mouth. Empty = the cave mouth.' })
+        g:AddButton({ Text = 'Save my position as the retreat spot', Func = function()
+            local hrp = C.root()
+            if hrp then
+                Options.GAJozuSafeSpot:SetValue(string.format('%.1f,%.1f,%.1f', hrp.Position.X, hrp.Position.Y, hrp.Position.Z))
+                C.notify('Retreat spot saved.')
+            end
+        end })
         g:AddSlider('GAJozuResumeHP', { Text = 'Resume the fight at HP %', Default = 75, Min = 50, Max = 100, Rounding = 0,
             Tooltip = 'After a low-HP retreat the farm heals at the cave mouth (Self Repair) and goes back at this HP. Juzo regenerates while you are away, so lower = faster return.' })
-        g:AddDropdown('GAJozuPulsarMode', { Text = 'Laser Pulsar vs his guard', Values = { 'Charge, release on guard', 'Cast when he guards', 'Missile Shower only' }, Default = 1,
+        g:AddDropdown('GAJozuPulsarMode', { Text = 'Laser Pulsar vs his guard', Values = { 'Charge, release on guard', 'Cast when he guards', 'Missile Shower only' }, Default = 3,
             Tooltip = "Charge, release on guard: charge the Pulsar when it is ready (he sees an attack coming and guards), release the moment his guard (the child Blocking) is up, so it should break it. Cast when he guards: wait for the guard first, then cast. Missile Shower only: no guard logic, the old flow. Works whether or not Laser Pulsar is ticked in Combat > Skills. Not yet seen in game: whether the charge makes him guard and whether the release breaks and stuns him; the fight log records both." })
         g:AddSlider('GAJozuPulsarMaxCharge', { Text = 'Pulsar: longest wait for his guard (s)', Default = 4, Min = 1, Max = 8, Rounding = 1,
             Tooltip = 'Charge, release on guard: if he has not guarded after this long, the Pulsar is released anyway (it is a hit, and the hold cannot hang).' })
@@ -5058,12 +5067,27 @@ local function buildFarms(C)
     end
     -- Log f59aa9f0: HP went 2000 to 80 over 25 s next to Juzo while the fight sat paused ("health below limit"), then a grip killed the character.
     -- Low HP now flies to the cave mouth (the Bomi NPC outside it) and waits there until HP is back to 80%.
+    -- the recorded retreat spot (Jozu group), or nil
+    local function safeSpot()
+        local x, y, z = tostring(Options.GAJozuSafeSpot and Options.GAJozuSafeSpot.Value or ''):match('^%s*(-?[%d%.]+)%s*,%s*(-?[%d%.]+)%s*,%s*(-?[%d%.]+)%s*$')
+        x, y, z = tonumber(x), tonumber(y), tonumber(z)
+        if x and y and z and Pure.validPos({ x = x, y = y, z = z }) then return { x = x, y = y, z = z } end
+        return nil
+    end
     local function recoverHp(alive, near)
-        local ent = near and C.turtlebackEntrance(near)
+        local spot = safeSpot()
+        local ent = spot or (near and C.turtlebackEntrance(near))
         local hrp = C.root()
-        if ent and hrp and Pure.flatDist(C.toPos(hrp.Position), ent) > 40 then
-            C.log('jozu: HP low, retreating to the cave mouth to recover')
-            setStatus('Jozu: low HP, retreating to the cave mouth')
+        local what = spot and 'your recorded retreat spot' or 'the cave mouth'
+        local function farFromSpot()
+            local h = C.root()
+            if not h or not ent then return false end
+            if spot then return Pure.dist(C.toPos(h.Position), ent) > 8 end
+            return Pure.flatDist(C.toPos(h.Position), ent) > 40
+        end
+        if ent and hrp and farFromSpot() then
+            C.log('jozu: HP low, retreating to ' .. what .. ' to recover')
+            setStatus('Jozu: low HP, retreating to ' .. what)
             if not C.planTo(ent, alive, 60) then C.log('jozu: the retreat found no way, recovering where I stand') end
         end
         -- Self Repair is a Grounded skill (Cyborg.lua): stand on the floor first
@@ -5083,6 +5107,12 @@ local function buildFarms(C)
             if f >= resume then return end
             if lastHp and h.Health < lastHp - 1 then lastHitAt = os.clock() end
             lastHp = h.Health
+            -- a recorded spot: knocked off it (a hit, a grip) and not under attack at the moment: go back
+            if spot and os.clock() - lastHitAt > 2 and os.clock() >= (C.safeBackAt or 0) and farFromSpot() then
+                C.safeBackAt = os.clock() + 10
+                C.log('jozu: knocked off the retreat spot, going back')
+                C.planTo(ent, alive, 30)
+            end
             if os.clock() - lastHitAt > 2.5 and C.castByName('Self Repair') then
                 C.log(string.format('jozu: Self Repair started at %d%% hp', math.floor(f * 100)))
             end
