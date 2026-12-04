@@ -950,6 +950,19 @@ function GPOSafe.headBlocked(pos)
     return ok and #parts > 0
 end
 
+-- Inside map geometry: head or torso sphere overlaps an island part (same query family as the server's OverlapHead check, radius is a guess).
+function GPOSafe.embedded(pos)
+    local f = workspace:FindFirstChild('Islands')
+    if not f then return false end
+    local p = OverlapParams.new()
+    p.FilterType = Enum.RaycastFilterType.Include
+    p.FilterDescendantsInstances = { f }
+    local ok, a = pcall(function() return workspace:GetPartBoundsInRadius(Vector3.new(pos.x, pos.y + 1.5, pos.z), 2.0, p) end)
+    if ok and #a > 0 then return true end
+    local ok2, b = pcall(function() return workspace:GetPartBoundsInRadius(Vector3.new(pos.x, pos.y - 0.5, pos.z), 1.8, p) end)
+    return ok2 and #b > 0
+end
+
 -- ================================================================
 --  GPOMove: move the way the game's own Geppo / Sky Walk does, so the server sees a real skill use.
 --  Source: Backpack.InputCallbacks.Geppo (tryGeppo) in the dump, and the Record session where 28 hops
@@ -1548,6 +1561,7 @@ local function buildEngine(C)
     C.faceTarget, C.faceUntil = nil, 0 -- set by a charging laser: placement faces this 3D point instead
     function C.placeAt(pos, lookAt)
         if GPOMove.flying() then return true end
+        if os.clock() < (C.unclipUntil or 0) then return true end -- the unclip guard owns the character
         if C.faceTarget and os.clock() < C.faceUntil then lookAt = C.faceTarget end
         local hrp = C.root()
         if not hrp or not Pure.validPos(pos) then return false end
@@ -3047,7 +3061,13 @@ local function buildEngine(C)
                     -- what "OverlapHead Noclip Detection" counts): a ray straight up bounds it.
                     local climbY
                     local climb = optv('GPOMissileClimb', 70)
-                    if y0 and climb > 0 and name == 'Missle Shower' then
+                    -- log 576e3895: with the fight goal far away (outside the cave) the ray up is clear and the climb carried the character 70 above the roof
+                    local farFromGoal = false
+                    if hrp0 and C.fightGoal and os.clock() - (C.fightAt or -1e9) < 1 then
+                        local dx, dz = hrp0.Position.X - C.fightGoal.x, hrp0.Position.Z - C.fightGoal.z
+                        farFromGoal = dx * dx + dz * dz > 40 * 40
+                    end
+                    if y0 and climb > 0 and name == 'Missle Shower' and not farFromGoal then
                         local fl = GPOSafe.floorY(C.toPos(hrp0.Position))
                         climbY = (fl or y0) + climb
                         local okRay, hit = pcall(function()
@@ -3069,7 +3089,10 @@ local function buildEngine(C)
                     local climbDt = 1 / 60
                     while y0 and not finished and not releasedAt and os.clock() - started < total + 0.8 and not teleported() do
                         local hrp = C.root()
-                        if hrp and climbY and hrp.Position.Y < climbY - 0.5 then
+                        if hrp and (os.clock() < (C.unclipUntil or 0) + 0.5 or os.clock() < (C.hoverFreeUntil or 0)) then
+                            climbY = nil -- unclip guard or fight recovery moves us: follow the new height, do not restore the old one
+                            y0 = hrp.Position.Y
+                        elseif hrp and climbY and hrp.Position.Y < climbY - 0.5 then
                             hrp.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
                             hrp.CFrame = hrp.CFrame + Vector3.new(0, math.min(15 * climbDt, climbY - hrp.Position.Y), 0)
                             y0 = hrp.Position.Y
@@ -3285,6 +3308,7 @@ local function buildEngine(C)
         local roomAt, roomClear, lineAt, lineBlocked = 0, 60, 0, false
         local hpMark, hpAt = target.hum.Health, os.clock()
         local fightT0 = os.clock()
+        local awayAt, recoverCool = nil, 0
         do
             local r0 = C.rootOf(target.model)
             local p0 = r0 and C.toPos(r0.Position)
@@ -3309,6 +3333,34 @@ local function buildEngine(C)
             if not hrp or not tr then break end
             local dt = RunService.Heartbeat:Wait()
             local tp = C.toPos(tr.Position)
+            -- Out-of-column watchdog (log 576e3895: standing on the cave roof, 20-100 studs from the boss, no damage for minutes): when the
+            -- character is far from the target for 5 s, or far and unproductive for 10 s, fly back to the target through the planner.
+            do
+                local hp0 = hrp.Position
+                local flat = math.sqrt((hp0.X - tp.x) ^ 2 + (hp0.Z - tp.z) ^ 2)
+                local far = flat > math.max(40, (o.dist or 10) + 30)
+                if far then awayAt = awayAt or os.clock() else awayAt = nil end
+                if os.clock() >= recoverCool and tog('GPOSmartPath', true)
+                    and ((awayAt and os.clock() - awayAt > 5) or (far and os.clock() - hpAt > 10)) then
+                    recoverCool = os.clock() + 10
+                    C.log(string.format('fight recover: %s is %.0f studs away (flat), no damage for %.0f s, planning back into its column', target.name, flat, os.clock() - hpAt))
+                    C.setStatus('returning to ' .. target.name)
+                    C.hoverFreeUntil = os.clock() + 60
+                    local goalR = { x = tp.x, y = tp.y + math.min(6, math.max(2, roomClear - 4)), z = tp.z }
+                    local still = function() return alive() and target.model.Parent ~= nil and target.hum.Health > 0 end
+                    local okP = C.planTo(goalR, still, 45)
+                    if not okP and still() and (C.root() and C.root().Position.Y - (GPOSafe.floorY(C.toPos(C.root().Position)) or 0) <= 20) then
+                        okP = C.navigate(goalR, still, 25)
+                    end
+                    C.hoverFreeUntil = 0
+                    awayAt = nil
+                    if okP then hpAt = os.clock() - 8 end
+                    C.log('fight recover: ' .. (okP and 'back at the target' or 'no way found, trying again in 10 s'))
+                    hrp, tr = C.root(), C.rootOf(target.model)
+                    if not hrp or not tr then break end
+                    tp = C.toPos(tr.Position)
+                end
+            end
             angle = angle + o.orbitSpeed * dt
             local look = tr.CFrame.LookVector
             local h = Pure.fightHeight(o.dive, os.clock() < strikeUntil, o.height, o.strike)
@@ -3417,6 +3469,69 @@ local function buildEngine(C)
             if now >= fgNext then
                 fgNext = now + 2
                 C.log(string.format('fall guard: braked %.0f studs/s at %.0f studs above the floor (state %s)', v.Y, h, tostring(hum:GetState())))
+            end
+        end)
+    end
+
+    -- Log 576e3895 (Juzo cave): the fight placed the character into the cave roof and through the wall, outside the cave, where it hit nothing
+    -- for minutes. Unclip guard: while fighting or casting, keep a trail of clear positions; when the body sits inside island geometry for 3
+    -- frames, walk back along that trail at 40 studs/s (under the speed cap) until clear, then hand control back. Other movers yield to it.
+    do
+        local trail, lastSample, bad, fix, cool, lastT = {}, 0, 0, nil, 0, nil
+        C.unclipUntil = 0
+        C.onHeartbeat(function()
+            local now = os.clock()
+            local dt = math.min(now - (lastT or now), 0.1)
+            lastT = now
+            local hrp, hum, ch = C.root(), C.humanoid(), C.character()
+            local active = now - (C.inFight or -1e9) < 1 or now < (C.skillBusyUntil or 0)
+            if not hrp or not hum or hum.Health <= 0 or C.noclipOn or not active
+                or now < (C.acHoldUntil or 0) or (ch and (ch:GetAttribute('TPBypass') ~= nil or ch:GetAttribute('TeleportID') ~= nil)) then
+                if fix then fix = nil C.unclipUntil = 0 end
+                trail, bad = {}, 0
+                return
+            end
+            local p = hrp.Position
+            local emb = GPOSafe.embedded(C.toPos(p))
+            if not fix then
+                if not emb then
+                    bad = 0
+                    if now - lastSample >= 0.15 then
+                        lastSample = now
+                        trail[#trail + 1] = p
+                        if #trail > 40 then table.remove(trail, 1) end
+                    end
+                    return
+                end
+                bad = bad + 1
+                if bad < 3 or now < cool then return end
+                fix = { t0 = now, clear = 0 }
+                C.log(string.format('UNCLIP: inside map geometry at (%.0f, %.0f, %.0f), %d clear points on the trail, stepping back', p.X, p.Y, p.Z, #trail))
+            end
+            C.unclipUntil = now + 0.3
+            if not emb then
+                fix.clear = fix.clear + 1
+                if fix.clear >= 4 then
+                    C.log(string.format('UNCLIP: clear again after %.1fs at (%.0f, %.0f, %.0f)', now - fix.t0, p.X, p.Y, p.Z))
+                    C.unclipUntil = now + 0.1
+                    fix, bad, cool = nil, 0, now + 1
+                end
+                return
+            end
+            fix.clear = 0
+            if now - fix.t0 > 3 then
+                C.log('UNCLIP: still inside geometry after 3 s, giving up for 6 s')
+                C.unclipUntil = 0
+                fix, bad, cool, trail = nil, 0, now + 6, {}
+                return
+            end
+            local tgt = trail[math.max(1, #trail - 3)] or (p + Vector3.new(0, -8, 0)) -- no trail: straight down (ceiling clip)
+            local d = tgt - p
+            if d.Magnitude < 1.5 and #trail > 0 then table.remove(trail) return end
+            local step = math.min(d.Magnitude, 40 * math.max(dt, 1 / 120))
+            if step > 1e-3 then
+                hrp.CFrame = hrp.CFrame + d.Unit * step
+                hrp.AssemblyLinearVelocity = Vector3.zero
             end
         end)
     end
