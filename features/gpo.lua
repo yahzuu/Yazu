@@ -3136,6 +3136,7 @@ local function buildEngine(C)
                     local minHold = (def.lift or 0) + (def.windup or 0)
                     local nextSample = t0 + 0.5
                     local seenMarker = false
+                    local releaseWhen = C.releaseWhen and C.releaseWhen[name] -- optional: release early once this returns true
                     -- hold until the time is up, the skill ended by itself, the target has been gone 0.6 s, or stop
                     while os.clock() - t0 < total and not finished do
                         if fn and os.clock() - t0 > minHold then
@@ -3150,6 +3151,10 @@ local function buildEngine(C)
                                 Guard.pulseBlockUntil = math.min(Guard.pulseBlockUntil or 0, os.clock() + 0.3)
                                 break
                             end
+                        end
+                        if releaseWhen and os.clock() - t0 > minHold then
+                            local okR, yes = pcall(releaseWhen, os.clock() - t0)
+                            if okR and yes then C.log(string.format('%s: release condition met after %.2fs', name, os.clock() - t0)) break end
                         end
                         if os.clock() >= nextSample then
                             nextSample = os.clock() + 0.5
@@ -3348,43 +3353,87 @@ local function buildEngine(C)
     -- checks stay in charge. Untuned: the charge time, and whether his guard lasts long enough.
     function C.guardPulsarStep(target, tp, aimFn, on)
         local now = os.clock()
+        local mode = Options.GAJozuPulsarMode and Options.GAJozuPulsarMode.Value or 'Charge, release on guard'
+        if mode == 'Missile Shower only' then return false end
+        local reactive = mode ~= 'Charge, release on guard'
         if (readyAt['Laser Pulsar'] or 0) > now or now < C.skillBusyUntil or now < (C.stamWaitUntil or 0) then return false end
         local hrp = C.root()
         if not hrp or not tp then return false end
         local guarding, how = C.bossGuarding(target.model)
-        if not guarding then return false end
+        if reactive and not guarding then return false end
+        if not reactive then -- a ready Missile Shower goes first (about one cast a minute: the Pulsar must not hold it back)
+            for _, n in ipairs(chosenSkills()) do
+                if n == 'Missle Shower' and (readyAt[n] or 0) <= now then return false end
+            end
+        end
         local dist = Pure.dist(C.toPos(hrp.Position), tp)
         if dist > 44 then
             if now - (C.pulsarFarLogAt or -1e9) > 10 then
                 C.pulsarFarLogAt = now
-                C.log(string.format('guard break: %s is guarding (%s) but %.0f studs away, the beam reaches 48: no Pulsar', target.name, how, dist))
+                C.log(string.format('guard break: %s is %.0f studs away, the beam reaches 48: no Pulsar', target.name, dist))
             end
             return false
         end
         local lowH = optv('GAJozuPulsarHover', 4)
         C.pulsarHoverUntil = now + 2
         local t0 = os.clock()
-        while on() and os.clock() - t0 < 1.2 do
+        while on() and os.clock() - t0 < 0.6 do
             local h2, tr = C.root(), C.rootOf(target.model)
             if not h2 or not tr then return false end
             if h2.Position.Y - tr.Position.Y <= lowH + 3 then break end
             task.wait(0.05)
         end
         if not on() then return false end
-        if not C.bossGuarding(target.model) then
+        if reactive and not C.bossGuarding(target.model) then
             C.pulsarHoverUntil = 0
             C.log('guard break: the guard dropped while lowering, no Pulsar')
             return false
         end
-        local hold = optv('GAJozuPulsarHold', 2.5)
+        local hold = reactive and optv('GAJozuPulsarHold', 1.0) or optv('GAJozuPulsarMaxCharge', 4)
+        local brokenBefore = target.model:FindFirstChild('BlockBroken') ~= nil
+        local seen
         C.holdOverride = { ['Laser Pulsar'] = hold }
-        C.pulsarHoverUntil = os.clock() + 0.4 + hold + 1.2
+        if not reactive then
+            C.releaseWhen = { ['Laser Pulsar'] = function(elapsed)
+                local g, why = C.bossGuarding(target.model)
+                if g then
+                    seen = { at = elapsed, how = why }
+                    C.pulsarHoverUntil = os.clock() + 1.2
+                    return true
+                end
+                return false
+            end }
+        end
+        C.pulsarHoverUntil = os.clock() + 0.4 + hold + 1.0
+        local castAt = os.clock()
         local started = startSkill('Laser Pulsar', tp, aimFn)
-        C.holdOverride = nil
-        C.log(string.format('guard break: %s guarding (%s), dist %.0f, Pulsar %s (charge %.1f s)', target.name, how, dist, started == true and 'started' or 'NOT started', hold))
-        if started == true then C.stats = C.stats or {} C.stats.guardPulsars = (C.stats.guardPulsars or 0) + 1 end
-        if started ~= true then C.pulsarHoverUntil = 0 end
-        return started == true
+        C.holdOverride, C.releaseWhen = nil, nil
+        C.log(string.format('guard break: %s Pulsar %s, mode "%s", dist %.0f, %s', target.name, started == true and 'started' or 'NOT started', mode, dist,
+            reactive and string.format('guard already up (%s), charge %.1f s', tostring(how), hold) or string.format('charging up to %.1f s, release when he guards', hold)))
+        if started ~= true then C.pulsarHoverUntil = 0 return false end
+        C.stats = C.stats or {}
+        C.stats.guardPulsars = (C.stats.guardPulsars or 0) + 1
+        -- what the game answers: when his guard went up, and whether BlockBroken showed afterwards (it can persist on the model: then it proves nothing)
+        task.spawn(function()
+            local sawBroken, endLogged = false, false
+            while os.clock() - castAt < hold + 8 and on() do
+                local m = target.model
+                if m.Parent then
+                    if not sawBroken and not brokenBefore and m:FindFirstChild('BlockBroken') then
+                        sawBroken = true
+                        C.log(string.format('guard break: BlockBroken appeared %.2f s after the Pulsar started', os.clock() - castAt))
+                    end
+                    if seen and not endLogged and not m:FindFirstChild('Blocking') then
+                        endLogged = true
+                        C.log(string.format('guard break: Blocking ended %.2f s after the Pulsar started (released at %.2f s)', os.clock() - castAt, seen.at))
+                    end
+                end
+                task.wait(0.1)
+            end
+            if not seen and not reactive then C.log('guard break: he did not guard during this charge (it was released at the time limit)') end
+            if seen then C.log(string.format('guard break: he guarded %.2f s into the charge (%s); BlockBroken %s', seen.at, seen.how, sawBroken and 'appeared' or (brokenBefore and 'was already on the model' or 'did not appear'))) end
+        end)
+        return true
     end
 
     -- true when a skill was started. The game's own stamina / cooldown / canuse checks stay in charge.
@@ -3476,6 +3525,11 @@ local function buildEngine(C)
     -- boss move before it. C.bossMoves[name] keeps { key, t } events; Pure.moveEstimates turns them into an estimate.
     C.bossMoves = {}
     C.moveSummary = ''
+    -- Juzo's moves, from log 052c542f: each animation id appeared with the telegraph attribute / rig folder of the move and the same hit size
+    -- (RockTossHold + RockTossDiamondRig + 225, crystaldashHold + CrystalDashDiamondRig + 108, ShiningKickHold + SkillChargeName "Diamond Kick" + 113).
+    -- The animations are all named "Animation", so the id is the key. 24-damage hits are his light attacks.
+    local KNOWN_ANIM = { ['135302592663206'] = 'RockToss', ['106700313119224'] = 'CrystalDash', ['110432084683680'] = 'DiamondKick' }
+    local KNOWN_HOLD = { RockTossHold = 'RockToss', crystaldashHold = 'CrystalDash', ShiningKickHold = 'DiamondKick' }
     local function moveText(est)
         local parts = {}
         for _, e in ipairs(est) do
@@ -3548,8 +3602,10 @@ local function buildEngine(C)
                             local looped = tr.Looped
                             local id = tr.Animation and tr.Animation.AnimationId or '?'
                             if not looped then
-                                addMove('anim ' .. nm, now)
-                                lastMove = { key = 'anim ' .. nm, t = now }
+                                local idn = tostring(id):match('(%d+)')
+                                local key = (idn and KNOWN_ANIM[idn]) or ('anim ' .. (nm ~= 'Animation' and nm or tostring(idn or '?')))
+                                addMove(key, now)
+                                lastMove = { key = key, t = now }
                             end
                             note(string.format('animation %s id=%s length=%.2f looped=%s priority=%s%s', nm, tostring(id), tr.Length or 0, tostring(looped), tostring(tr.Priority), guardAnim == nm and '  <- guard-like name' or ''))
                         end
@@ -3565,7 +3621,12 @@ local function buildEngine(C)
                         local okA, a = pcall(inst.GetAttributes, inst)
                         if okA and type(a) == 'table' then
                             local old = attrs[inst] or {}
-                            for k, v in pairs(a) do if old[k] ~= v then note(string.format('%s attribute %s = %s', inst.Name, tostring(k), tostring(v))) end end
+                            for k, v in pairs(a) do
+                                if old[k] ~= v then
+                                    note(string.format('%s attribute %s = %s', inst.Name, tostring(k), tostring(v)))
+                                    if KNOWN_HOLD[k] and v then addMove(KNOWN_HOLD[k], now) lastMove = { key = KNOWN_HOLD[k], t = now } end
+                                end
+                            end
                             for k in pairs(old) do if a[k] == nil then note(string.format('%s attribute %s removed', inst.Name, tostring(k))) end end
                             attrs[inst] = a
                         end
@@ -3686,17 +3747,23 @@ local function buildEngine(C)
         local awayAt, recoverCool = nil, 0
         local sightAt, sightBadAt, vantageCool, sightOk, lastSightLog = 0, nil, 0, true, -1e9
         C.noSight = false
-        local stats = { t0 = os.clock(), dmg = 0, hits = 0, big = 0, target = target.name }
+        -- Log 052c542f: one Juzo kill was 2 to 7 fight segments (a stall, a retreat, a recover each end one), and the report showed only the last
+        -- segment. For a boss the figures now run across the whole life: the same name, and the last activity less than 10 minutes ago.
+        local stats
+        local life = C.lifeStats
+        if o.kind == 'boss' and life and life.target == target.name and os.clock() - (life.lastSeen or 0) < 600 then
+            stats = life
+        else
+            stats = { t0 = os.clock(), dmg = 0, hits = 0, big = 0, target = target.name, segments = 0 }
+            if o.kind == 'boss' then C.lifeStats = stats end
+        end
+        stats.segments = (stats.segments or 0) + 1
+        stats.lastSeen = os.clock()
         C.fightStats = stats
         if o.guardPulsar == nil then
-            o.guardPulsar = false
-            if o.kind == 'boss' and o.label and o.label:find('^Jozu') and tog('GAJozuGuardPulsar', true) then
-                for _, n in ipairs(C.chosenSkills()) do
-                    if n == 'Laser Pulsar' then o.guardPulsar = true end
-                end
-            end
+            local pm = Options.GAJozuPulsarMode and Options.GAJozuPulsarMode.Value
+            o.guardPulsar = (o.kind == 'boss' and o.label and o.label:find('^Jozu') and pm ~= 'Missile Shower only') and true or false
         end
-        C.excludeSkill = o.guardPulsar and 'Laser Pulsar' or nil
         C.pulsarHoverUntil = 0
         task.spawn(function()
             local okW, errW = pcall(C.watchFight, target, stats, o, on)
@@ -3727,8 +3794,9 @@ local function buildEngine(C)
             local reason = C.pauseReason(o.kind)
             if reason then C.setStatus('paused: ' .. reason) task.wait(0.5) break end
             -- stall: no damage landed for 25 s (other floor, unreachable, invulnerable until something else dies): skip it for 45 s
-            if target.hum.Health < hpMark - 0.5 then hpMark, hpAt = target.hum.Health, os.clock() C.frozenStalls = 0
-            elseif os.clock() - hpAt > 25 then
+            if target.hum.Health < hpMark - 0.5 then hpMark, hpAt = target.hum.Health, os.clock() C.frozenStalls = 0 stats.firstDmg = stats.firstDmg or hpAt stats.lastDmg = hpAt
+            elseif os.clock() - hpAt > 25 and not (C.castWhy and tostring(C.castWhy):find('^all ticked skills on cooldown') and os.clock() - hpAt < 75) then
+                -- (log 052c542f: with only Missile Shower ticked and M1 off, 21 stalls were just the wait for its cooldown: 'all ticked skills on cooldown')
                 -- Log 8274bb2d: after a Missile Shower that never released, the character sat at one spot for 2.5 hours, every cast refused in
                 -- 0.00 s, no damage. Two stalls in a row (about 80 s) without moving 4 studs: reset the character (respawns at the set spawn).
                 local hrpS, humS = C.root(), C.humanoid()
@@ -3890,10 +3958,14 @@ local function buildEngine(C)
         fighting = false
         C.noNoclipNav, C.noSight = false, false
         C.excludeSkill, C.pulsarHoverUntil, C.holdOverride = nil, 0, nil
-        stats.secs, stats.killed = os.clock() - fightT0, killed
+        stats.lastSeen = os.clock()
+        if killed and C.lifeStats == stats then C.lifeStats = nil end
+        -- fight time = first damage dealt to the target until the last one (travel, waiting and hovering before the first hit do not count)
+        stats.secs = (stats.firstDmg and stats.lastDmg and stats.lastDmg > stats.firstDmg) and (stats.lastDmg - stats.firstDmg) or (os.clock() - fightT0)
+        stats.killed = killed
         C.lastFight = stats
         C.log(string.format('fight end: %s killed=%s after %.1fs', target.name, tostring(killed), os.clock() - fightT0))
-        C.log(string.format('fight stats: damage taken %.0f in %d hits (biggest %.0f)%s', stats.dmg, stats.hits, stats.big,
+        C.log(string.format('fight stats (whole life of %s, %d segments): first to last damage dealt %.1fs, damage taken %.0f in %d hits (biggest %.0f)%s', target.name, stats.segments or 1, stats.secs or 0, stats.dmg, stats.hits, stats.big,
             C.moveSummary ~= '' and (' | moves: ' .. C.moveSummary) or ''))
         return killed
     end
@@ -4783,10 +4855,12 @@ local function buildFarms(C)
             Tooltip = 'How far above Juzo the fight holds you. Log 9801ab10: 33 to 34 studs over the floor drew Greater Flight Strike notes, 21 to 26 drew none. The cave ceiling still caps it (4 studs under the roof). Higher = fewer hits, but the skills need a clear line to him.' })
         g:AddSlider('GAJozuResumeHP', { Text = 'Resume the fight at HP %', Default = 75, Min = 50, Max = 100, Rounding = 0,
             Tooltip = 'After a low-HP retreat the farm heals at the cave mouth (Self Repair) and goes back at this HP. Juzo regenerates while you are away, so lower = faster return.' })
-        g:AddToggle('GAJozuGuardPulsar', { Text = 'Guard break: Laser Pulsar when Juzo guards', Default = true,
-            Tooltip = 'Laser Pulsar is held back during the fight and cast only while Juzo is guarding (a child, attribute or animation with block or guard in its name; the fight log shows which signal fired). It turns the body to him and lowers the hover for the cast only. Needs Laser Pulsar ticked in Combat > Skills. Not verified in game: what his guard is called and whether a Pulsar breaks it.' })
-        g:AddSlider('GAJozuPulsarHold', { Text = 'Guard-break Pulsar charge (s)', Default = 2.5, Min = 0.5, Max = 10, Rounding = 1,
-            Tooltip = 'How long the Pulsar charges for a guard break (the game allows up to 10 s). Uncalibrated: longer may outlast his guard.' })
+        g:AddDropdown('GAJozuPulsarMode', { Text = 'Laser Pulsar vs his guard', Values = { 'Charge, release on guard', 'Cast when he guards', 'Missile Shower only' }, Default = 1,
+            Tooltip = "Charge, release on guard: charge the Pulsar when it is ready (he sees an attack coming and guards), release the moment his guard (the child Blocking) is up, so it should break it. Cast when he guards: wait for the guard first, then cast. Missile Shower only: no guard logic, the old flow. Works whether or not Laser Pulsar is ticked in Combat > Skills. Not yet seen in game: whether the charge makes him guard and whether the release breaks and stuns him; the fight log records both." })
+        g:AddSlider('GAJozuPulsarMaxCharge', { Text = 'Pulsar: longest wait for his guard (s)', Default = 4, Min = 1, Max = 8, Rounding = 1,
+            Tooltip = 'Charge, release on guard: if he has not guarded after this long, the Pulsar is released anyway (it is a hit, and the hold cannot hang).' })
+        g:AddSlider('GAJozuPulsarHold', { Text = 'Guard-break Pulsar charge (s)', Default = 1.0, Min = 0.5, Max = 10, Rounding = 1,
+            Tooltip = 'Cast when he guards mode only: how long the Pulsar charges for a guard break (the game allows up to 10 s). Log 052c542f: his guard (Blocking) lasted 4 to 6 s, so the cast has to land within about 2 s of seeing it. Longer charges outlast the guard.' })
         g:AddSlider('GAJozuPulsarHover', { Text = 'Hover during the Pulsar (studs)', Default = 4, Min = 2, Max = 12, Rounding = 0,
             Tooltip = 'Hover height over Juzo only while the Pulsar charges and fires, so the beam (48 studs long, 6 to 9 wide) lines up with him. The normal hover applies the rest of the time.' })
         g:AddInput('GAJozuDrownSpot', { Text = 'Drown spot (x, z)', Default = '2362, -10399', Placeholder = 'x, z',
