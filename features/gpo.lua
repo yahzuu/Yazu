@@ -5274,7 +5274,7 @@ local function buildFarms(C)
             end
         end
         local land = (not spot) or tog('GAJozuSpotLand', false)
-        if spot and not land then C.retreatHold = spot else C.retreatHold = nil end
+        C.retreatHold = nil -- set only once I am at the spot (log d04daf07: holding from the start put the character 120 studs away in one frame)
         local ent = spot or (near and C.turtlebackEntrance(near))
         local hrp = C.root()
         local what = spot and 'your recorded retreat spot' or 'the cave mouth'
@@ -5287,8 +5287,18 @@ local function buildFarms(C)
         if ent and hrp and farFromSpot() then
             C.log('jozu: HP low, retreating to ' .. what .. ' to recover')
             setStatus('Jozu: low HP, retreating to ' .. what)
-            if not C.planTo(ent, alive, 60) then C.log('jozu: the retreat found no way, recovering where I stand') end
+            local okP = C.planTo(ent, alive, 60)
+            -- a spot above the cave entrance, with the fight inside the cave: out through the cave mouth (the Bomi NPC), then on to the spot
+            if not okP and spot and alive() then
+                local mouth = near and C.turtlebackEntrance(near)
+                if mouth then
+                    C.log(string.format('jozu: no direct way to the spot, going out by the cave mouth at (%.0f, %.0f, %.0f) first', mouth.x, mouth.y, mouth.z))
+                    if C.planTo(mouth, alive, 60) and alive() then okP = C.planTo(ent, alive, 60) end
+                end
+            end
+            if not okP then C.log('jozu: the retreat found no way, recovering where I stand') end
         end
+        if spot and not land and ent and not farFromSpot() then C.retreatHold = spot end
         -- Self Repair is a Grounded skill (Cyborg.lua): stand on the floor first
         hrp = C.root()
         if hrp and alive() and land then
@@ -5332,7 +5342,8 @@ local function buildFarms(C)
     C.onHeartbeat(function()
         local sp = C.retreatHold
         local h = sp and C.root()
-        if sp and h and os.clock() >= (C.unclipUntil or 0) then
+        if sp and h and os.clock() >= (C.unclipUntil or 0)
+            and (h.Position - Vector3.new(sp.x, sp.y, sp.z)).Magnitude <= 10 then -- only trims drift: never a jump across the map
             local lv = h.CFrame.LookVector
             pcall(C.placeAt, { x = sp.x, y = sp.y, z = sp.z }, { x = sp.x + lv.X, y = sp.y, z = sp.z + lv.Z })
         end
