@@ -5854,6 +5854,63 @@ local function buildTools(C)
         end)
     end })
     ui.travel:AddButton({ Text = 'Cancel travel', Func = function() C.travelGen = C.travelGen + 1 setStatus('travel cancelled') end })
+    -- Kraken stack spots, marked by hand (no coordinates exist in any dump): where Rough Waters starts, and the top of the cake tower.
+    -- Saved to GPO_kraken_spots.json in the executor workspace (shared by every instance on this PC) and written to the log.
+    do
+        local KFILE = 'GPO_kraken_spots.json'
+        local HS = game:GetService('HttpService')
+        local function parse(text)
+            local x, y, z = tostring(text or ''):match('^%s*(-?[%d%.]+)%s*,%s*(-?[%d%.]+)%s*,%s*(-?[%d%.]+)%s*$')
+            x, y, z = tonumber(x), tonumber(y), tonumber(z)
+            if x and y and z then return { x = x, y = y, z = z } end
+            return nil
+        end
+        function C.krakenSpots() -- { rough = boundary, tower = cake tower top, sitter = sitter spot well inside Rough Waters, held high }; each {x,y,z} or nil
+            return { rough = parse(Options.GAKrakenRough and Options.GAKrakenRough.Value), tower = parse(Options.GAKrakenTower and Options.GAKrakenTower.Value),
+                sitter = parse(Options.GAKrakenSitter and Options.GAKrakenSitter.Value) }
+        end
+        local function save()
+            if type(writefile) ~= 'function' then return false end
+            local sp = C.krakenSpots()
+            return pcall(writefile, KFILE, HS:JSONEncode({ rough = sp.rough, tower = sp.tower, sitter = sp.sitter }))
+        end
+        local function mark(optId, label)
+            local hrp = C.root()
+            if not hrp then return C.notify('No character.') end
+            local text = string.format('%.1f,%.1f,%.1f', hrp.Position.X, hrp.Position.Y, hrp.Position.Z)
+            Options[optId]:SetValue(text)
+            local ok = save()
+            local hum = C.humanoid()
+            C.log(string.format('kraken spot: %s = %s | place %s | state %s | aboveFloor %s | saved=%s', label, text, tostring(game.PlaceId), hum and tostring(hum:GetState()) or '?',
+                tostring((GPOSafe.floorY(C.toPos(hrp.Position)) and string.format('%.1f', hrp.Position.Y - GPOSafe.floorY(C.toPos(hrp.Position)))) or '?'), tostring(ok)))
+            C.notify(label .. ' marked: ' .. text .. (ok and ' (saved to ' .. KFILE .. ')' or ''))
+        end
+        ui.travel:AddInput('GAKrakenRough', { Text = 'Rough Waters starts at (x,y,z)', Default = '', Placeholder = 'x,y,z' })
+        ui.travel:AddButton({ Text = 'Mark: Rough Waters starts HERE', Func = function() mark('GAKrakenRough', 'Rough Waters start') end })
+        ui.travel:AddInput('GAKrakenSitter', { Text = 'Sitter spot, inside Rough Waters (x,y,z)', Default = '', Placeholder = 'x,y,z',
+            Tooltip = 'Mark it well inside the zone and HIGH, out of the Krakens and Megalodons reach. The height is saved too. Over water the server flags more than 15 studs over the surface (Greater Flight Strike): see the log after marking.' })
+        ui.travel:AddButton({ Text = 'Mark: sitter spot HERE (inside, high)', Func = function() mark('GAKrakenSitter', 'Sitter spot') end })
+        ui.travel:AddInput('GAKrakenTower', { Text = 'Cake tower top (x,y,z)', Default = '', Placeholder = 'x,y,z' })
+        ui.travel:AddButton({ Text = 'Mark: cake tower top HERE', Func = function() mark('GAKrakenTower', 'Cake tower top') end })
+        task.defer(function()
+            if type(readfile) == 'function' and type(isfile) == 'function' then
+                local okF, exists = pcall(isfile, KFILE)
+                if okF and exists then
+                    local okR, text = pcall(readfile, KFILE)
+                    local okJ, t = pcall(function() return HS:JSONDecode(text) end)
+                    if okR and okJ and type(t) == 'table' then
+                        for key, opt in pairs({ rough = 'GAKrakenRough', tower = 'GAKrakenTower', sitter = 'GAKrakenSitter' }) do
+                            local v = t[key]
+                            if type(v) == 'table' and tonumber(v.x) and tonumber(v.y) and tonumber(v.z) and tostring(Options[opt].Value or '') == '' then
+                                pcall(function() Options[opt]:SetValue(string.format('%.1f,%.1f,%.1f', v.x, v.y, v.z)) end)
+                            end
+                        end
+                        C.log('kraken spots loaded from ' .. KFILE)
+                    end
+                end
+            end
+        end)
+    end
 
     -- ---------- World > Events: ship and announcements ----------
     -- Record session: Events.ShipEvents.Spawn:InvokeServer("true") spawns the ship ("Caravel successfully spawned!"),
