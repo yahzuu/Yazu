@@ -962,6 +962,19 @@ function GPOSafe.embedded(pos)
     return ok and #a > 0
 end
 
+-- Nearest point (up to 40 studs) whose head sphere is not inside island geometry; nil when none. Shell order: down, up, then sideways.
+function GPOSafe.freeNear(pos)
+    local dirs = { {0,-1,0}, {0,1,0}, {1,0,0}, {-1,0,0}, {0,0,1}, {0,0,-1}, {1,0,1}, {-1,0,1}, {1,0,-1}, {-1,0,-1} }
+    for _, r in ipairs({ 3, 5, 8, 12, 18, 26, 40 }) do
+        for _, d in ipairs(dirs) do
+            local m = math.sqrt(d[1] * d[1] + d[2] * d[2] + d[3] * d[3])
+            local q = { x = pos.x + d[1] / m * r, y = pos.y + d[2] / m * r, z = pos.z + d[3] / m * r }
+            if not GPOSafe.embedded(q) then return Vector3.new(q.x, q.y, q.z) end
+        end
+    end
+    return nil
+end
+
 -- ================================================================
 --  GPOMove: move the way the game's own Geppo / Sky Walk does, so the server sees a real skill use.
 --  Source: Backpack.InputCallbacks.Geppo (tryGeppo) in the dump, and the Record session where 28 hops
@@ -1659,6 +1672,51 @@ local function buildEngine(C)
         local ok, hit = pcall(function() return workspace:Raycast(Vector3.new(p.x, p.y + 4, p.z), Vector3.new(0, -400, 0), navRay) end)
         if ok and hit then return { x = p.x, y = hit.Position.Y, z = p.z } end
         return nil
+    end
+    -- Line of sight from the character to a target point: precise raycast (not bounding boxes) that ignores characters. A hit on the target's own model counts as clear.
+    function C.sightClear(fromPos, toPos, ownModel)
+        local from = typeof(fromPos) == 'Vector3' and fromPos or C.toV3(fromPos)
+        local to = typeof(toPos) == 'Vector3' and toPos or C.toV3(toPos)
+        local d = to - from
+        if d.Magnitude < 2 then return true end
+        navRay.FilterDescendantsInstances = navFilter()
+        local ok, hit = pcall(function() return workspace:Raycast(from, d, navRay) end)
+        if not ok then return true end
+        if not hit then return true end
+        if ownModel ~= nil and hit.Instance:IsDescendantOf(ownModel) then return true end
+        local m = hit.Instance:FindFirstAncestorOfClass('Model')
+        return m ~= nil and m:FindFirstChildOfClass('Humanoid') ~= nil -- another creature in the way is not a wall
+    end
+    -- room to stand: no wall within 2 studs sideways, 3 above, floor within 13 below (rays, so hollow meshes are not mistaken for solid)
+    function C.openSpot(p)
+        navRay.FilterDescendantsInstances = navFilter()
+        local o = Vector3.new(p.x, p.y, p.z)
+        local function hits(dir, len)
+            local ok, h = pcall(function() return workspace:Raycast(o, dir * len, navRay) end)
+            return ok and h ~= nil
+        end
+        if hits(Vector3.new(0, 1, 0), 3) or hits(Vector3.new(1, 0, 0), 2) or hits(Vector3.new(-1, 0, 0), 2)
+            or hits(Vector3.new(0, 0, 1), 2) or hits(Vector3.new(0, 0, -1), 2) then return false end
+        return hits(Vector3.new(0, -1, 0), 13)
+    end
+    -- Spots around a target with a clear line to it, room to stand, nearest to the target first.
+    function C.vantagePoints(tp, ownModel, maxN)
+        local out = {}
+        local center = Vector3.new(tp.x, tp.y + 2, tp.z)
+        for _, r in ipairs({ 8, 14, 22, 32 }) do
+            for k = 0, 11 do
+                local a = k / 12 * math.pi * 2
+                for _, dy in ipairs({ 4, 9, 15 }) do
+                    local c = { x = tp.x + math.cos(a) * r, y = tp.y + dy, z = tp.z + math.sin(a) * r }
+                    if C.openSpot(c) and C.sightClear(Vector3.new(c.x, c.y + 1.5, c.z), center, ownModel) then
+                        out[#out + 1] = { pos = c, r = r }
+                        break
+                    end
+                end
+            end
+            if #out >= (maxN or 6) then break end
+        end
+        return out
     end
     -- free height above a point (studs, up to 60): the hover point must stay under the ceiling of the floor the target is on
     function C.headroom(p)
@@ -3250,6 +3308,7 @@ local function buildEngine(C)
 
     -- target = { model, hum, name }. Returns true when the target died.
     function C.fight(target, alive, o)
+        if o.sight == nil then o.sight = (o.kind == 'boss') end -- line-of-sight rule: bosses only
         local fighting = true
         local function on() return fighting and alive() end
         local function tpos()
@@ -3262,7 +3321,9 @@ local function buildEngine(C)
               local okLoop, errLoop = pcall(function()
                 while on() do
                     local tp, hrp = tpos(), C.root()
-                    if tp and hrp and C.equipWeapon(true) then
+                    if tp and hrp and C.noSight and o.sight ~= false then
+                        C.m1.last = 'no line of sight'
+                    elseif tp and hrp and C.equipWeapon(true) then
                         local here = C.toPos(hrp.Position)
                         local near = Pure.dist(tp, here) <= o.m1Range
                         local flat = math.sqrt((tp.x - here.x) ^ 2 + (tp.z - here.z) ^ 2)
@@ -3293,7 +3354,9 @@ local function buildEngine(C)
                 local okLoop, errLoop = pcall(function()
                     while on() do
                         local tp = tpos()
-                        if tp and C.equipWeapon() then
+                        if tp and C.noSight and o.sight ~= false then
+                            C.castWhy = 'no line of sight to the target'
+                        elseif tp and C.equipWeapon() then
                             aimFn = aimFn or C.makeAimFn(target, o.kind, o.nextList)
                             C.castNextSkill(tp, aimFn)
                         elseif not tp then C.castWhy = 'target has no root part' else C.castWhy = 'equipWeapon failed' end
@@ -3308,6 +3371,8 @@ local function buildEngine(C)
         local hpMark, hpAt = target.hum.Health, os.clock()
         local fightT0 = os.clock()
         local awayAt, recoverCool = nil, 0
+        local sightAt, sightBadAt, vantageCool, sightOk, lastSightLog = 0, nil, 0, true, -1e9
+        C.noSight = false
         do
             local r0 = C.rootOf(target.model)
             local p0 = r0 and C.toPos(r0.Position)
@@ -3376,6 +3441,43 @@ local function buildEngine(C)
                     tp = C.toPos(tr.Position)
                 end
             end
+            -- Line of sight (log 859abf6a: skills fired from inside / above the cave rock did no damage). Every 0.2 s: ray from the head to the
+            -- target's chest. No sight: hold fire and stop pushing through the rock; after 1.5 s look for a spot around the target with a clear line,
+            -- room to stand, and fly there with the planner. Skills and M1 stay off until sight is back.
+            if o.sight ~= false and os.clock() >= sightAt then
+                sightAt = os.clock() + 0.2
+                sightOk = C.sightClear(hrp.Position + Vector3.new(0, 1.5, 0), Vector3.new(tp.x, tp.y + 2, tp.z), target.model)
+                C.noSight = not sightOk
+                if sightOk then sightBadAt = nil else sightBadAt = sightBadAt or os.clock() end
+                if not sightOk and os.clock() - lastSightLog > 5 then
+                    lastSightLog = os.clock()
+                    C.log(string.format('no line of sight to %s (dist %.0f): holding fire', target.name, Pure.dist(C.toPos(hrp.Position), tp)))
+                end
+            end
+            if not sightOk and sightBadAt and os.clock() - sightBadAt > 1.5 and os.clock() >= vantageCool and tog('GPOSmartPath', true) then
+                vantageCool = os.clock() + 8
+                local cands = C.vantagePoints(tp, target.model, 6)
+                C.log(string.format('line of sight: %d vantage spots around %s', #cands, target.name))
+                C.setStatus('moving to see ' .. target.name)
+                C.hoverFreeUntil = os.clock() + 40
+                local still = function() return alive() and target.model.Parent ~= nil and target.hum.Health > 0 end
+                for i = 1, math.min(#cands, 3) do
+                    local c = cands[i].pos
+                    if C.planTo({ x = c.x, y = c.y, z = c.z }, still, 25) then
+                        local h2, t2 = C.root(), C.rootOf(target.model)
+                        if h2 and t2 and C.sightClear(h2.Position + Vector3.new(0, 1.5, 0), t2.Position + Vector3.new(0, 2, 0), target.model) then
+                            C.log(string.format('line of sight: clear from vantage %d (%.0f studs out)', i, cands[i].r))
+                            break
+                        end
+                    end
+                    if not still() then break end
+                end
+                C.hoverFreeUntil = 0
+                hrp, tr = C.root(), C.rootOf(target.model)
+                if not hrp or not tr then break end
+                tp = C.toPos(tr.Position)
+                sightAt = 0
+            end
             angle = angle + o.orbitSpeed * dt
             local look = tr.CFrame.LookVector
             local h = Pure.fightHeight(o.dive, os.clock() < strikeUntil, o.height, o.strike)
@@ -3393,7 +3495,10 @@ local function buildEngine(C)
             local hereP = C.toPos(hrp.Position)
             C.fightTarget, C.fightGoal, C.fightAt = target, goal, os.clock()
             local routed = false
-            if tog('GPOSmartPath', true) and os.clock() >= navCool then
+            if not sightOk and o.sight ~= false then routed = true lineBlocked = false end -- no sight: do not push through the rock, wait for the vantage search
+            if routed then
+                C.placeAt(hereP, { x = tp.x, y = hereP.y, z = tp.z }) -- hold position: no straight approach into the geometry, no falling
+            elseif tog('GPOSmartPath', true) and os.clock() >= navCool then
                 if os.clock() >= lineAt then
                     lineAt = os.clock() + 0.35
                     lineBlocked = Pure.dist(hereP, goal) > 6 and not C.lineClear(hereP, goal, 2.5)
@@ -3540,15 +3645,23 @@ local function buildEngine(C)
                 fix, bad, cool, trail = nil, 0, now + 6, {}
                 return
             end
-            local tgt = trail[math.max(1, #trail - 3)]
-            if not tgt then -- nothing known to go back to: do not guess a direction
-                C.log('UNCLIP: no clear trail to walk back along, leaving it')
-                C.unclipUntil = 0
-                fix, bad, cool = nil, 0, now + 6
-                return
+            local tgt = trail[math.max(1, #trail - 3)] or fix.free
+            if not tgt then -- nothing on the trail (we started inside the rock): nearest point that is not inside geometry
+                fix.free = GPOSafe.freeNear(C.toPos(p))
+                tgt = fix.free
+                if not tgt then
+                    C.log('UNCLIP: no clear trail and no free point within 40 studs, leaving it')
+                    C.unclipUntil = 0
+                    fix, bad, cool = nil, 0, now + 6
+                    return
+                end
+                C.log(string.format('UNCLIP: no trail, heading to the nearest free point (%.0f, %.0f, %.0f)', tgt.X, tgt.Y, tgt.Z))
             end
             local d = tgt - p
-            if d.Magnitude < 1.5 and #trail > 0 then table.remove(trail) return end
+            if d.Magnitude < 1.5 then
+                if #trail > 0 then table.remove(trail) else fix.free = nil end
+                return
+            end
             local step = math.min(d.Magnitude, 40 * math.max(dt, 1 / 120))
             if step > 1e-3 then
                 hrp.CFrame = hrp.CFrame + d.Unit * step
