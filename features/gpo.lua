@@ -2785,7 +2785,12 @@ local function buildEngine(C)
         return game:GetService('CoreGui')
     end
     local function refreshCounter()
-        if counter.text then counter.text.Text = Pure.counterText(counter.label, counter.n) end
+        -- Log 9801ab10: this threw "cannot access 'Instance' (lacking capability Plugin)" right after the Juzo kill, the error ended the job's
+        -- thread, and the flow stopped (no return trip, no webhook) until the toggle was flipped. The counter is cosmetic: never let it throw.
+        if counter.text then
+            local ok = pcall(function() counter.text.Text = Pure.counterText(counter.label, counter.n) end)
+            if not ok then counter.text = nil end
+        end
     end
     function C.showCounter(on)
         if on and not counter.gui then
@@ -2814,7 +2819,7 @@ local function buildEngine(C)
         counter.label = label or counter.label
         -- a report per boss kill; mob kills, Factory kills and raid kills are too many, Jozu reports itself
         if label and label ~= 'Mobs' and label ~= 'Factory' and label ~= 'Raid kills' and label ~= 'Jozu' and C.webhookReward then
-            C.webhookReward(tostring(label) .. ' defeated')
+            pcall(C.webhookReward, tostring(label) .. ' defeated')
         end
         refreshCounter()
     end
@@ -3549,7 +3554,7 @@ local function buildEngine(C)
                 C.fightRoom, C.fightRoomAt = roomClear, os.clock()
             end
             -- Juzo farm: hover higher over him (the ceiling cap below still applies), out of the reach of his geppo jumps and swings
-            if o.label and o.label:find('^Jozu') then h = math.max(h, optv('GAJozuHover', 30)) end
+            if o.label and o.label:find('^Jozu') then h = math.max(h, optv('GAJozuHover', 22)) end
             local hWanted = h
             h = math.min(h, math.max(3, roomClear - 4)) -- never aim into the ceiling (second floor) above the target
             if h < hWanted - 1 and os.clock() - (C.hoverCapLogAt or -1e9) > 10 then
@@ -4458,8 +4463,8 @@ local function buildFarms(C)
             Tooltip = "Juzo's poster only appears on the Impel Down board while he is alive (BountyCharacters). The farm waits at the board, takes the poster, then flies to him." })
         g:AddToggle('GAJozuDrown', { Text = 'After the kill: drown to respawn at Impel Down', Default = true,
             Tooltip = 'Needs your spawn point set at Impel Down (Robo NPC). Flies out to the drown spot and sinks; the shark executes you and the game respawns you at your spawn. If you respawn anywhere else, it flies back and stops using this.' })
-        g:AddSlider('GAJozuHover', { Text = 'Hover height over Juzo (studs)', Default = 30, Min = 10, Max = 60, Rounding = 0,
-            Tooltip = 'How far above Juzo the fight holds you. The cave ceiling still caps it (4 studs under the roof). Higher = fewer hits, but the skills need a clear line to him.' })
+        g:AddSlider('GAJozuHover', { Text = 'Hover height over Juzo (studs)', Default = 22, Min = 10, Max = 60, Rounding = 0,
+            Tooltip = 'How far above Juzo the fight holds you. Log 9801ab10: 33 to 34 studs over the floor drew Greater Flight Strike notes, 21 to 26 drew none. The cave ceiling still caps it (4 studs under the roof). Higher = fewer hits, but the skills need a clear line to him.' })
         g:AddInput('GAJozuDrownSpot', { Text = 'Drown spot (x, z)', Default = '2362, -10399', Placeholder = 'x, z',
             Tooltip = 'Open deep water near Turtleback Cove (from your recording: the splash at 2362, -5, -10399).' })
     end
@@ -4675,7 +4680,7 @@ local function buildFarms(C)
                         C.bump('Jozu')
                         juzo.lastKill, juzo.killPos, juzo.needReturn = os.clock(), target.pos, true
                         C.log('jozu: killed')
-                        if C.webhookReward then C.webhookReward('Juzo the Diamondback defeated') end
+                        if C.webhookReward then pcall(C.webhookReward, 'Juzo the Diamondback defeated') end
                     end
                 else
                     local goal, where, src = jozuLocation()
