@@ -2781,6 +2781,10 @@ local function buildEngine(C)
     function C.bump(label)
         counter.n = counter.n + 1
         counter.label = label or counter.label
+        -- a report per boss kill; mob kills, Factory kills and raid kills are too many, Jozu reports itself
+        if label and label ~= 'Mobs' and label ~= 'Factory' and label ~= 'Raid kills' and label ~= 'Jozu' and C.webhookReward then
+            C.webhookReward(tostring(label) .. ' defeated')
+        end
         refreshCounter()
     end
     function C.resetCounter() counter.n = 0 refreshCounter() end
@@ -4617,7 +4621,7 @@ local function buildFarms(C)
                         C.bump('Jozu')
                         juzo.lastKill, juzo.killPos, juzo.needReturn = os.clock(), target.pos, true
                         C.log('jozu: killed')
-                        if C.webhook then C.webhook('notes', 'Jozu: killed ' .. target.name) end
+                        if C.webhookReward then C.webhookReward('Juzo the Diamondback defeated') end
                     end
                 else
                     local goal, where, src = jozuLocation()
@@ -5124,8 +5128,10 @@ local function buildTools(C)
             if not kind then return end
             C.log('note: ' .. kind .. ' | ' .. Pure.stripTags(text) .. ' | mover=' .. GPOMove.mode() .. ' fire=' .. tostring(tog('GPOFireSkill', true)))
             local alertOn = tog('BG_WorldAlert', true)
-            if C.webhook and (kind == 'arrived' or kind == 'defeated' or kind == 'fruitdrop' or kind == 'lava' or kind == 'soulking') then
-                C.webhook('notes', Pure.stripTags(text))
+            if kind == 'fruitdrop' then
+                if C.webhookReward then C.webhookReward('Devil Fruit drop') end
+            elseif C.webhook and (kind == 'arrived' or kind == 'defeated' or kind == 'lava' or kind == 'soulking') then
+                C.webhook('world', Pure.stripTags(text)) -- off by default (spawns like Brook)
             end
             if kind == 'noclip' then
                 -- a wall is 2-3 notes thick; stopping at the very first one would leave you inside it
@@ -5141,6 +5147,17 @@ local function buildTools(C)
                     local ac = ch and tonumber(ch:GetAttribute('AntiCheatTriggers')) or 0
                     if ac >= optv('GPOACStop', 10) and not C.acStopped then
                         C.acStopped = true
+                        -- Log a492d39b: the stop switched the Juzo farm off and left you to re-toggle it. The AC counter resets on respawn, so the Juzo
+                        -- farm resets the character instead and carries on from Impel Down (the flow already handles a respawn).
+                        if Toggles.GAAutoJozu and Toggles.GAAutoJozu.Value and tog('GPOACReset', true) then
+                            C.log(string.format('AntiCheatTriggers is %d (limit %d): resetting the character instead of stopping the Juzo farm', ac, optv('GPOACStop', 10)))
+                            C.notify('AntiCheatTriggers reached ' .. ac .. ': resetting the character, the Juzo farm continues.')
+                            if C.webhook then C.webhook('raid', 'AntiCheatTriggers ' .. ac .. ': reset the character, Juzo farm continues.') end
+                            local hum0 = C.humanoid()
+                            if hum0 then hum0.Health = 0 end
+                            task.delay(8, function() C.acStopped = false end)
+                            return
+                        end
                         C.log(string.format('AntiCheatTriggers is %d (stop limit %d): stopping every farm to avoid a kick', ac, optv('GPOACStop', 10)))
                         C.notify('AntiCheatTriggers reached ' .. ac .. ': farms stopped to avoid a kick.')
                         if C.webhook then C.webhook('raid', 'Stopped every farm at AntiCheatTriggers ' .. ac .. ' to avoid a kick.') end
@@ -6571,6 +6588,8 @@ local function buildRaid(C)
         Callback = function(v) C.setNoclip(v, true) end })
     ui.moveTools:AddSlider('GPOACStop', { Text = 'Stop every farm at AntiCheatTriggers', Default = 10, Min = 4, Max = 16, Rounding = 0,
         Tooltip = 'Kicks (DisconnectLuaKick) came after 17 and after 12 Noclip Detection triggers. At this count every farm switches off.' })
+    ui.moveTools:AddToggle('GPOACReset', { Text = 'Juzo farm: reset character instead of stopping at the AC limit', Default = true,
+        Tooltip = 'At the AntiCheatTriggers limit the Juzo farm kills the character (the counter resets on respawn) and carries on from Impel Down, instead of switching off.' })
     ui.moveTools:AddSlider('GPONoclipMaxAC', { Text = 'Automatic noclip allowed below AntiCheatTriggers', Default = 6, Min = 1, Max = 16, Rounding = 0,
         Tooltip = 'The automatic noclip (pathing last resort, return after death) refuses once the character attribute AntiCheatTriggers reaches this.' })
 
@@ -6990,7 +7009,7 @@ local function buildRaid(C)
             GPOMove.velAt = 0
             C.log('raid: stage ' .. tostring(raid.stage) .. ' cleared, the slime core was destroyed' .. (finished and ' (raid complete, back outside the door)' or ''))
             if finished then raid.stage = nil end
-            if C.webhook then C.webhook('raid', 'Law raid: stage ' .. tostring(raid.stage) .. ' cleared') end
+            if C.webhookReward then C.webhookReward('Law raid: stage ' .. tostring(raid.stage) .. ' cleared') end
         elseif t:find('filled with lava', 1, true) then
             raid.coreVulnerable, raid.wasActive, raid.noteOpen, raid.between, raid.stage = false, false, false, false, nil
             raid.ignoreLava, raid.destroyedAt = true, os.clock()
@@ -7271,7 +7290,6 @@ local function buildRaid(C)
                         return (raid.pool(l, sc))
                     end })) then
                         C.bump('Raid kills')
-                        if C.webhook then C.webhook('raid', 'Law raid: killed ' .. target.name) end
                     end
                     end -- not above
                 elseif coreTime then
@@ -7362,8 +7380,11 @@ local function buildWebhook(C)
             if v ~= '' and not validUrl(v) then C.notify('That does not look like a Discord webhook URL.') end
         end })
     g:AddToggle('GPOWebhookOn', { Text = 'Send to the webhook', Default = true })
-    g:AddToggle('GPOWebhookNotes', { Text = '  ...boss, fruit drop, lava and Soul King notes', Default = true })
-    g:AddToggle('GPOWebhookRaid', { Text = '  ...Law raid events (died, returned, kills)', Default = true })
+    g:AddToggle('GPOWebhookRewards', { Text = '  ...kill and drop reports (rewards, colored by rarity)', Default = true })
+    g:AddToggle('GPOWebhookNotes', { Text = '  ...milestones (poster taken, fruit stored)', Default = true })
+    g:AddToggle('GPOWebhookRaid', { Text = '  ...Law raid and anti-cheat events', Default = true })
+    g:AddToggle('GPOWebhookWorld', { Text = '  ...world spawns (boss arrived/defeated, lava, Soul King)', Default = false,
+        Tooltip = 'Off by default: arrivals like Brook and other NPC or boss spawns are not sent.' })
 
     local req = (syn and syn.request) or http_request or request or (http and http.request)
     local queue, working = {}, false
@@ -7372,12 +7393,12 @@ local function buildWebhook(C)
         working = true
         task.spawn(function()
             while #queue > 0 do
-                local item = table.remove(queue, 1)
+                local embed = table.remove(queue, 1)
                 local url = Options.GPOWebhookURL and Options.GPOWebhookURL.Value
                 if type(req) == 'function' and validUrl(url) then
                     local ok, res = pcall(req, {
                         Url = url, Method = 'POST', Headers = { ['Content-Type'] = 'application/json' },
-                        Body = HttpService:JSONEncode({ content = item, username = 'GPO', allowed_mentions = { parse = {} } }),
+                        Body = HttpService:JSONEncode({ username = 'GPO', embeds = { embed }, allowed_mentions = { parse = {} } }),
                     })
                     local code = ok and type(res) == 'table' and (res.StatusCode or res.status_code) or nil
                     if not ok then C.log('webhook: request failed: ' .. tostring(res))
@@ -7388,18 +7409,115 @@ local function buildWebhook(C)
             working = false
         end)
     end
-    -- kind: 'notes' | 'raid' | 'test'
-    function C.webhook(kind, text)
-        if kind ~= 'test' then
-            if not Toggles.GPOWebhookOn or not Toggles.GPOWebhookOn.Value then return end
-            if kind == 'notes' and not Toggles.GPOWebhookNotes.Value then return end
-            if kind == 'raid' and not Toggles.GPOWebhookRaid.Value then return end
+
+    -- Rarity colors. Common, Uncommon, Rare and Legendary are the RarityGradient values in the game's dump (white, 3BFF1D, 1DB0FF, FFAC05);
+    -- Mythical is not in what was dumped, so its red is my own choice. Grey = nothing gained.
+    local GREY = 0x4F545C
+    local RARITY = {
+        Common = { color = 0xFFFFFF, rank = 1 }, Uncommon = { color = 0x3BFF1D, rank = 2 }, Rare = { color = 0x1DB0FF, rank = 3 },
+        Legendary = { color = 0xFFAC05, rank = 4 }, Mythical = { color = 0xE0245E, rank = 5 },
+    }
+    local function fmt(n)
+        local sgn = n < 0 and '-' or ''
+        local t = tostring(math.floor(math.abs(n) + 0.5))
+        local out = t:reverse():gsub('(%d%d%d)', '%1,'):reverse()
+        return sgn .. (out:gsub('^,', ''))
+    end
+    -- rarity of a tool: its own Rarity attribute / StringValue when it has one, else Legendary for a Devil Fruit (the game's default for the Fruit kind), else unknown
+    local function rarityOf(tool)
+        local r = tool:GetAttribute('Rarity')
+        if type(r) ~= 'string' then
+            local v = tool:FindFirstChild('Rarity')
+            r = v and v:IsA('StringValue') and v.Value or nil
         end
-        if not validUrl(Options.GPOWebhookURL and Options.GPOWebhookURL.Value) then return end
+        if r and RARITY[r] then return r end
+        if tool.Name:lower():find('fruit', 1, true) then return 'Legendary' end
+        return nil
+    end
+    local function numStat(name)
+        local v = C.stat(name)
+        return v and tonumber(v.Value) or nil
+    end
+    local function snap()
+        local sn = { char = C.character(), peli = numStat('Peli'), exp = numStat('EXP'), level = numStat('Level'), bounty = numStat('Bounty'), items = {}, rarity = {} }
+        local function scan(folder)
+            for _, t in ipairs(folder and folder:GetChildren() or {}) do
+                if t:IsA('Tool') then
+                    sn.items[t.Name] = (sn.items[t.Name] or 0) + 1
+                    sn.rarity[t.Name] = rarityOf(t)
+                end
+            end
+        end
+        scan(C.LocalPlayer:FindFirstChildOfClass('Backpack'))
+        scan(C.character())
+        return sn
+    end
+    local base
+    local function send(embed)
         if #queue >= 15 then table.remove(queue, 1) end
-        queue[#queue + 1] = tostring(text):sub(1, 1800)
+        embed.footer = { text = 'GPO' }
+        embed.timestamp = os.date('!%Y-%m-%dT%H:%M:%SZ')
+        queue[#queue + 1] = embed
         worker()
     end
+    local function enabled(kind)
+        if kind == 'test' then return true end
+        if not Toggles.GPOWebhookOn or not Toggles.GPOWebhookOn.Value then return false end
+        local gate = ({ notes = 'GPOWebhookNotes', raid = 'GPOWebhookRaid', world = 'GPOWebhookWorld', rewards = 'GPOWebhookRewards' })[kind]
+        return not gate or (Toggles[gate] and Toggles[gate].Value) or false
+    end
+    -- kind: 'notes' | 'raid' | 'world' | 'test'. Plain status lines: a grey embed.
+    function C.webhook(kind, text)
+        if not enabled(kind) or not validUrl(Options.GPOWebhookURL and Options.GPOWebhookURL.Value) then return end
+        send({ title = 'GPO', description = tostring(text):sub(1, 1800), color = kind == 'test' and 0x3BA55D or GREY })
+    end
+    -- A report: what was gained since the last report (Peli, EXP, level, bounty, tools that appeared in the backpack). Waits 3 s so the drop has landed.
+    -- Nothing gained: grey and "no rewards". Anything gained: the color of the best tool rarity, else Common (white) for currency only.
+    function C.webhookReward(title, extra)
+        if not enabled('rewards') or not validUrl(Options.GPOWebhookURL and Options.GPOWebhookURL.Value) then return end
+        base = base or snap()
+        local before = base
+        task.delay(3, function()
+            local ok, err = pcall(function()
+                local now = snap()
+                base = now
+                local fields, best, any = {}, nil, false
+                local function delta(label, a, b)
+                    if a and b and b ~= a then
+                        any = true
+                        fields[#fields + 1] = { name = label, value = '`' .. (b > a and '+' or '') .. fmt(b - a) .. '`', inline = true }
+                    end
+                end
+                delta('Peli', before.peli, now.peli)
+                delta('EXP', before.exp, now.exp)
+                delta('Bounty', before.bounty, now.bounty)
+                if before.level and now.level and now.level > before.level then
+                    any = true
+                    fields[#fields + 1] = { name = 'Level', value = '`' .. before.level .. ' -> ' .. now.level .. '`', inline = true }
+                end
+                local lines = {}
+                for name, n in pairs(now.items) do
+                    -- a respawn rebuilds the backpack: only compare tools within the same character
+                    local gained = (before.char == now.char) and (n - (before.items[name] or 0)) or 0
+                    if gained > 0 then
+                        any = true
+                        local r = now.rarity[name]
+                        if r and (not best or RARITY[r].rank > RARITY[best].rank) then best = r end
+                        lines[#lines + 1] = string.format('%s x%d%s', name, gained, r and (' [' .. r .. ']') or '')
+                    end
+                end
+                table.sort(lines)
+                if #lines > 0 then fields[#fields + 1] = { name = 'Items', value = table.concat(lines, '\n'):sub(1, 900), inline = false } end
+                for _, f in ipairs(extra or {}) do fields[#fields + 1] = f end
+                local color = GREY
+                if any then color = best and RARITY[best].color or RARITY.Common.color end
+                send({ title = tostring(title):sub(1, 200), description = any and (best and ('Best drop: ' .. best) or 'Rewards') or 'No rewards', color = color, fields = fields })
+            end)
+            if not ok then C.log('webhook: report failed: ' .. tostring(err)) end
+        end)
+    end
+    C.onCleanup(function() base = nil end)
+    task.delay(6, function() pcall(function() base = base or snap() end) end)
     g:AddButton({ Text = 'Send a test message', Func = function()
         if type(req) ~= 'function' then return C.notify('This executor has no request function (syn.request / http_request / request).') end
         if not validUrl(Options.GPOWebhookURL.Value) then return C.notify('Paste a valid Discord webhook URL first and press Enter.') end
