@@ -957,10 +957,9 @@ function GPOSafe.embedded(pos)
     local p = OverlapParams.new()
     p.FilterType = Enum.RaycastFilterType.Include
     p.FilterDescendantsInstances = { f }
+    -- head only: a torso sphere also touches the ground the character stands on (log 8274bb2d: UNCLIP fired while standing on a roof)
     local ok, a = pcall(function() return workspace:GetPartBoundsInRadius(Vector3.new(pos.x, pos.y + 1.5, pos.z), 2.0, p) end)
-    if ok and #a > 0 then return true end
-    local ok2, b = pcall(function() return workspace:GetPartBoundsInRadius(Vector3.new(pos.x, pos.y - 0.5, pos.z), 1.8, p) end)
-    return ok2 and #b > 0
+    return ok and #a > 0
 end
 
 -- ================================================================
@@ -3321,8 +3320,22 @@ local function buildEngine(C)
             local reason = C.pauseReason(o.kind)
             if reason then C.setStatus('paused: ' .. reason) task.wait(0.5) break end
             -- stall: no damage landed for 25 s (other floor, unreachable, invulnerable until something else dies): skip it for 45 s
-            if target.hum.Health < hpMark - 0.5 then hpMark, hpAt = target.hum.Health, os.clock()
+            if target.hum.Health < hpMark - 0.5 then hpMark, hpAt = target.hum.Health, os.clock() C.frozenStalls = 0
             elseif os.clock() - hpAt > 25 then
+                -- Log 8274bb2d: after a Missile Shower that never released, the character sat at one spot for 2.5 hours, every cast refused in
+                -- 0.00 s, no damage. Two stalls in a row (about 80 s) without moving 4 studs: reset the character (respawns at the set spawn).
+                local hrpS, humS = C.root(), C.humanoid()
+                if hrpS and humS and o.kind == 'boss' then
+                    local m = C.frozenMark
+                    if m and (hrpS.Position - m).Magnitude < 4 then C.frozenStalls = (C.frozenStalls or 0) + 1 else C.frozenStalls = 0 end
+                    C.frozenMark = hrpS.Position
+                    if (C.frozenStalls or 0) >= 2 then
+                        C.log(string.format('fight frozen: no damage and no movement (%.0f, %.0f, %.0f) through %d stalls, resetting the character', hrpS.Position.X, hrpS.Position.Y, hrpS.Position.Z, C.frozenStalls))
+                        C.frozenStalls, C.frozenMark = 0, nil
+                        humS.Health = 0
+                        break
+                    end
+                end
                 C.ignored[target.model] = os.clock() + 45
                 C.log(string.format('fight stalled: %s took no damage for 25 s, skipping it for 45 s', target.name))
                 break
@@ -3338,8 +3351,10 @@ local function buildEngine(C)
             do
                 local hp0 = hrp.Position
                 local flat = math.sqrt((hp0.X - tp.x) ^ 2 + (hp0.Z - tp.z) ^ 2)
-                local far = flat > math.max(40, (o.dist or 10) + 30)
-                if far then awayAt = awayAt or os.clock() else awayAt = nil end
+                local farFlat = flat > math.max(40, (o.dist or 10) + 30)
+                -- above the target through rock (log 8274bb2d: 105 studs over Juzo's cave): only counts when no damage lands
+                local far = farFlat or (hp0.Y - tp.y > 70)
+                if farFlat then awayAt = awayAt or os.clock() else awayAt = nil end
                 if os.clock() >= recoverCool and tog('GPOSmartPath', true)
                     and ((awayAt and os.clock() - awayAt > 5) or (far and os.clock() - hpAt > 10)) then
                     recoverCool = os.clock() + 10
@@ -3525,7 +3540,13 @@ local function buildEngine(C)
                 fix, bad, cool, trail = nil, 0, now + 6, {}
                 return
             end
-            local tgt = trail[math.max(1, #trail - 3)] or (p + Vector3.new(0, -8, 0)) -- no trail: straight down (ceiling clip)
+            local tgt = trail[math.max(1, #trail - 3)]
+            if not tgt then -- nothing known to go back to: do not guess a direction
+                C.log('UNCLIP: no clear trail to walk back along, leaving it')
+                C.unclipUntil = 0
+                fix, bad, cool = nil, 0, now + 6
+                return
+            end
             local d = tgt - p
             if d.Magnitude < 1.5 and #trail > 0 then table.remove(trail) return end
             local step = math.min(d.Magnitude, 40 * math.max(dt, 1 / 120))
