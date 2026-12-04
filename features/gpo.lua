@@ -2466,7 +2466,10 @@ local function buildEngine(C)
                 if hgt < 3 or hgt > maxAbove then return nil end
                 -- over open water cruise high (log a492d39b: 3 to 4 studs over the wave a shark followed at 11 studs and bit about 64 hp/s, one death):
                 -- 10 to 13 over the wave stays under the server's ">15 from floor" Greater Flight Strike line
-                local seaCost = (seaCache[k] and hgt < 9.5) and (9.5 - hgt) * 0.6 or 0
+                -- Log 19dca1d3: with 0.6 per stud the planned flight cruised 3 to 8 over the wave for 1600 studs; a shark kept 12 to 13 studs behind
+                -- (no damage at 16 and 22, about 65 hp/s at 12 to 13) and bit from 2008 hp to a grip. Each lattice node under 11 studs now costs
+                -- 2.2 per missing stud (more than the step itself), so the search climbs to the 11 to 13 band first.
+                local seaCost = (seaCache[k] and hgt < 11) and (11 - hgt) * 2.2 or 0
                 return 0.35 * math.max(0, hgt - (seaCache[k] and 13 or 8)) / 8 + (hgt > 13 and 1.5 or 0) + seaCost
             end,
             edgeFree = sweptFree,
