@@ -1782,6 +1782,10 @@ local function buildEngine(C)
                     stuck = stuck + 1
                     wps = nil
                     C.log(string.format('navigate: stuck (%d) at %.0f %.0f %.0f', stuck, here.x, here.y, here.z))
+                    if stuck >= 3 and C.noNoclipNav then
+                        C.log('navigate: stuck, and a boss fight never crosses geometry with noclip, giving up this trip')
+                        return finish(false)
+                    end
                     if stuck >= 3 and tog('GPOPathNoclip', true) and not usedNoclip then
                         if C.setNoclip(true) then
                             C.log('navigate: crossing with noclip for 5 s')
@@ -1803,6 +1807,10 @@ local function buildEngine(C)
                     if not wps then
                         -- no route (a sealed room, a second floor with no stairs the nav mesh knows): crossing is the only way,
                         -- so noclip for the time the trip needs, then re-test from wherever that leaves us
+                        if C.noNoclipNav then
+                            C.log('navigate: no route, and a boss fight never crosses geometry with noclip: giving up this trip')
+                            return finish(false)
+                        end
                         wps = { { x = goal.x, y = goal.y, z = goal.z } }
                         if tog('GPOPathNoclip', true) and not usedNoclip then
                             local dur = math.clamp(Pure.dist(here, goal) / math.max(optv('GPOSpeed', 44), 20) + 2, 4, 15)
@@ -3138,7 +3146,10 @@ local function buildEngine(C)
                         local dx, dz = hrp0.Position.X - C.fightGoal.x, hrp0.Position.Z - C.fightGoal.z
                         farFromGoal = dx * dx + dz * dz > 40 * 40
                     end
-                    if y0 and climb > 0 and name == 'Missle Shower' and not farFromGoal then
+                    -- a covered fight (cave: roof within 45 studs of the target) never climbs: the ray up from the character can find a gap in the roof
+                    local covered = C.fightAt and os.clock() - C.fightAt < 1 and (C.fightRoom or 60) < 45
+                    if covered then C.log(string.format('skill hover: roof %.0f studs over the target, no climb', C.fightRoom)) end
+                    if y0 and climb > 0 and name == 'Missle Shower' and not farFromGoal and not covered then
                         local fl = GPOSafe.floorY(C.toPos(hrp0.Position))
                         climbY = (fl or y0) + climb
                         local okRay, hit = pcall(function()
@@ -3323,6 +3334,7 @@ local function buildEngine(C)
     -- target = { model, hum, name }. Returns true when the target died.
     function C.fight(target, alive, o)
         if o.sight == nil then o.sight = (o.kind == 'boss') end -- line-of-sight rule: bosses only
+        C.noNoclipNav = (o.kind == 'boss') -- log e3d92690: the 4 to 5 s noclip crossings of navigate carried the character out through the cave roof
         local fighting = true
         local function on() return fighting and alive() end
         local function tpos()
@@ -3495,9 +3507,16 @@ local function buildEngine(C)
             angle = angle + o.orbitSpeed * dt
             local look = tr.CFrame.LookVector
             local h = Pure.fightHeight(o.dive, os.clock() < strikeUntil, o.height, o.strike)
+            -- Log e3d92690: Juzo geppo-jumps (target Y 67 to 115 over a cave floor at 36) and the fight goal followed him up through a ceiling that is only
+            -- 5 to 19 studs over the floor. Aim at where he stands on the ground: a target more than 8 studs over its floor is treated as 6 over it.
+            if o.kind == 'boss' then
+                local fT = GPOSafe.floorY(tp)
+                if fT and tp.y - fT > 8 then tp = { x = tp.x, y = fT + 6, z = tp.z } end
+            end
             if os.clock() >= roomAt then
                 roomAt = os.clock() + 0.5
                 roomClear = C.headroom(tp)
+                C.fightRoom, C.fightRoomAt = roomClear, os.clock()
             end
             local hWanted = h
             h = math.min(h, math.max(3, roomClear - 4)) -- never aim into the ceiling (second floor) above the target
@@ -3535,6 +3554,7 @@ local function buildEngine(C)
             C.setStatus((o.label or 'fighting ') .. target.name .. (pct and (' ' .. pct .. '%') or ''))
         end
         fighting = false
+        C.noNoclipNav, C.noSight = false, false
         C.log(string.format('fight end: %s killed=%s after %.1fs', target.name, tostring(killed), os.clock() - fightT0))
         return killed
     end
