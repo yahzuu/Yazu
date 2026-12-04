@@ -2351,8 +2351,11 @@ local function buildEngine(C)
         local ok, hit = pcall(function() return workspace:Raycast(Vector3.new(x, y, z), Vector3.new(0, -60, 0), navRay) end)
         local wy = GPOSafe.wave({ x = x, y = 0, z = z })
         -- the sea surface is a floor too: a seabed part 11 studs down must not let the planner sink you (log 1f868e02: it did, and you drowned)
-        if ok and hit then return (wy and wy > hit.Position.Y) and wy or hit.Position.Y end
-        if wy and y - wy < 60 then return wy end
+        if ok and hit then
+            if wy and wy > hit.Position.Y then return wy, true end
+            return hit.Position.Y, false
+        end
+        if wy and y - wy < 60 then return wy, true end
         return nil
     end
     local function sweptFree(a, b)
@@ -2368,17 +2371,24 @@ local function buildEngine(C)
     end
     local function planSearch(cur, ux, uz, horizon, maxAbove, visits, budget, goalY, weight)
         local g = { x = cur.x + ux * horizon, z = cur.z + uz * horizon, y = goalY }
-        local floorCache = {}
+        local floorCache, seaCache = {}, {}
         return Pure.astar3d({
             start = { x = cur.x, y = cur.y, z = cur.z }, goal = g, cell = 8, vcell = 6, weight = weight or 1.6, budget = budget,
             nodeCost = function(x, y, z)
                 local k = math.floor(x / 4) .. ':' .. math.floor(z / 4) .. ':' .. math.floor(y / 6)
                 local f = floorCache[k]
-                if f == nil then f = floorUnder(x, y, z) or false floorCache[k] = f end
+                if f == nil then
+                    local fy, isSea = floorUnder(x, y, z)
+                    f = fy or false
+                    floorCache[k], seaCache[k] = f, isSea
+                end
                 if not f then return nil end
                 local hgt = y - f
                 if hgt < 3 or hgt > maxAbove then return nil end
-                return 0.35 * math.max(0, hgt - 8) / 8 + (hgt > 13 and 1.5 or 0)
+                -- over open water cruise high (log a492d39b: 3 to 4 studs over the wave a shark followed at 11 studs and bit about 64 hp/s, one death):
+                -- 10 to 13 over the wave stays under the server's ">15 from floor" Greater Flight Strike line
+                local seaCost = (seaCache[k] and hgt < 9.5) and (9.5 - hgt) * 0.6 or 0
+                return 0.35 * math.max(0, hgt - (seaCache[k] and 13 or 8)) / 8 + (hgt > 13 and 1.5 or 0) + seaCost
             end,
             edgeFree = sweptFree,
             visit = function(i, j, k) return 0 end,
@@ -5060,7 +5070,7 @@ local function buildTools(C)
     ui.travel:AddSlider('GAIslandLift', { Text = 'Arrive height above point', Default = 8, Min = 2, Max = 16, Rounding = 0 })
     ui.travel:AddToggle('GAIslandSea', { Text = 'Cross open water low (island to island)', Default = true,
         Tooltip = 'Between islands: to the shore, over the sea hugging the wave surface and round other islands, then to the point. Off = the old straight glide.' })
-    ui.travel:AddSlider('GAIslandSeaLift', { Text = 'Height over the water (studs)', Default = 5, Min = 2, Max = 12, Rounding = 0,
+    ui.travel:AddSlider('GAIslandSeaLift', { Text = 'Height over the water (studs)', Default = 11, Min = 2, Max = 12, Rounding = 0,
         Tooltip = 'The server flags "Greater Flight Strike ... Distance from Floor: >15". Over water the floor is the wave surface.' })
     ui.travel:AddSlider('GAIslandSeaSpeed', { Text = 'Speed over the water (studs/s)', Default = 46, Min = 20, Max = 120, Rounding = 0 })
     ui.travel:AddButton({ Text = 'Travel', Func = function()
