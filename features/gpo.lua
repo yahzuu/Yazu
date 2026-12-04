@@ -2149,6 +2149,29 @@ local function buildEngine(C)
     -- islands whose way in/out is a specific side (user: Impel Down's moat has two ring walls; Bomi stands on the open sea side). fallback = Bomi's
     -- position from the log (humanoids line at the board: Bomi (5939, 6, -9461)), used when the NPC is not streamed in.
     C.islandExits = { { match = 'impel', npc = 'Bomi', fallback = { x = 5939, z = -9461 } } }
+    -- Turtleback Cave entrance: from the user, a Bomi NPC stands outside the cave mouth (there are two Bomis, this one and the one at Impel Down).
+    -- Found by name in workspace.NPCs, nearest to `near` and within 600 studs of it; fallback is her position from the logs
+    -- (humanoids lines: Bomi (1743, 20, -10561), logs e3d92690 / a492d39b). Returns a point 3 studs above her, or nil.
+    function C.turtlebackEntrance(near)
+        if not near then return nil end
+        local best, bd
+        local folder = C.npcFolder()
+        for _, m in ipairs(folder and folder:GetDescendants() or {}) do
+            if m:IsA('Model') and m.Name == 'Bomi' then
+                local r = C.rootOf(m)
+                if r then
+                    local p = C.toPos(r.Position)
+                    local d = math.sqrt((p.x - near.x) ^ 2 + (p.z - near.z) ^ 2)
+                    if d <= 600 and (not bd or d < bd) then best, bd = p, d end
+                end
+            end
+        end
+        if not best then
+            local fb = { x = 1743, y = 20, z = -10561 }
+            if math.sqrt((fb.x - near.x) ^ 2 + (fb.z - near.z) ^ 2) <= 600 then best = fb end
+        end
+        return best and { x = best.x, y = best.y + 3, z = best.z } or nil
+    end
     local islandCache, islandCacheAt = {}, -1e9
     function C.islandBoxes()
         if os.clock() - islandCacheAt < 30 and #islandCache > 0 then return islandCache end
@@ -3458,6 +3481,13 @@ local function buildEngine(C)
                     if not okP and still() and (C.root() and C.root().Position.Y - (GPOSafe.floorY(C.toPos(C.root().Position)) or 0) <= 20) then
                         okP = C.navigate(goalR, still, 25)
                     end
+                    if not okP and still() then -- go round by the cave mouth (the Bomi NPC outside it), then in from there
+                        local ent = C.turtlebackEntrance(tp)
+                        if ent then
+                            C.log(string.format('fight recover: no direct way, going in by the cave mouth at (%.0f, %.0f, %.0f)', ent.x, ent.y, ent.z))
+                            if C.planTo(ent, still, 60) and still() then okP = C.planTo(goalR, still, 60) end
+                        end
+                    end
                     C.hoverFreeUntil = 0
                     awayAt = nil
                     if okP then hpAt = os.clock() - 8 end
@@ -3518,6 +3548,8 @@ local function buildEngine(C)
                 roomClear = C.headroom(tp)
                 C.fightRoom, C.fightRoomAt = roomClear, os.clock()
             end
+            -- Juzo farm: hover higher over him (the ceiling cap below still applies), out of the reach of his geppo jumps and swings
+            if o.label and o.label:find('^Jozu') then h = math.max(h, optv('GAJozuHover', 30)) end
             local hWanted = h
             h = math.min(h, math.max(3, roomClear - 4)) -- never aim into the ceiling (second floor) above the target
             if h < hWanted - 1 and os.clock() - (C.hoverCapLogAt or -1e9) > 10 then
@@ -4426,6 +4458,8 @@ local function buildFarms(C)
             Tooltip = "Juzo's poster only appears on the Impel Down board while he is alive (BountyCharacters). The farm waits at the board, takes the poster, then flies to him." })
         g:AddToggle('GAJozuDrown', { Text = 'After the kill: drown to respawn at Impel Down', Default = true,
             Tooltip = 'Needs your spawn point set at Impel Down (Robo NPC). Flies out to the drown spot and sinks; the shark executes you and the game respawns you at your spawn. If you respawn anywhere else, it flies back and stops using this.' })
+        g:AddSlider('GAJozuHover', { Text = 'Hover height over Juzo (studs)', Default = 30, Min = 10, Max = 60, Rounding = 0,
+            Tooltip = 'How far above Juzo the fight holds you. The cave ceiling still caps it (4 studs under the roof). Higher = fewer hits, but the skills need a clear line to him.' })
         g:AddInput('GAJozuDrownSpot', { Text = 'Drown spot (x, z)', Default = '2362, -10399', Placeholder = 'x, z',
             Tooltip = 'Open deep water near Turtleback Cove (from your recording: the splash at 2362, -5, -10399).' })
     end
@@ -4647,6 +4681,12 @@ local function buildFarms(C)
                     local goal, where, src = jozuLocation()
                     local spot = waitSpot()
                     local dest = spot or goal
+                    -- Turtleback: arrive at the cave mouth (the Bomi NPC outside it, from the user) instead of on the rock above the cave
+                    local tdest = dest
+                    if not spot and dest then
+                        local ent = C.turtlebackEntrance(dest)
+                        if ent then tdest = ent end
+                    end
                     local hrp = C.root()
                     local home, board = homePoint()
                     local homeMode = tog('GAJozuHome', true)
@@ -4703,7 +4743,7 @@ local function buildFarms(C)
                         if alive() then
                             setStatus('Jozu: Juzo is alive, flying to him')
                             if not juzo.locLogged then juzo.locLogged = true C.log(string.format('jozu: waiting place %s from %s', where or 'wait spot', src or 'wait spot')) end
-                            if not C.travelTo(dest, alive, 900, 'Jozu: ' .. (where or 'wait spot')) and alive() then
+                            if not C.travelTo(tdest, alive, 900, 'Jozu: ' .. (where or 'wait spot')) and alive() then
                                 failedTrips = failedTrips + 1
                                 C.log(string.format('jozu: the trip failed (%d), waiting up to 10 s (not after a respawn) before trying again from where I stand', failedTrips))
                                 failWait(alive, charAtStart, 10)
@@ -4711,10 +4751,10 @@ local function buildFarms(C)
                                 failedTrips = 0
                             end
                         end
-                    elseif Pure.flatDist(here, dest) > 150 then
+                    elseif Pure.flatDist(here, tdest) > 150 then
                         if not juzo.locLogged then juzo.locLogged = true C.log(string.format('jozu: waiting place %s from %s', where or 'wait spot', src or 'wait spot')) end
                         setStatus('Jozu: travelling to ' .. (where or 'the wait spot'))
-                        if not C.travelTo(dest, alive, 900, 'Jozu: ' .. (where or 'wait spot')) and alive() then
+                        if not C.travelTo(tdest, alive, 900, 'Jozu: ' .. (where or 'wait spot')) and alive() then
                             C.log('jozu: the trip failed, waiting up to 10 s (not after a respawn) before trying again from where I stand')
                             failWait(alive, charAtStart, 10)
                         end
