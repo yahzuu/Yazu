@@ -23,7 +23,7 @@ local State    = load('core/state.lua')
 local RunService       = Services.RunService
 local UserInputService = Services.UserInputService
 
-local Window = Library:CreateWindow({ Title = 'Yazu 0.01281 ', Center = true, AutoShow = true })
+local Window = Library:CreateWindow({ Title = 'Yazu 0.0129 ', Center = true, AutoShow = true })
 
 UserInputService.MouseIcon = ''
 RunService.RenderStepped:Connect(function()
@@ -226,4 +226,4 @@ task.delay(1.5, function()
 end)
 -- <<< autoload gate
 
-print("version0.01281")
+print("version0.0129")
