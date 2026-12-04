@@ -514,7 +514,7 @@ return function(State, Tabs, Services, Library)
     G:AddInput('GRNote', { Text = 'Note', Default = '', Placeholder = 'what you are about to do' })
     G:AddButton({ Text = 'Mark moment', Func = function()
         if not rec.on then return notify('Start recording first.') end
-        write('mark', { note = clean(Options.GRNote.Value or '') })
+        write('mark', { note = clean(Options.GRNote.Value or ''), pos = pos(LocalPlayer.Character) })
         notify('marked')
     end })
     G:AddButton({ Text = 'Snapshot now', Func = function() if rec.on then snapshot(true) end end })
