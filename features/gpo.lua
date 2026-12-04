@@ -2067,6 +2067,9 @@ local function buildEngine(C)
         C.onCleanup(function() C.trip = nil if gui then pcall(function() gui:Destroy() end) end end)
     end
 
+    -- islands whose way in/out is a specific side (user: Impel Down's moat has two ring walls; Bomi stands on the open sea side). fallback = Bomi's
+    -- position from the log (humanoids line at the board: Bomi (5939, 6, -9461)), used when the NPC is not streamed in.
+    C.islandExits = { { match = 'impel', npc = 'Bomi', fallback = { x = 5939, z = -9461 } } }
     local islandCache, islandCacheAt = {}, -1e9
     function C.islandBoxes()
         if os.clock() - islandCacheAt < 30 and #islandCache > 0 then return islandCache end
@@ -2521,18 +2524,56 @@ local function buildEngine(C)
         local here = C.toPos(hrp.Position)
         label = label or 'Travel'
         -- Islands you start on or fly to are not obstacles (their boxes are only footprints): only the OTHER islands in the way are routed round.
+        -- Exception, from the user: Impel Down has a moat with two big ring walls and the way out/in that is open sea is on Bomi's side (Bomi is
+        -- an NPC next to the board; Robo is the same spot but further in). Leaving or entering such an island goes through an "open sea" waypoint
+        -- just beyond Bomi, and the island box is then an obstacle for the rest of the route (log 1990f57e: the straight line went into the moat).
         local boxes, others = C.islandBoxes(), {}
+        local function inBox(b, p, m) return math.abs(p.x - b.x) <= b.hx + m and math.abs(p.z - b.z) <= b.hz + m end
+        local startBox, endBox
         for _, b in ipairs(boxes) do
-            local function inside(p) return math.abs(p.x - b.x) <= b.hx + 30 and math.abs(p.z - b.z) <= b.hz + 30 end
-            if not inside(here) and not inside(goal) then others[#others + 1] = b end
+            if inBox(b, here, 30) and (not startBox or b.hx * b.hz < startBox.hx * startBox.hz) then startBox = b end
+            if inBox(b, goal, 30) and (not endBox or b.hx * b.hz < endBox.hx * endBox.hz) then endBox = b end
+            if not inBox(b, here, 30) and not inBox(b, goal, 30) then others[#others + 1] = b end
         end
+        local function exitWaypoint(box)
+            local lname = box.name:lower()
+            for _, r in ipairs(C.islandExits) do
+                if lname:find(r.match, 1, true) then
+                    local npcs = workspace:FindFirstChild('NPCs')
+                    local m = npcs and npcs:FindFirstChild(r.npc)
+                    local rp = m and C.rootOf(m)
+                    local np = rp and C.toPos(rp.Position) or r.fallback
+                    local ox, oz = np.x - box.x, np.z - box.z
+                    local ol = math.sqrt(ox * ox + oz * oz)
+                    if ol < 1 then ox, oz, ol = 0, 1, 1 end
+                    ox, oz = ox / ol, oz / ol
+                    for t = 60, 3600, 60 do
+                        local q = { x = np.x + ox * t, z = np.z + oz * t }
+                        if not inBox(box, q, 100) then
+                            return q, r.npc
+                        end
+                    end
+                end
+            end
+            return nil
+        end
+        local wStart, wEnd, nStart, nEnd
+        if startBox and startBox ~= endBox then wStart, nStart = exitWaypoint(startBox) end
+        if endBox and startBox ~= endBox then wEnd, nEnd = exitWaypoint(endBox) end
+        local blockers = {}
+        for _, b in ipairs(others) do blockers[#blockers + 1] = b end
+        if wStart then blockers[#blockers + 1] = startBox end
+        if wEnd then blockers[#blockers + 1] = endBox end
         local pts, kinds = {}, {}
-        local route = Pure.flatDist(here, goal) > 400 and tog('GAIslandSea', true) and Pure.seaRoute(others, here, goal, 40) or nil
+        if wStart then pts[#pts + 1] = wStart kinds[#kinds + 1] = 'out to open sea past ' .. nStart C.log(string.format('travel %s: leaving %s (box centre %.0f, %.0f, half sizes %.0f x %.0f) through the open sea past %s: waypoint (%.0f, %.0f)', label, startBox.name, startBox.x, startBox.z, startBox.hx, startBox.hz, nStart, wStart.x, wStart.z)) end
+        local A, B = wStart or here, wEnd or goal
+        local route = Pure.flatDist(A, B) > 400 and tog('GAIslandSea', true) and Pure.seaRoute(blockers, A, B, 90) or nil
         if route and #route.sea > 2 then
             for i = 2, #route.sea - 1 do pts[#pts + 1] = route.sea[i] kinds[#kinds + 1] = 'round an island' end
             C.log(string.format('travel %s: straight line blocked by %d island(s), %d waypoint(s) round them', label, #route.sea - 2, #route.sea - 2))
         end
-        pts[#pts + 1] = { x = goal.x, z = goal.z }
+        if wEnd then pts[#pts + 1] = wEnd kinds[#kinds + 1] = 'open sea in front of ' .. endBox.name C.log(string.format('travel %s: entering %s from the open sea past %s: waypoint (%.0f, %.0f)', label, endBox.name, nEnd, wEnd.x, wEnd.z)) end
+        pts[#pts + 1] = { x = goal.x, y = nil, z = goal.z }
         kinds[#kinds + 1] = 'to the point'
         C.tripStart(label, pts)
         local ok = true
