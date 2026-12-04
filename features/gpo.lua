@@ -2220,6 +2220,59 @@ local function buildEngine(C)
         end
         return best and { x = best.x, y = best.y + 3, z = best.z } or nil
     end
+    -- Water depth at (x, z): wave surface minus the first Islands/Ships part below it (rays ignore the water). math.huge: nothing within 440 studs
+    -- down. Negative or small: land or shallows. nil: no wave height or no solid folders to ask.
+    function C.waterDepth(x, z)
+        local wy = GPOSafe.wave({ x = x, y = 0, z = z })
+        if not wy then return nil end
+        local inc = solidFolders()
+        if #inc == 0 then return nil end
+        local rp = RaycastParams.new()
+        rp.FilterType = Enum.RaycastFilterType.Include
+        rp.FilterDescendantsInstances = inc
+        pcall(function() rp.IgnoreWater = true end)
+        local okR, hit = pcall(function() return workspace:Raycast(Vector3.new(x, wy + 40, z), Vector3.new(0, -480, 0), rp) end)
+        if not okR then return nil end
+        if not hit then return math.huge end
+        return wy - hit.Position.Y
+    end
+    -- Open deep water around `origin`: rings of 24 directions from 40 to 320 studs, nearest first. A spot counts when it and four points 15 studs
+    -- round it are at least minDepth deep and it is 30 studs clear of every island footprint. Returns up to 3 spots at least 60 studs apart.
+    function C.deepWaterNear(origin, minDepth, alive)
+        local boxes = C.islandBoxes()
+        local function nearIsland(x, z)
+            for _, b in ipairs(boxes) do
+                if math.abs(x - b.x) < b.hx + 30 and math.abs(z - b.z) < b.hz + 30 then return true end
+            end
+            return false
+        end
+        local out, n = {}, 0
+        for _, r in ipairs({ 40, 70, 100, 140, 180, 230, 280, 320 }) do
+            for i = 0, 23 do
+                if alive and not alive() then return out end
+                local a = i * math.pi / 12
+                local x, z = origin.x + math.cos(a) * r, origin.z + math.sin(a) * r
+                n = n + 1
+                if n % 40 == 0 then task.wait() end
+                if not nearIsland(x, z) then
+                    local ok = true
+                    for _, d in ipairs({ { 0, 0 }, { 15, 0 }, { -15, 0 }, { 0, 15 }, { 0, -15 } }) do
+                        local dep = C.waterDepth(x + d[1], z + d[2])
+                        if not dep or dep < minDepth then ok = false break end
+                    end
+                    if ok then
+                        local apart = true
+                        for _, o in ipairs(out) do
+                            if math.sqrt((o.x - x) ^ 2 + (o.z - z) ^ 2) < 60 then apart = false end
+                        end
+                        if apart then out[#out + 1] = { x = x, z = z, r = r } end
+                        if #out >= 3 then return out end
+                    end
+                end
+            end
+        end
+        return out
+    end
     local islandCache, islandCacheAt = {}, -1e9
     function C.islandBoxes()
         if os.clock() - islandCacheAt < 30 and #islandCache > 0 then return islandCache end
@@ -4960,6 +5013,10 @@ local function buildFarms(C)
             Tooltip = 'Cast when he guards mode only: how long the Pulsar charges for a guard break (the game allows up to 10 s). Log 052c542f: his guard (Blocking) lasted 4 to 6 s, so the cast has to land within about 2 s of seeing it. Longer charges outlast the guard.' })
         g:AddSlider('GAJozuPulsarHover', { Text = 'Hover during the Pulsar (studs)', Default = 13, Min = 2, Max = 18, Rounding = 0,
             Tooltip = 'Hover height over Juzo only while the Pulsar charges and fires, so the beam (48 studs long, 6 to 9 wide) lines up with him. The normal hover applies the rest of the time.' })
+        g:AddToggle('GAJozuDrownAuto', { Text = 'Drown in deep water next to Bomi (auto)', Default = true,
+            Tooltip = 'After the kill, scans rings around the Bomi NPC at the cave mouth (40 to 320 studs) for open water at least the depth below, flies to the nearest such spot, checks the depth again on arrival, and lets go there. Off, or nothing found: the spot below is used.' })
+        g:AddSlider('GAJozuDrownDepth', { Text = 'Drown spot: least water depth (studs)', Default = 40, Min = 15, Max = 120, Rounding = 0,
+            Tooltip = 'Depth from the wave surface down to the first seabed part (or none within 440 studs). Shallow water near an island is skipped.' })
         g:AddInput('GAJozuDrownSpot', { Text = 'Drown spot (x, z)', Default = '2362, -10399', Placeholder = 'x, z',
             Tooltip = 'Open deep water near Turtleback Cove (from your recording: the splash at 2362, -5, -10399).' })
     end
@@ -5118,12 +5175,42 @@ local function buildFarms(C)
     end
     -- sink at sea so the shark executes you and the game respawns you at your spawn point (devil fruit users cannot swim)
     local function drownToSpawn(alive)
-        local x, z = tostring(Options.GAJozuDrownSpot.Value or ''):match('^%s*(-?[%d%.]+)%s*,%s*(-?[%d%.]+)%s*$')
-        x, z = tonumber(x), tonumber(z)
-        if not x then C.log('jozu: the drown spot is not written "x, z"') return false end
-        local wy = GPOSafe.wave({ x = x, y = 0, z = z }) or 0
+        local x, z
         setStatus('Jozu: flying out to deep water to drown and respawn at the spawn point')
-        if not C.travelTo({ x = x, y = wy + 3, z = z }, alive, 300, 'Jozu: drown spot') or not alive() then return false end
+        -- auto: deep open water next to Bomi (checked twice: when picked and again on arrival, before letting go)
+        if tog('GAJozuDrownAuto', true) then
+            local bomi = C.turtlebackEntrance(jozuLocation())
+            local minDepth = optv('GAJozuDrownDepth', 40)
+            if not bomi then
+                C.log('jozu: drown auto: Bomi not found, using the written spot')
+            else
+                setStatus('Jozu: looking for deep water next to Bomi')
+                local cands = C.deepWaterNear(bomi, minDepth, alive)
+                C.log(string.format('jozu: drown auto: %d deep spot(s) (>= %d studs) near Bomi%s', #cands, minDepth, #cands > 0 and string.format(', nearest (%.0f, %.0f) %.0f studs out', cands[1].x, cands[1].z, cands[1].r) or ''))
+                for i, c in ipairs(cands) do
+                    if not alive() then return false end
+                    local wyc = GPOSafe.wave({ x = c.x, y = 0, z = c.z }) or 0
+                    setStatus('Jozu: flying out to deep water to drown and respawn at the spawn point')
+                    if C.travelTo({ x = c.x, y = wyc + 3, z = c.z }, alive, 300, 'Jozu: drown spot ' .. i) and alive() then
+                        local h = C.root()
+                        local dep = h and C.waterDepth(h.Position.X, h.Position.Z)
+                        if dep and dep >= minDepth then
+                            x, z = c.x, c.z
+                            C.log(string.format('jozu: drown auto: depth under me %s studs, deep enough', dep == math.huge and '440+' or string.format('%.0f', dep)))
+                            break
+                        end
+                        C.log(string.format('jozu: drown auto: spot %d is only %s studs deep on arrival, trying the next', i, dep and string.format('%.0f', dep) or '?'))
+                    end
+                end
+            end
+        end
+        if not x then
+            x, z = tostring(Options.GAJozuDrownSpot.Value or ''):match('^%s*(-?[%d%.]+)%s*,%s*(-?[%d%.]+)%s*$')
+            x, z = tonumber(x), tonumber(z)
+            if not x then C.log('jozu: the drown spot is not written "x, z"') return false end
+            local wy = GPOSafe.wave({ x = x, y = 0, z = z }) or 0
+            if not C.travelTo({ x = x, y = wy + 3, z = z }, alive, 300, 'Jozu: drown spot') or not alive() then return false end
+        end
         local startChar, t0 = C.character(), os.clock()
         C.drowning = true
         C.log(string.format('jozu: at the drown spot (%.0f, %.0f), letting go', x, z))
