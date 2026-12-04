@@ -3374,7 +3374,7 @@ local function buildEngine(C)
             end
             return false
         end
-        local lowH = optv('GAJozuPulsarHover', 4)
+        local lowH = optv('GAJozuPulsarHover', 13)
         C.pulsarHoverUntil = now + 2
         local t0 = os.clock()
         while on() and os.clock() - t0 < 0.6 do
@@ -3919,7 +3919,7 @@ local function buildEngine(C)
             -- Strike notes in 55 s and a kick with Juzo at 8%. After a note, or while fires are paused, hold low instead.
             if o.kind == 'boss' and (os.clock() - (C.flightNoteAt or -1e9) < 30 or GPOMove.stamLocked) then h = math.min(h, 10) end
             -- the guard-break Pulsar is the one cast that wants a low hover (the beam is 48 long, 6 to 9 wide): only while it charges and fires
-            if os.clock() < (C.pulsarHoverUntil or 0) then h = math.min(h, optv('GAJozuPulsarHover', 4)) end
+            if os.clock() < (C.pulsarHoverUntil or 0) then h = math.min(h, optv('GAJozuPulsarHover', 13)) end
             local hWanted = h
             h = math.min(h, math.max(3, roomClear - 4)) -- never aim into the ceiling (second floor) above the target
             if h < hWanted - 1 and os.clock() - (C.hoverCapLogAt or -1e9) > 10 then
@@ -4861,7 +4861,7 @@ local function buildFarms(C)
             Tooltip = 'Charge, release on guard: if he has not guarded after this long, the Pulsar is released anyway (it is a hit, and the hold cannot hang).' })
         g:AddSlider('GAJozuPulsarHold', { Text = 'Guard-break Pulsar charge (s)', Default = 1.0, Min = 0.5, Max = 10, Rounding = 1,
             Tooltip = 'Cast when he guards mode only: how long the Pulsar charges for a guard break (the game allows up to 10 s). Log 052c542f: his guard (Blocking) lasted 4 to 6 s, so the cast has to land within about 2 s of seeing it. Longer charges outlast the guard.' })
-        g:AddSlider('GAJozuPulsarHover', { Text = 'Hover during the Pulsar (studs)', Default = 4, Min = 2, Max = 12, Rounding = 0,
+        g:AddSlider('GAJozuPulsarHover', { Text = 'Hover during the Pulsar (studs)', Default = 13, Min = 2, Max = 18, Rounding = 0,
             Tooltip = 'Hover height over Juzo only while the Pulsar charges and fires, so the beam (48 studs long, 6 to 9 wide) lines up with him. The normal hover applies the rest of the time.' })
         g:AddInput('GAJozuDrownSpot', { Text = 'Drown spot (x, z)', Default = '2362, -10399', Placeholder = 'x, z',
             Tooltip = 'Open deep water near Turtleback Cove (from your recording: the splash at 2362, -5, -10399).' })
