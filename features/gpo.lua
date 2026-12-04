@@ -418,13 +418,15 @@ end
 -- Mirrors Backpack.InputCallbacks.Buso.PC_Activate:
 -- needs a Tool out, BusoMastery > 0, BusoBar >= 10% of max, not already on,
 -- the game's own 2 s gate, and _G.canuse when we can read it.
--- s = { tool, active, mastery, bar, maxBar, now, last, cooldown, canuse }
+-- s = { tool, active, mastery, bar, maxBar, now, last, cooldown, canuse, minFrac }
+-- minFrac is the bar fraction needed: 0.1 is the game's own rule (default); 0.98 waits for a full bar (the bar value can stop a hair under MaxValue).
 function Pure.shouldBuso(s)
     if s.active then return false, 'already on' end
     if not s.tool then return false, 'no tool out' end
     if (tonumber(s.mastery) or 0) <= 0 then return false, 'no buso mastery' end
     local maxBar = tonumber(s.maxBar) or 0
-    if maxBar <= 0 or (tonumber(s.bar) or 0) < maxBar * 0.1 then return false, 'bar under 10%' end
+    local need = tonumber(s.minFrac) or 0.1
+    if maxBar <= 0 or (tonumber(s.bar) or 0) < maxBar * need then return false, string.format('bar under %d%%', math.floor(need * 100 + 0.5)) end
     if s.canuse == false then return false, 'game says busy' end
     if s.last and s.now - s.last < math.max(2.1, s.cooldown or 0) then return false, 'cooldown' end
     return true, 'ready'
@@ -5769,6 +5771,7 @@ local function buildVisuals(C)
             maxBar = barMax(bar),
             canuse = gameCanUse(),
             now = os.clock(), last = lastBuso, cooldown = opt('BG_BusoCooldown', 3),
+            minFrac = on('BG_BusoFull') and 0.98 or 0.1,
         })
         if ok then
             lastBuso = os.clock()
@@ -5989,6 +5992,8 @@ local function buildVisuals(C)
     local MiscG = C.ui.misc
     MiscG:AddDivider()
     MiscG:AddToggle('BG_AutoBuso', { Text = 'Auto Buso Haki', Default = true })
+    MiscG:AddToggle('BG_BusoFull', { Text = 'Wait for a full Buso bar first', Default = true,
+        Tooltip = 'Activates Buso only once the bar is full (98% or more) so the mastery gain is not cut short. Off = the game\'s own rule, 10% of the bar.' })
     MiscG:AddSlider('BG_BusoCooldown', { Text = 'Retry Every (s)', Default = 3, Min = 2, Max = 15, Rounding = 1 })
     if not HakiRemote then MiscG:AddLabel('!! Events.Haki not found: auto Buso off', true) end
     C.toggleIds[#C.toggleIds + 1] = 'BG_AutoBuso'
