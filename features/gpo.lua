@@ -3677,6 +3677,14 @@ local function buildEngine(C)
                                 if old[k] ~= v then
                                     note(string.format('%s attribute %s = %s', inst.Name, tostring(k), tostring(v)))
                                     if KNOWN_HOLD[k] and v then addMove(KNOWN_HOLD[k], now) lastMove = { key = KNOWN_HOLD[k], t = now } end
+                                    if k == 'PossibleDrops' and type(v) == 'string' then
+                                        pcall(function()
+                                            local t = game:GetService('HttpService'):JSONDecode(v)
+                                            for item, d in pairs(t) do
+                                                if type(d) == 'table' and tonumber(d.Rate) and tonumber(d.MaxRate) then C.dropOdds[item] = { rate = tonumber(d.Rate), max = tonumber(d.MaxRate) } end
+                                            end
+                                        end)
+                                    end
                                 end
                             end
                             for k in pairs(old) do if a[k] == nil then note(string.format('%s attribute %s removed', inst.Name, tostring(k))) end end
@@ -4920,10 +4928,25 @@ local function buildFarms(C)
         g:AddButton({ Text = 'Save my position as the retreat spot', Func = function()
             local hrp = C.root()
             if hrp then
-                Options.GAJozuSafeSpot:SetValue(string.format('%.1f,%.1f,%.1f', hrp.Position.X, hrp.Position.Y, hrp.Position.Z))
-                C.notify('Retreat spot saved.')
+                local text = string.format('%.1f,%.1f,%.1f', hrp.Position.X, hrp.Position.Y, hrp.Position.Z)
+                Options.GAJozuSafeSpot:SetValue(text)
+                -- its own file, like the webhook: a config only keeps it when you save the config
+                local okW = type(writefile) == 'function' and pcall(writefile, 'GPO_jozu_retreat_spot.txt', text)
+                C.notify(okW and 'Retreat spot saved (also to GPO_jozu_retreat_spot.txt).' or 'Retreat spot set for this session (no writefile here).')
             end
         end })
+        task.defer(function()
+            if type(readfile) == 'function' and type(isfile) == 'function' then
+                local okF, exists = pcall(isfile, 'GPO_jozu_retreat_spot.txt')
+                if okF and exists then
+                    local okR, text = pcall(readfile, 'GPO_jozu_retreat_spot.txt')
+                    if okR and type(text) == 'string' and text:match('%d') and tostring(Options.GAJozuSafeSpot.Value or '') == '' then
+                        pcall(function() Options.GAJozuSafeSpot:SetValue(text:match('^%s*(.-)%s*$')) end)
+                        C.log('jozu: retreat spot loaded from GPO_jozu_retreat_spot.txt: ' .. text)
+                    end
+                end
+            end
+        end)
         g:AddSlider('GAJozuResumeHP', { Text = 'Resume the fight at HP %', Default = 75, Min = 50, Max = 100, Rounding = 0,
             Tooltip = 'After a low-HP retreat the farm heals at the cave mouth (Self Repair) and goes back at this HP. Juzo regenerates while you are away, so lower = faster return.' })
         g:AddDropdown('GAJozuPulsarMode', { Text = 'Laser Pulsar vs his guard', Values = { 'Charge, release on guard', 'Cast when he guards', 'Missile Shower only' }, Default = 3,
@@ -8043,8 +8066,33 @@ local function buildWebhook(C)
         local v = C.stat(name)
         return v and tonumber(v.Value) or nil
     end
+    -- Armor, helmets, chests and the like are not Tools: they go to ReplicatedStorage["Stats"..Name].Inventory.Inventory, a StringValue holding JSON
+    -- { "Item name": count } (seen in the dump: InventorySnapshotManager decodes it). The backpack-only report never saw them.
+    local function readInv()
+        local st = C.statsFolder and C.statsFolder()
+        local inv = st and st:FindFirstChild('Inventory')
+        local v = inv and inv:FindFirstChild('Inventory')
+        if not v or not v:IsA('StringValue') then return nil, nil end
+        local okJ, t = pcall(function() return HttpService:JSONDecode(v.Value) end)
+        return (okJ and type(t) == 'table') and t or nil, v
+    end
+    -- Juzo's PossibleDrops attribute ({"Item":{"Rate":10,"MaxRate":100}}), collected by the fight watcher: the game's own odds for a drop
+    C.dropOdds = C.dropOdds or {}
+    -- Rarity guess for an item with no Rarity of its own: from its odds when known (my rule: under 0.5% Mythical, under 5% Legendary, under 15% Rare,
+    -- else Uncommon), else from a word in its name.
+    local function guessRarity(name)
+        local o = C.dropOdds[name]
+        if o and o.max and o.max > 0 and o.rate then
+            local f = o.rate / o.max
+            if f < 0.005 then return 'Mythical' elseif f < 0.05 then return 'Legendary' elseif f < 0.15 then return 'Rare' else return 'Uncommon' end
+        end
+        for r in pairs(RARITY) do
+            if name:find(r, 1, true) then return r end
+        end
+        return nil
+    end
     local function snap()
-        local sn = { char = C.character(), peli = numStat('Peli'), exp = numStat('EXP'), level = numStat('Level'), bounty = numStat('Bounty'), items = {}, rarity = {} }
+        local sn = { char = C.character(), peli = numStat('Peli'), exp = numStat('EXP'), level = numStat('Level'), bounty = numStat('Bounty'), items = {}, rarity = {}, inv = (readInv()) }
         local function scan(folder)
             for _, t in ipairs(folder and folder:GetChildren() or {}) do
                 if t:IsA('Tool') then
@@ -8086,11 +8134,12 @@ local function buildWebhook(C)
     -- session figures for the report: kills of the fought target, fight times, damage, the best rarity dropped, earnings since the script started
     local session = { t0 = os.clock(), kills = 0, secs = 0, fastest = nil, dmg = 0, hits = 0, best = nil, bestName = nil }
     -- fight (optional): C.lastFight { secs, dmg, hits, big, killed } adds fight time and damage taken, and counts the kill in the session line.
-    function C.webhookReward(title, extra, fight)
+    -- onlyIfGain: send nothing unless an item arrived (used by the inventory watcher, so it never repeats a report that already showed the item)
+    function C.webhookReward(title, extra, fight, onlyIfGain)
         if not enabled('rewards') or not validUrl(Options.GPOWebhookURL and Options.GPOWebhookURL.Value) then return end
         base = base or snap()
         local before = base
-        task.delay(3, function()
+        task.delay(onlyIfGain and 1 or 5, function()
             local ok, err = pcall(function()
                 local now = snap()
                 base = now
@@ -8123,6 +8172,22 @@ local function buildWebhook(C)
                         lines[#lines + 1] = string.format('%s x%d%s', name, gained, r and (' [' .. r .. ']') or '')
                     end
                 end
+                local gotItem = #lines > 0
+                -- Inventory items (not Tools): count gained since the last report
+                if before.inv and now.inv then
+                    for name, n in pairs(now.inv) do
+                        local gained = (tonumber(n) or 0) - (tonumber(before.inv[name]) or 0)
+                        if gained > 0 then
+                            any, gotItem = true, true
+                            local r = guessRarity(name)
+                            if r and (not best or RARITY[r].rank > RARITY[best].rank) then best = r end
+                            local o = C.dropOdds[name]
+                            lines[#lines + 1] = string.format('%s x%d%s%s', name, gained, r and (' [' .. r .. ']') or '',
+                                o and string.format(' (drop odds %s/%s = %s%%)', tostring(o.rate), tostring(o.max), tostring(math.floor(o.rate / o.max * 10000 + 0.5) / 100)) or '')
+                        end
+                    end
+                end
+                if onlyIfGain and not gotItem then return end
                 table.sort(lines)
                 if #lines > 0 then fields[#fields + 1] = { name = 'Items', value = table.concat(lines, '\n'):sub(1, 900), inline = false } end
                 for _, f in ipairs(extra or {}) do fields[#fields + 1] = f end
@@ -8161,6 +8226,26 @@ local function buildWebhook(C)
         end)
     end
     C.onCleanup(function() base, sessionBase = nil, nil end)
+    -- Inventory watcher: any change of the Inventory JSON sends a report 5 s later if an item arrived that no report has shown yet
+    task.spawn(function()
+        local v
+        for _ = 1, 40 do
+            local _, vv = readInv()
+            if vv then v = vv break end
+            task.wait(1)
+        end
+        if not v then C.log('webhook: Inventory.Inventory not found, inventory drops will not be reported') return end
+        local pending = false
+        C.conns[#C.conns + 1] = v:GetPropertyChangedSignal('Value'):Connect(function()
+            if pending then return end
+            pending = true
+            task.delay(5, function()
+                pending = false
+                pcall(C.webhookReward, 'Item received', nil, nil, true)
+            end)
+        end)
+        C.log('webhook: watching the inventory for new items')
+    end)
     task.delay(6, function() pcall(function() base = base or snap() sessionBase = sessionBase or base end) end)
     g:AddButton({ Text = 'Send a test message', Func = function()
         if type(req) ~= 'function' then return C.notify('This executor has no request function (syn.request / http_request / request).') end
