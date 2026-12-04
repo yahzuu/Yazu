@@ -3410,7 +3410,11 @@ local function buildEngine(C)
                 local okLoop, errLoop = pcall(function()
                     while on() do
                         local tp = tpos()
-                        if tp and C.noSight and o.sight ~= false then
+                        local hrpC = C.root()
+                        if tp and hrpC and Pure.dist(C.toPos(hrpC.Position), tp) > optv('GASkillRange', 120) then
+                            -- arriving at the cave mouth (Bomi) the target is 300 studs away: do not waste the cast and its cooldown
+                            C.castWhy = 'target out of cast range'
+                        elseif tp and C.noSight and o.sight ~= false then
                             C.castWhy = 'no line of sight to the target'
                         elseif tp and C.equipWeapon() then
                             aimFn = aimFn or C.makeAimFn(target, o.kind, o.nextList)
@@ -3556,7 +3560,14 @@ local function buildEngine(C)
                 C.fightRoom, C.fightRoomAt = roomClear, os.clock()
             end
             -- Juzo farm: hover higher over him (the ceiling cap below still applies), out of the reach of his geppo jumps and swings
-            if o.label and o.label:find('^Jozu') then h = math.max(h, optv('GAJozuHover', 22)) end
+            if o.label and o.label:find('^Jozu') then
+                h = math.max(h, optv('GAJozuHover', 16))
+                -- the general hover cap (Greater Flight Strike starts above 15 studs) also holds for this slider unless the Cyborg Flight mover is on
+                if tog('GPOCapHover', true) and GPOMove.mode() ~= 'flight' then h = math.min(h, optv('GPOHoverCap', 18)) end
+            end
+            -- Log 340a2876: standing still 25 studs over the floor with the stamina reserve hit ("fires paused": no air-fire Geppo) drew 8 Flight
+            -- Strike notes in 55 s and a kick with Juzo at 8%. After a note, or while fires are paused, hold low instead.
+            if o.kind == 'boss' and (os.clock() - (C.flightNoteAt or -1e9) < 30 or GPOMove.stamLocked) then h = math.min(h, 10) end
             local hWanted = h
             h = math.min(h, math.max(3, roomClear - 4)) -- never aim into the ceiling (second floor) above the target
             if h < hWanted - 1 and os.clock() - (C.hoverCapLogAt or -1e9) > 10 then
@@ -4465,7 +4476,7 @@ local function buildFarms(C)
             Tooltip = "Juzo's poster only appears on the Impel Down board while he is alive (BountyCharacters). The farm waits at the board, takes the poster, then flies to him." })
         g:AddToggle('GAJozuDrown', { Text = 'After the kill: drown to respawn at Impel Down', Default = true,
             Tooltip = 'Needs your spawn point set at Impel Down (Robo NPC). Flies out to the drown spot and sinks; the shark executes you and the game respawns you at your spawn. If you respawn anywhere else, it flies back and stops using this.' })
-        g:AddSlider('GAJozuHover', { Text = 'Hover height over Juzo (studs)', Default = 22, Min = 10, Max = 60, Rounding = 0,
+        g:AddSlider('GAJozuHover', { Text = 'Hover height over Juzo (studs)', Default = 16, Min = 10, Max = 60, Rounding = 0,
             Tooltip = 'How far above Juzo the fight holds you. Log 9801ab10: 33 to 34 studs over the floor drew Greater Flight Strike notes, 21 to 26 drew none. The cave ceiling still caps it (4 studs under the roof). Higher = fewer hits, but the skills need a clear line to him.' })
         g:AddInput('GAJozuDrownSpot', { Text = 'Drown spot (x, z)', Default = '2362, -10399', Placeholder = 'x, z',
             Tooltip = 'Open deep water near Turtleback Cove (from your recording: the splash at 2362, -5, -10399).' })
@@ -5031,7 +5042,8 @@ local function buildTools(C)
     -- ---------- Combat > Skills: standalone auto skills ----------
     ui.skills:AddDivider()
     T(ui.skills, 'GAAutoSkills', 'Auto Skills (loop, no farm)')
-    ui.skills:AddSlider('GASkillRange', { Text = 'Target range', Default = 120, Min = 20, Max = 400, Rounding = 0 })
+    ui.skills:AddSlider('GASkillRange', { Text = 'Cast range (fights and auto skills)', Default = 120, Min = 20, Max = 400, Rounding = 0,
+        Tooltip = 'Skills are cast only when the target is within this many studs. The real range of each skill is not in the data I have: in your logs Missile Shower first did damage at about 105 studs and none at 141.' })
     job('GAAutoSkills', function(alive)
         while alive() do
             local hrp = C.root()
@@ -5212,12 +5224,12 @@ local function buildTools(C)
                 task.delay(0.4, function()
                     local ch = C.character()
                     local ac = ch and tonumber(ch:GetAttribute('AntiCheatTriggers')) or 0
-                    if ac >= optv('GPOACStop', 10) and not C.acStopped then
+                    if ac >= optv('GPOACStop', 6) and not C.acStopped then
                         C.acStopped = true
                         -- Log a492d39b: the stop switched the Juzo farm off and left you to re-toggle it. The AC counter resets on respawn, so the Juzo
                         -- farm resets the character instead and carries on from Impel Down (the flow already handles a respawn).
                         if Toggles.GAAutoJozu and Toggles.GAAutoJozu.Value and tog('GPOACReset', true) then
-                            C.log(string.format('AntiCheatTriggers is %d (limit %d): resetting the character instead of stopping the Juzo farm', ac, optv('GPOACStop', 10)))
+                            C.log(string.format('AntiCheatTriggers is %d (limit %d): resetting the character instead of stopping the Juzo farm', ac, optv('GPOACStop', 6)))
                             C.notify('AntiCheatTriggers reached ' .. ac .. ': resetting the character, the Juzo farm continues.')
                             if C.webhook then C.webhook('raid', 'AntiCheatTriggers ' .. ac .. ': reset the character, Juzo farm continues.') end
                             local hum0 = C.humanoid()
@@ -5225,7 +5237,7 @@ local function buildTools(C)
                             task.delay(8, function() C.acStopped = false end)
                             return
                         end
-                        C.log(string.format('AntiCheatTriggers is %d (stop limit %d): stopping every farm to avoid a kick', ac, optv('GPOACStop', 10)))
+                        C.log(string.format('AntiCheatTriggers is %d (stop limit %d): stopping every farm to avoid a kick', ac, optv('GPOACStop', 6)))
                         C.notify('AntiCheatTriggers reached ' .. ac .. ': farms stopped to avoid a kick.')
                         if C.webhook then C.webhook('raid', 'Stopped every farm at AntiCheatTriggers ' .. ac .. ' to avoid a kick.') end
                         C.stopAll()
@@ -5253,6 +5265,7 @@ local function buildTools(C)
                     end
                 end
             end
+            if kind == 'flight' then C.flightNoteAt = os.clock() end
             if kind == 'tpcheck' or kind == 'axis' or kind == 'flight' or kind == 'noclip' then
                 Guard.alerts = Guard.alerts + 1
                 Guard.last = Pure.stripTags(text)
@@ -6656,8 +6669,8 @@ local function buildRaid(C)
     ui.moveTools:AddToggle('GPONoclip', { Text = 'Noclip (client)', Default = false,
         Tooltip = 'The server has a "Noclip Detection" note and kicked a run after 17 of them; the script switches it off at the first note.',
         Callback = function(v) C.setNoclip(v, true) end })
-    ui.moveTools:AddSlider('GPOACStop', { Text = 'Stop every farm at AntiCheatTriggers', Default = 10, Min = 4, Max = 16, Rounding = 0,
-        Tooltip = 'Kicks (DisconnectLuaKick) came after 17 and after 12 Noclip Detection triggers. At this count every farm switches off.' })
+    ui.moveTools:AddSlider('GPOACStop', { Text = 'Stop every farm at AntiCheatTriggers', Default = 6, Min = 4, Max = 16, Rounding = 0,
+        Tooltip = 'Kicks (DisconnectLuaKick) came after 17, 12 and (log 340a2876) 8 triggers. At this count every farm switches off, except the Juzo farm, which resets the character.' })
     ui.moveTools:AddToggle('GPOACReset', { Text = 'Juzo farm: reset character instead of stopping at the AC limit', Default = true,
         Tooltip = 'At the AntiCheatTriggers limit the Juzo farm kills the character (the counter resets on respawn) and carries on from Impel Down, instead of switching off.' })
     ui.moveTools:AddSlider('GPONoclipMaxAC', { Text = 'Automatic noclip allowed below AntiCheatTriggers', Default = 6, Min = 1, Max = 16, Rounding = 0,
