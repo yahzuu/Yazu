@@ -1521,6 +1521,8 @@ local function buildLayout(C)
     ui.skills:AddSlider('GPOClusterRadius', { Text = 'Group radius (studs)', Default = 14, Min = 4, Max = 40, Rounding = 0,
         Tooltip = 'How close mobs must be to count as one group. The real Missile Shower splash radius is not in the dump, so this is a guess; tune it from what you see.' })
     ui.skills:AddSlider('GPOChainRange', { Text = 'Next-target range (studs)', Default = 120, Min = 30, Max = 400, Rounding = 0 })
+    ui.skills:AddToggle('GAFightBlock', { Text = 'Hold block while waiting for a skill cooldown', Default = true,
+        Tooltip = "Boss fights with M1 off: while every ticked skill is cooling down (more than 1.2 s left) and you are in range, the game's block (the F key: _G.HoldingBlockKey) is held, and let go before the next cast. Auto Buso Haki strengthens it. Released when the fight ends or the block is broken (a BlockBroken child on you; that name comes from Juzo, not yet seen on you). Not yet seen in game: whether the flag alone starts the block (the key is pressed as well when the window is focused)." })
     ui.skills:AddSlider('GPOLaserHold', { Text = 'Laser Pulsar charge (s)', Default = 1.5, Min = 0.5, Max = 10, Rounding = 1,
         Tooltip = 'Held after a 0.4 s windup. The laser fires on release, along the way your character faces; it is turned to the target while charging.' })
     ui.skills:AddSlider('GPOMissileRaise', { Text = 'Rise before a hold skill (studs)', Default = 6, Min = 0, Max = 6, Rounding = 1,
@@ -3016,6 +3018,7 @@ local function buildEngine(C)
 
     -- Starts one skill by name. true when it was started. targetFn (optional) returns the live target position.
     local function startSkill(name, targetPos, targetFn)
+        if C.blockHeld then C.blockRelease() end
         local now = os.clock()
         if type(GG.StamCheck) == 'function' then
             local ok, enough = pcall(GG.StamCheck, name)
@@ -3348,6 +3351,54 @@ local function buildEngine(C)
         return how ~= nil, how
     end
 
+    -- Block hold. The game's block is the F key: Backpack.MeleeScript reads _G.HoldingBlockKey (set by F down, cleared by F up) and the character
+    -- gets a Blocking child while it works (a Blocking child also stops skills: the game's own skill checks list it). We set the same flag and, when
+    -- the window is focused, hold F through VirtualInputManager as well. Which of the two starts the block is not in the dump: the log says whether a
+    -- Blocking child showed up after 0.8 s.
+    C.blockHeld = false
+    local blockChecks = 0
+    function C.blockSet(want)
+        local char = C.character()
+        if want and (not char or char:FindFirstChild('BlockBroken')) then want = false end
+        if want == C.blockHeld then return end
+        C.blockHeld = want
+        GG.HoldingBlockKey = want
+        local code = Enum.KeyCode.F
+        local VIM = game:GetService('VirtualInputManager')
+        if want and GPOInput.active() then
+            GPOInput.down[code] = true
+            pcall(function() VIM:SendKeyEvent(true, code, false, game) end)
+        elseif GPOInput.down[code] then
+            pcall(function() VIM:SendKeyEvent(false, code, false, game) end)
+            GPOInput.down[code] = nil
+        end
+        if want and blockChecks < 6 then
+            blockChecks = blockChecks + 1
+            task.delay(0.8, function()
+                local c2 = C.character()
+                if C.blockHeld and c2 then
+                    C.log('block: holding for a skill cooldown, Blocking child ' .. (c2:FindFirstChild('Blocking') and 'PRESENT (the block works)' or 'ABSENT (the flag/key did not start it)') .. ', Buso ' .. tostring((function() for _, v in ipairs(c2:GetChildren()) do if v:IsA('NumberValue') and v.Name:match('Buso') then return true end end return false end)()))
+                end
+            end)
+        end
+    end
+    -- let go and wait (at most 0.5 s) until the game has dropped the Blocking child: a skill is not usable while it is there
+    function C.blockRelease()
+        if not C.blockHeld then return end
+        C.blockSet(false)
+        local t = os.clock()
+        while os.clock() - t < 0.5 do
+            local c2 = C.character()
+            if not c2 or not c2:FindFirstChild('Blocking') then break end
+            task.wait(0.03)
+        end
+    end
+    -- fail-safe: never keep the flag when no fight is placing the character
+    C.onHeartbeat(function()
+        if C.blockHeld and os.clock() - (C.inFight or 0) > 1.5 then C.blockSet(false) end
+    end)
+    C.onCleanup(function() if C.blockHeld then C.blockSet(false) end end)
+
     -- One guard-break attempt: when the boss guards and is within the beam's reach, bring the hover down, then start Laser Pulsar charged for
     -- GAJozuPulsarHold (the cast faces the body to the target in 3D, see def.face). true when it started. Cooldown, stamina and the game's own
     -- checks stay in charge. Untuned: the charge time, and whether his guard lasts long enough.
@@ -3456,6 +3507,7 @@ local function buildEngine(C)
             else
                 local soon = math.huge
                 for _, n in ipairs(chosen) do soon = math.min(soon, (readyAt[n] or 0) - now) end
+                C.skillSoon, C.skillSoonAt = soon, now
                 C.castWhy = string.format('all ticked skills on cooldown (next in %.1fs)', soon)
             end
             return false
@@ -3731,8 +3783,17 @@ local function buildEngine(C)
                             C.castWhy = 'no line of sight to the target'
                         elseif tp and C.equipWeapon() then
                             aimFn = aimFn or C.makeAimFn(target, o.kind, o.nextList)
+                            C.skillSoon = nil
                             if not (o.guardPulsar and C.guardPulsarStep(target, tp, aimFn, on)) then C.castNextSkill(tp, aimFn) end
                         elseif not tp then C.castWhy = 'target has no root part' else C.castWhy = 'equipWeapon failed' end
+                        -- waiting out the cooldowns in range, no M1: hold block (released before the cast by startSkill)
+                        do
+                            local waiting = o.kind == 'boss' and not o.m1 and tog('GAFightBlock', true) and tp
+                                and tostring(C.castWhy or ''):find('^all ticked skills on cooldown') and C.skillSoon and C.skillSoon > 1.2
+                                and os.clock() >= C.skillBusyUntil and not C.noSight
+                            local okB, errB = pcall(C.blockSet, waiting and true or false)
+                            if not okB then C.log('block error: ' .. tostring(errB)) end
+                        end
                         task.wait(0.25)
                     end
                 end)
@@ -3958,6 +4019,7 @@ local function buildEngine(C)
         fighting = false
         C.noNoclipNav, C.noSight = false, false
         C.excludeSkill, C.pulsarHoverUntil, C.holdOverride = nil, 0, nil
+        if C.blockHeld then C.blockSet(false) end
         stats.lastSeen = os.clock()
         if killed and C.lifeStats == stats then C.lifeStats = nil end
         -- fight time = first damage dealt to the target until the last one (travel, waiting and hovering before the first hit do not count)
