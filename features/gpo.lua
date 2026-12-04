@@ -928,7 +928,13 @@ function GPOSafe.floorY(pos)
         p.FilterType = Enum.RaycastFilterType.Include
         p.FilterDescendantsInstances = inc
         local hit = workspace:Raycast(Vector3.new(pos.x, pos.y + 2, pos.z), Vector3.new(0, -300, 0), p)
-        if hit then return hit.Position.Y, 'ground' end
+        if hit then
+            -- a seabed part 11 studs under the water is not a floor to land on (log 19b9ac85: the idle landing took the character down
+            -- to "7 over the seabed", under the surface, and it drowned): the sea surface wins when it is higher
+            local w = GPOSafe.wave(pos)
+            if w and w > hit.Position.Y then return w, 'sea' end
+            return hit.Position.Y, 'ground'
+        end
     end
     return GPOSafe.wave(pos), 'sea'
 end
@@ -1669,7 +1675,17 @@ local function buildEngine(C)
     end
     local function setNoclip(on) if C.setNoclip then C.setNoclip(on) else C.log('navigate: noclip not available') end end
     function C.navigate(goal, alive, timeout, lookAt)
-        if C.planTo and tog('GPOPlanner', true) then return C.planTo(goal, alive, timeout, lookAt) end -- the 3D route search (defined further down)
+        -- the 3D route search (defined further down). Not while a skill runs or while hovering high on purpose (Missile Shower climb): the lattice
+        -- only has nodes 3..13 over the floor, and a fight must not be dragged down (log 50968e9f: 'no way found' from 110 studs up, then 20 s of drifting).
+        if C.planTo and tog('GPOPlanner', true) and os.clock() >= (C.skillBusyUntil or 0) then
+            local hh = C.root()
+            local fy = hh and GPOSafe.floorY(C.toPos(hh.Position))
+            if hh and (not fy or hh.Position.Y - fy <= 20) then
+                local r = C.planTo(goal, alive, timeout, lookAt)
+                if r ~= nil then return r end
+                if not alive() then return false end
+            end
+        end
         local t0 = os.clock()
         local wps, wi, goalAt = nil, 1, nil
         local checkAt, checkPos, stuck, ncUntil = os.clock(), nil, 0, 0
@@ -2178,6 +2194,7 @@ local function buildEngine(C)
             local h = C.root()
             if not h then return false end
             local dt = RunService.Heartbeat:Wait()
+            C.navAt = os.clock()
             local now = os.clock()
             local cur = C.toPos(h.Position)
             local d = Pure.flatDist(cur, pt)
@@ -2272,13 +2289,14 @@ local function buildEngine(C)
         if not ok then ok, hit = pcall(function() return workspace:Spherecast(from, 3, d, navRay) end) end
         if not ok then return true end
         if hit and hit.Normal.Y > 0.75 and hit.Position.Y <= math.min(a.y, b.y) - 0.5 then return true end -- the floor under a low move, not a wall
-        return hit == nil
+        if hit then return false, hit.Instance end
+        return true
     end
-    local function planSearch(cur, ux, uz, horizon, maxAbove, visits, budget, goalY)
+    local function planSearch(cur, ux, uz, horizon, maxAbove, visits, budget, goalY, weight)
         local g = { x = cur.x + ux * horizon, z = cur.z + uz * horizon, y = goalY }
         local floorCache = {}
         return Pure.astar3d({
-            start = { x = cur.x, y = cur.y, z = cur.z }, goal = g, cell = 8, vcell = 6, weight = 1.6, budget = budget,
+            start = { x = cur.x, y = cur.y, z = cur.z }, goal = g, cell = 8, vcell = 6, weight = weight or 1.6, budget = budget,
             nodeCost = function(x, y, z)
                 local k = math.floor(x / 4) .. ':' .. math.floor(z / 4) .. ':' .. math.floor(y / 6)
                 local f = floorCache[k]
@@ -2293,7 +2311,57 @@ local function buildEngine(C)
             yield = function() local hh = C.root() if hh then C.placeAt(C.toPos(hh.Position)) end RunService.Heartbeat:Wait() end,
         })
     end
-    local function planLeg(pt, alive, timeout, label)
+    -- come down to 8 studs over the floor without crossing geometry: straight down when that column is free, else slide sideways (20, 40, 70
+    -- studs, 8 directions) to the nearest column that is, then drop. Log 50968e9f: 110 studs up over the cave with nowhere to go = kick.
+    local function bandDescend(p0, alive, label)
+        local function drop(q)
+            local f = GPOSafe.floorY({ x = q.x, y = q.y, z = q.z })
+            if not f then return false end
+            local to = { x = q.x, y = f + 8, z = q.z }
+            if sweptFree(q, to) then return to end
+            return false
+        end
+        local to = drop(p0)
+        if to then C.glideRaw(to, alive, 12) return true end
+        for _, r in ipairs({ 20, 40, 70 }) do
+            for i = 0, 7 do
+                local a = i * math.pi / 4
+                local q = { x = p0.x + math.cos(a) * r, y = p0.y, z = p0.z + math.sin(a) * r }
+                if sweptFree(p0, q) then
+                    local t2 = drop(q)
+                    if t2 then
+                        C.log(string.format('travel %s: dropping %.0f studs to the side first (the column under me is blocked)', label or '?', r))
+                        C.glideRaw(q, alive, 6)
+                        C.glideRaw(t2, alive, 12)
+                        return true
+                    end
+                end
+            end
+        end
+        return false
+    end
+    -- Last resort (you asked for it): a short noclip dash straight at the goal. C.setNoclip is the gated one: it refuses past the AC limit or
+    -- while banned after Noclip Detection notes (3 in 10 s = 180 s ban). 40 studs/s, 3 s at most, floor + 6 high.
+    local function noclipHop(pt, alive, label)
+        if not tog('GPOPathNoclip', true) then return false end
+        if not C.setNoclip(true) then C.log('travel ' .. (label or '?') .. ': wanted a noclip dash but noclip is not allowed right now (AC limit or ban)') return false end
+        C.log('travel ' .. (label or '?') .. ': nothing else works, noclip dash toward the goal for up to 3 s')
+        local t0 = os.clock()
+        while alive() and os.clock() - t0 < 3 do
+            local h = C.root()
+            if not h then break end
+            local dt = RunService.Heartbeat:Wait()
+            C.navAt = os.clock()
+            local cur = C.toPos(h.Position)
+            if Pure.flatDist(cur, pt) < 8 then break end
+            local f = floorUnder(cur.x, cur.y, cur.z) or cur.y - 6
+            local nxt = GPOSafe.step(cur, { x = pt.x, y = f + 6, z = pt.z }, 40, dt)
+            if not C.placeAt(nxt, { x = pt.x, y = nxt.y, z = pt.z }) then break end
+        end
+        if not tog('GPONoclip', false) then C.setNoclip(false) end
+        return true
+    end
+    local function planLeg(pt, alive, timeout, label, quick)
         local t0 = os.clock()
         local speed = math.min(optv('GPOSpeed', 44), optv('GAIslandSeaSpeed', 46))
         local visits = {}
@@ -2304,10 +2372,10 @@ local function buildEngine(C)
         do -- after a fight you can be 100+ studs up (the skill lift): come down to 8 over the floor first, the lattice only has nodes 3 to 13 over it
             local h0 = C.root()
             local p0 = h0 and C.toPos(h0.Position)
-            local f0 = p0 and floorUnder(p0.x, p0.y, p0.z)
+            local f0 = p0 and GPOSafe.floorY(p0) -- 300 stud ray: after a Missile Shower you can be 100+ studs up
             if f0 and p0.y - f0 > 14 then
                 C.log(string.format('travel %s: %.0f studs over the floor, descending first', label or '?', p0.y - f0))
-                C.glideRaw({ x = p0.x, y = f0 + 8, z = p0.z }, alive, 12)
+                bandDescend(p0, alive, label)
             end
         end
         while alive() do
@@ -2319,9 +2387,11 @@ local function buildEngine(C)
             if timeout and os.clock() - t0 > timeout then return false end
             do -- the lattice only holds nodes 3..13 over the floor (the sea counts): get back into that band first
                 local fl = floorUnder(cur.x, cur.y, cur.z)
+                if not fl then fl = GPOSafe.floorY(cur) end
                 if fl and (cur.y - fl < 2.5 or cur.y - fl > 15) then
                     C.log(string.format('travel %s: %.1f over the floor/sea at (%.0f, %.0f, %.0f), moving into the flight band', label or '?', cur.y - fl, cur.x, cur.y, cur.z))
-                    C.glideRaw({ x = cur.x, y = fl + ((cur.y - fl < 2.5) and 5 or 8), z = cur.z }, alive, 6)
+                    if cur.y - fl > 15 then bandDescend(cur, alive, label)
+                    else C.glideRaw({ x = cur.x, y = fl + 5, z = cur.z }, alive, 6) end
                     h = C.root()
                     if not h then return false end
                     cur = C.toPos(h.Position)
@@ -2337,7 +2407,8 @@ local function buildEngine(C)
                     trouble = trouble + 1
                     C.log(string.format('travel %s: no progress toward the goal in 25 s at (%.0f, %.0f, %.0f), %.0f studs left (trouble %d)', label or '?', cur.x, cur.y, cur.z, d, trouble))
                     visits = {}
-                    if trouble >= 4 then return false end
+                    if trouble >= 3 and not quick and noclipHop(pt, alive, label) then trouble = 2
+                    elseif trouble >= 4 then return false end
                 end
             end
             local ux, uz = (pt.x - cur.x) / math.max(d, 0.001), (pt.z - cur.z) / math.max(d, 0.001)
@@ -2347,6 +2418,12 @@ local function buildEngine(C)
             local res = planSearch(cur, ux, uz, horizon, 13, visits, 700, gY)
             local mode = 'strict'
             local progress = res.path[1] and Pure.flatDist(res.path[1], pt) - Pure.flatDist(res.path[#res.path], pt) or 0
+            if not res.reached and progress < 120 and d > 120 then
+                -- greedy (weight 1.6) got stuck against something big: a more careful search (weight 1.15, 3x the budget) finds the way round it
+                local res2 = planSearch(cur, ux, uz, horizon, 13, visits, 2200, gY, 1.15)
+                local prog2 = res2.path[1] and Pure.flatDist(res2.path[1], pt) - Pure.flatDist(res2.path[#res2.path], pt) or 0
+                if res2.reached or prog2 > progress + 20 then res, progress, mode = res2, prog2, 'careful' end
+            end
             if not res.reached and progress < 16 then
                 res = planSearch(cur, ux, uz, horizon, 40, visits, 900, gY)
                 mode = 'climb'
@@ -2369,8 +2446,16 @@ local function buildEngine(C)
                 failStreak = failStreak + 1
                 trouble = trouble + 1
                 if failStreak >= 2 or trouble >= 4 then
-                    C.log('travel ' .. (label or '?') .. ': the planner found nothing twice, falling back to the reactive flight for 20 s')
-                    return hugLeg(pt, alive, 20, label) or false
+                    if quick then
+                        C.log('travel ' .. (label or '?') .. ': the planner found nothing twice, handing over to the old pathing')
+                        return false
+                    end
+                    if noclipHop(pt, alive, label) then
+                        failStreak, trouble = 0, math.max(trouble - 1, 0)
+                    else
+                        C.log('travel ' .. (label or '?') .. ': the planner found nothing twice, falling back to the reactive flight for 20 s')
+                        return hugLeg(pt, alive, 20, label) or false
+                    end
                 end
                 task.wait(0.2)
             else
@@ -2384,6 +2469,7 @@ local function buildEngine(C)
                     local hh = C.root()
                     if not hh then return false end
                     local dt = RunService.Heartbeat:Wait()
+                    C.navAt = os.clock() -- a mover owns the character: the idle landing must not pull it down
                     local c2 = C.toPos(hh.Position)
                     local tgt = path[wp]
                     if Pure.dist(c2, tgt) < 4 then wp = wp + 1
@@ -2395,8 +2481,10 @@ local function buildEngine(C)
                         local t = os.clock()
                         if t - lastCheck > 0.2 then
                             lastCheck = t
-                            if not sweptFree(c2, { x = c2.x + (tgt.x - c2.x) / math.max(Pure.dist(c2, tgt), 1) * 14, y = c2.y + (tgt.y - c2.y) / math.max(Pure.dist(c2, tgt), 1) * 14, z = c2.z + (tgt.z - c2.z) / math.max(Pure.dist(c2, tgt), 1) * 14 }) then
-                                C.log(string.format('travel %s: something is in the way ahead at (%.0f, %.0f, %.0f), re-planning', label or '?', c2.x, c2.y, c2.z))
+                            local dd = math.max(Pure.dist(c2, tgt), 1)
+                            local free, blocker = sweptFree(c2, { x = c2.x + (tgt.x - c2.x) / dd * 14, y = c2.y + (tgt.y - c2.y) / dd * 14, z = c2.z + (tgt.z - c2.z) / dd * 14 })
+                            if not free then
+                                C.log(string.format('travel %s: %s is in the way ahead at (%.0f, %.0f, %.0f), re-planning', label or '?', blocker and blocker:GetFullName() or 'something', c2.x, c2.y, c2.z))
                                 break
                             end
                         end
@@ -2419,8 +2507,8 @@ local function buildEngine(C)
 
     -- the planner as the general travel: same signature as C.navigate (goal with y, alive, timeout, lookAt). Final metres are a straight glide.
     function C.planTo(goal, alive, timeout, lookAt)
-        local ok = planLeg({ x = goal.x, y = goal.y, z = goal.z }, alive, timeout or 90, 'path')
-        if not ok then return false end
+        local ok = planLeg({ x = goal.x, y = goal.y, z = goal.z }, alive, timeout or 90, 'path', true)
+        if not ok then return nil end -- nil = "no plan", the caller falls back to the old pathing
         return C.glideRaw(goal, alive, 12, lookAt)
     end
 
@@ -4202,9 +4290,15 @@ local function buildFarms(C)
         C.log('jozu: no respawn within 90 s, flying back instead')
         return false
     end
+    -- cool-down after a failed trip; ends at once when the character was replaced (died and respawned): log 19b9ac85 stood at the respawn for 20 s
+    local function failWait(alive, char0, secs)
+        local t0 = os.clock()
+        while alive() and os.clock() - t0 < secs and C.character() == char0 do task.wait(0.25) end
+    end
     job('GAAutoJozu', function(alive)
         local nextPosterAt, lastStream, deadSince, failedTrips = 0, 0, nil, 0
         while alive() do
+            local charAtStart = C.character()
             local reason = C.pauseReason('boss')
             if reason then setStatus('paused: ' .. reason) task.wait(1)
             else
@@ -4246,8 +4340,8 @@ local function buildFarms(C)
                         if not done and alive() and Pure.flatDist(C.toPos((C.root() or hrp).Position), home) > 60 then
                             setStatus('Jozu: flying back to Impel Down')
                             if not C.travelTo(home, alive, 900, 'Jozu: back to Impel Down') and alive() then
-                                C.log('jozu: the trip back failed, waiting 20 s')
-                                task.wait(20)
+                                C.log('jozu: the trip back failed, waiting up to 10 s (not after a respawn)')
+                                failWait(alive, charAtStart, 10)
                             end
                         end
                         if alive() then juzo.needReturn = false deadSince = nil juzo.posterAt = nil end
@@ -4256,8 +4350,8 @@ local function buildFarms(C)
                         setStatus('Jozu: going to the Impel Down board to wait for Juzo to spawn')
                         if not C.travelTo(home, alive, 900, 'Jozu: Impel Down') and alive() then
                             failedTrips = failedTrips + 1
-                            C.log(string.format('jozu: the trip to Impel Down failed (%d), waiting 20 s', failedTrips))
-                            task.wait(20)
+                            C.log(string.format('jozu: the trip to Impel Down failed (%d), waiting up to 10 s (not after a respawn)', failedTrips))
+                            failWait(alive, charAtStart, 10)
                         else
                             failedTrips = 0
                         end
@@ -4287,8 +4381,8 @@ local function buildFarms(C)
                             if not juzo.locLogged then juzo.locLogged = true C.log(string.format('jozu: waiting place %s from %s', where or 'wait spot', src or 'wait spot')) end
                             if not C.travelTo(dest, alive, 900, 'Jozu: ' .. (where or 'wait spot')) and alive() then
                                 failedTrips = failedTrips + 1
-                                C.log(string.format('jozu: the trip failed (%d), waiting 20 s before trying again from where I stand', failedTrips))
-                                task.wait(20)
+                                C.log(string.format('jozu: the trip failed (%d), waiting up to 10 s (not after a respawn) before trying again from where I stand', failedTrips))
+                                failWait(alive, charAtStart, 10)
                             else
                                 failedTrips = 0
                             end
@@ -4297,8 +4391,8 @@ local function buildFarms(C)
                         if not juzo.locLogged then juzo.locLogged = true C.log(string.format('jozu: waiting place %s from %s', where or 'wait spot', src or 'wait spot')) end
                         setStatus('Jozu: travelling to ' .. (where or 'the wait spot'))
                         if not C.travelTo(dest, alive, 900, 'Jozu: ' .. (where or 'wait spot')) and alive() then
-                            C.log('jozu: the trip failed, waiting 20 s before trying again from where I stand')
-                            task.wait(20)
+                            C.log('jozu: the trip failed, waiting up to 10 s (not after a respawn) before trying again from where I stand')
+                            failWait(alive, charAtStart, 10)
                         end
                     else
                         -- at Turtleback: he is not streamed in yet, or he is dead
