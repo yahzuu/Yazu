@@ -184,6 +184,47 @@ function Pure.nextReady(order, readyAt, now)
     return nil
 end
 
+-- A name that looks like a guard state or guard animation ("Blocking", "Guard"). Names only: what the game calls Juzo's guard is not in any dump.
+function Pure.isGuardName(name)
+    if type(name) ~= 'string' then return false end
+    local n = name:lower()
+    if n:find('unblock', 1, true) or n:find('blocked', 1, true) then return false end
+    return n:find('block', 1, true) ~= nil or n:find('guard', 1, true) ~= nil
+end
+
+-- What a boss probably uses next, from the gaps between its past moves. history: { { key = string, t = seconds }, ... } oldest first.
+-- Uses of one key closer than minGap (default 3 s) count as one (a string of hits is one move). With 2 or more uses: every = median of
+-- the last 5 gaps, dueIn = last + every - now (negative = overdue). This is an inference from observed timing, not the game's cooldown value.
+function Pure.moveEstimates(history, now, minGap)
+    minGap = minGap or 3
+    local by, order = {}, {}
+    for _, e in ipairs(history) do
+        local r = by[e.key]
+        if not r then r = { key = e.key, times = {} } by[e.key] = r order[#order + 1] = r end
+        local n = #r.times
+        if n == 0 or e.t - r.times[n] >= minGap then r.times[n + 1] = e.t end -- a closer repeat belongs to the same move; its start time stays
+    end
+    local out = {}
+    for _, r in ipairs(order) do
+        local n = #r.times
+        local est = { key = r.key, uses = n, last = r.times[n] }
+        if n >= 2 then
+            local gaps = {}
+            for i = math.max(2, n - 4), n do gaps[#gaps + 1] = r.times[i] - r.times[i - 1] end
+            table.sort(gaps)
+            est.every = gaps[math.ceil(#gaps / 2)]
+            est.dueIn = r.times[n] + est.every - now
+        end
+        out[#out + 1] = est
+    end
+    table.sort(out, function(a, b)
+        if (a.dueIn ~= nil) ~= (b.dueIn ~= nil) then return a.dueIn ~= nil end
+        if a.dueIn and b.dueIn and a.dueIn ~= b.dueIn then return a.dueIn < b.dueIn end
+        return a.key < b.key
+    end)
+    return out
+end
+
 function Pure.nextIndex(i, n)
     if n < 1 then return 0 end
     return (i % n) + 1
@@ -1516,7 +1557,9 @@ local CFG = {
         -- (BodyVelocity "geppo", up 60), then a hold on X (up to 10 s) while AimStream.send(..., mouseCF.Position)
         -- every 0.09 s. lift = seconds from the call until the hold starts; holdOption = the slider that sets the hold.
         ['Missle Shower'] = { cd = 20, hold = 13, lift = 1.1, cdFromRelease = true, endMarker = 'CyborgUlting', holdOption = 'GPOMissileHold', fallbackKey = 'X', method = 'MissleShower' },
-        ['Self Repair'] = { cd = 25, hold = 1.5, fallbackKey = 'Z', method = 'SelfRepair' },
+        -- Cyborg.lua SelfRepair: Grounded skill, 45 stamina, 25 s cooldown, a Z charge that heals gradually for up to 10 s and ends early when the
+        -- game's own "inspect" check fails (a hit). hold 8 keeps Z down for most of that; it was 1.5, which ended the heal almost at once.
+        ['Self Repair'] = { cd = 25, hold = 8, fallbackKey = 'Z', method = 'SelfRepair' },
     },
     DEFAULT_SKILLS = { 'Machine Gun Blows', 'Laser Pulsar', 'Missle Shower', 'Self Repair' },
     KEYS_GUI = 'Keys', -- PlayerGui.Keys.Frame.<skill>:GetAttribute('buttonKey') = "Enum.KeyCode.X" (KeySetup L274-L345)
@@ -3007,7 +3050,7 @@ local function buildEngine(C)
                 readyAt[name] = os.clock() + 2
                 return false
             end
-            local hold = def.holdOption and optv(def.holdOption, def.hold) or def.hold
+            local hold = (C.holdOverride and C.holdOverride[name]) or (def.holdOption and optv(def.holdOption, def.hold) or def.hold)
             local total = (def.lift or 0) + (def.windup or 0) + hold
             readyAt[name] = now + 60 -- until the game's own call returns (it waits out the cooldown); set again below
             if def.lift then C.moveHoldUntil = now + def.lift end
@@ -3255,11 +3298,93 @@ local function buildEngine(C)
     end
 
     -- start one named skill now (Self Repair for the raid retreat). false when it is cooling down or the game says no.
+    -- C.byNameWhy says why it returned false (the log of the Juzo retreat showed no Self Repair cast and no reason).
     function C.castByName(name)
-        if os.clock() < C.skillBusyUntil then return false end
-        if (readyAt[name] or 0) > os.clock() then return false end
-        if type(GG.canuse) == 'boolean' and GG.canuse == false then return false end
-        return startSkill(name) == true
+        if os.clock() < C.skillBusyUntil then C.byNameWhy = string.format('another skill is running (%.1f s left)', C.skillBusyUntil - os.clock()) return false end
+        if (readyAt[name] or 0) > os.clock() then C.byNameWhy = string.format('cooling down (%.1f s left)', readyAt[name] - os.clock()) return false end
+        if type(GG.canuse) == 'boolean' and GG.canuse == false then C.byNameWhy = 'canuse is false' return false end
+        local r = startSkill(name)
+        if r == nil then -- no callbacks object: press the bound key like the auto skills do
+            local def = CFG.DIRECT[name]
+            local key = skillKey(name)
+            if key and GPOInput.active() then
+                readyAt[name] = os.clock() + skillCooldown(name) + 0.5
+                GPOInput.key(key, def and def.hold or 0.06)
+                return true
+            end
+            C.byNameWhy = 'no skill callbacks and no usable key'
+            return false
+        end
+        if r ~= true then C.byNameWhy = 'the skill refused (stamina, style tool or game check)' end
+        return r == true
+    end
+
+    -- Is the boss guarding? Signals (names only, unverified for Juzo): a child or attribute of the model or its Humanoid with block/guard in its
+    -- name, or a playing animation with such a name (set by C.watchFight). Returns true and the signal's description.
+    function C.bossGuarding(model)
+        if not model then return false end
+        local function scan(inst)
+            for _, ch in ipairs(inst:GetChildren()) do
+                if Pure.isGuardName(ch.Name) then return 'child ' .. ch.Name end
+            end
+            local ok, attrs = pcall(inst.GetAttributes, inst)
+            if ok and type(attrs) == 'table' then
+                for k, v in pairs(attrs) do
+                    if v and v ~= 0 and v ~= '' and Pure.isGuardName(k) then return 'attribute ' .. k end
+                end
+            end
+        end
+        local how = scan(model)
+        if not how then
+            local hum = model:FindFirstChildOfClass('Humanoid')
+            how = hum and scan(hum)
+        end
+        if not how and C.bossWatch and C.bossWatch.model == model and C.bossWatch.animGuard then how = 'animation ' .. tostring(C.bossWatch.animGuard) end
+        return how ~= nil, how
+    end
+
+    -- One guard-break attempt: when the boss guards and is within the beam's reach, bring the hover down, then start Laser Pulsar charged for
+    -- GAJozuPulsarHold (the cast faces the body to the target in 3D, see def.face). true when it started. Cooldown, stamina and the game's own
+    -- checks stay in charge. Untuned: the charge time, and whether his guard lasts long enough.
+    function C.guardPulsarStep(target, tp, aimFn, on)
+        local now = os.clock()
+        if (readyAt['Laser Pulsar'] or 0) > now or now < C.skillBusyUntil or now < (C.stamWaitUntil or 0) then return false end
+        local hrp = C.root()
+        if not hrp or not tp then return false end
+        local guarding, how = C.bossGuarding(target.model)
+        if not guarding then return false end
+        local dist = Pure.dist(C.toPos(hrp.Position), tp)
+        if dist > 44 then
+            if now - (C.pulsarFarLogAt or -1e9) > 10 then
+                C.pulsarFarLogAt = now
+                C.log(string.format('guard break: %s is guarding (%s) but %.0f studs away, the beam reaches 48: no Pulsar', target.name, how, dist))
+            end
+            return false
+        end
+        local lowH = optv('GAJozuPulsarHover', 4)
+        C.pulsarHoverUntil = now + 2
+        local t0 = os.clock()
+        while on() and os.clock() - t0 < 1.2 do
+            local h2, tr = C.root(), C.rootOf(target.model)
+            if not h2 or not tr then return false end
+            if h2.Position.Y - tr.Position.Y <= lowH + 3 then break end
+            task.wait(0.05)
+        end
+        if not on() then return false end
+        if not C.bossGuarding(target.model) then
+            C.pulsarHoverUntil = 0
+            C.log('guard break: the guard dropped while lowering, no Pulsar')
+            return false
+        end
+        local hold = optv('GAJozuPulsarHold', 2.5)
+        C.holdOverride = { ['Laser Pulsar'] = hold }
+        C.pulsarHoverUntil = os.clock() + 0.4 + hold + 1.2
+        local started = startSkill('Laser Pulsar', tp, aimFn)
+        C.holdOverride = nil
+        C.log(string.format('guard break: %s guarding (%s), dist %.0f, Pulsar %s (charge %.1f s)', target.name, how, dist, started == true and 'started' or 'NOT started', hold))
+        if started == true then C.stats = C.stats or {} C.stats.guardPulsars = (C.stats.guardPulsars or 0) + 1 end
+        if started ~= true then C.pulsarHoverUntil = 0 end
+        return started == true
     end
 
     -- true when a skill was started. The game's own stamina / cooldown / canuse checks stay in charge.
@@ -3269,6 +3394,13 @@ local function buildEngine(C)
         if type(GG.canuse) == 'boolean' and GG.canuse == false then C.castWhy = 'canuse is false' return false end
         local now = os.clock()
         local chosen = chosenSkills()
+        if C.excludeSkill then -- held back for the guard-break logic
+            local kept = {}
+            for _, n in ipairs(chosen) do
+                if n ~= C.excludeSkill then kept[#kept + 1] = n end
+            end
+            chosen = kept
+        end
         local name = Pure.nextReady(chosen, readyAt, now)
         if not name then
             if #chosen == 0 then C.castWhy = 'no skill ticked in Combat > Skills'
@@ -3335,6 +3467,125 @@ local function buildEngine(C)
             end
             return pos
         end
+    end
+
+    -- ---------- fight telemetry: damage taken, what the boss does, and an estimate of when it repeats a move ----------
+    -- Passive: reads only. Damage is summed from the drops of our own Humanoid.Health. For a boss it also polls its Animator for the animations
+    -- it plays (unverified that a server-played animation shows on this client: the log says so after 20 s with none), and logs changes of
+    -- its children and attributes, so the names of its moves and of its guard state end up in the log. Every hit taken is logged with the last
+    -- boss move before it. C.bossMoves[name] keeps { key, t } events; Pure.moveEstimates turns them into an estimate.
+    C.bossMoves = {}
+    C.moveSummary = ''
+    local function moveText(est)
+        local parts = {}
+        for _, e in ipairs(est) do
+            if e.every and #parts < 4 then
+                local due = e.dueIn >= 0 and string.format('due in %.0fs', e.dueIn) or string.format('overdue %.0fs', -e.dueIn)
+                parts[#parts + 1] = string.format('%s every %.1fs (%d uses) %s', e.key, e.every, e.uses, due)
+            end
+        end
+        return table.concat(parts, ' | ')
+    end
+    function C.watchFight(target, stats, o, on)
+        local boss = o.kind == 'boss'
+        local model = target.model
+        local conns, seen, lines = {}, {}, 0
+        local hist = C.bossMoves[target.name]
+        if not hist or (hist[#hist] and os.clock() - hist[#hist].t > 120) then hist = {} C.bossMoves[target.name] = hist end
+        local lastMove
+        local function note(text)
+            lines = lines + 1
+            if lines <= 80 then C.log('boss watch: ' .. text) end
+        end
+        local function addMove(key, t)
+            hist[#hist + 1] = { key = key, t = t }
+            if #hist > 200 then table.remove(hist, 1) end
+        end
+        if boss then
+            C.bossWatch = { model = model, animGuard = false }
+            pcall(function()
+                for _, inst in ipairs({ model, model:FindFirstChildOfClass('Humanoid') }) do
+                    conns[#conns + 1] = inst.ChildAdded:Connect(function(ch) note(inst.Name .. ' +' .. ch.ClassName .. ' ' .. ch.Name .. (Pure.isGuardName(ch.Name) and '  <- guard-like name' or '')) end)
+                    conns[#conns + 1] = inst.ChildRemoved:Connect(function(ch) note(inst.Name .. ' -' .. ch.ClassName .. ' ' .. ch.Name) end)
+                end
+            end)
+        end
+        local lastHp, animator, anyTrack = nil, nil, false
+        local attrs = {}
+        local nextPoll, nextAttr, nextEst, animNoteAt = 0, 0, os.clock() + 6, os.clock() + 20
+        while on() do
+            local now = os.clock()
+            local h = C.humanoid()
+            if h then
+                if lastHp and h.Health < lastHp - 0.5 then
+                    local d = lastHp - h.Health
+                    stats.dmg = stats.dmg + d
+                    if d >= math.max(10, 0.01 * h.MaxHealth) then
+                        stats.hits = stats.hits + 1
+                        if d > stats.big then stats.big = d end
+                        if boss then addMove('hit ' .. math.floor(d + 0.5), now) end
+                        C.log(string.format('hit taken: %.0f (hp %d%%) | %s', d, Pure.pct(h.Health, h.MaxHealth) or -1,
+                            lastMove and string.format('last %s move: %s %.1f s ago', target.name, lastMove.key, now - lastMove.t) or ('no ' .. target.name .. ' move seen')))
+                    end
+                end
+                lastHp = h.Health
+            end
+            if boss and now >= nextPoll then
+                nextPoll = now + 0.1
+                pcall(function()
+                    animator = animator or model:FindFirstChildWhichIsA('Animator', true)
+                    if not animator then return end
+                    local okT, tracks = pcall(animator.GetPlayingAnimationTracks, animator)
+                    if not okT or type(tracks) ~= 'table' then return end
+                    local present, guardAnim = {}, false
+                    for _, tr in ipairs(tracks) do
+                        present[tr] = true
+                        anyTrack = true
+                        local nm = tr.Name
+                        if Pure.isGuardName(nm) then guardAnim = nm end
+                        if not seen[tr] then
+                            seen[tr] = true
+                            local looped = tr.Looped
+                            local id = tr.Animation and tr.Animation.AnimationId or '?'
+                            if not looped then
+                                addMove('anim ' .. nm, now)
+                                lastMove = { key = 'anim ' .. nm, t = now }
+                            end
+                            note(string.format('animation %s id=%s length=%.2f looped=%s priority=%s%s', nm, tostring(id), tr.Length or 0, tostring(looped), tostring(tr.Priority), guardAnim == nm and '  <- guard-like name' or ''))
+                        end
+                    end
+                    for tr in pairs(seen) do if not present[tr] then seen[tr] = nil end end
+                    if C.bossWatch then C.bossWatch.animGuard = guardAnim end
+                end)
+            end
+            if boss and now >= nextAttr then
+                nextAttr = now + 0.25
+                pcall(function()
+                    for _, inst in ipairs({ model, model:FindFirstChildOfClass('Humanoid') }) do
+                        local okA, a = pcall(inst.GetAttributes, inst)
+                        if okA and type(a) == 'table' then
+                            local old = attrs[inst] or {}
+                            for k, v in pairs(a) do if old[k] ~= v then note(string.format('%s attribute %s = %s', inst.Name, tostring(k), tostring(v))) end end
+                            for k in pairs(old) do if a[k] == nil then note(string.format('%s attribute %s removed', inst.Name, tostring(k))) end end
+                            attrs[inst] = a
+                        end
+                    end
+                end)
+            end
+            if boss and not anyTrack and now >= animNoteAt then
+                animNoteAt = math.huge
+                C.log('boss watch: no animation track ever seen on ' .. target.name .. (animator and '' or ' (no Animator found)') .. ': animation telemetry is unavailable here, the estimate uses hit sizes only')
+            end
+            if boss and now >= nextEst then
+                nextEst = now + 10
+                local text = moveText(Pure.moveEstimates(hist, now, 3))
+                C.moveSummary = text
+                if text ~= '' then C.log('boss moves (estimate from observed gaps, not the game cooldowns): ' .. text) end
+            end
+            task.wait(0.05)
+        end
+        for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+        if boss then C.moveSummary = moveText(Pure.moveEstimates(hist, os.clock(), 3)) C.bossWatch = nil end
     end
 
     -- ---------- one fight routine for every farm ----------
@@ -3419,7 +3670,7 @@ local function buildEngine(C)
                             C.castWhy = 'no line of sight to the target'
                         elseif tp and C.equipWeapon() then
                             aimFn = aimFn or C.makeAimFn(target, o.kind, o.nextList)
-                            C.castNextSkill(tp, aimFn)
+                            if not (o.guardPulsar and C.guardPulsarStep(target, tp, aimFn, on)) then C.castNextSkill(tp, aimFn) end
                         elseif not tp then C.castWhy = 'target has no root part' else C.castWhy = 'equipWeapon failed' end
                         task.wait(0.25)
                     end
@@ -3435,6 +3686,22 @@ local function buildEngine(C)
         local awayAt, recoverCool = nil, 0
         local sightAt, sightBadAt, vantageCool, sightOk, lastSightLog = 0, nil, 0, true, -1e9
         C.noSight = false
+        local stats = { t0 = os.clock(), dmg = 0, hits = 0, big = 0, target = target.name }
+        C.fightStats = stats
+        if o.guardPulsar == nil then
+            o.guardPulsar = false
+            if o.kind == 'boss' and o.label and o.label:find('^Jozu') and tog('GAJozuGuardPulsar', true) then
+                for _, n in ipairs(C.chosenSkills()) do
+                    if n == 'Laser Pulsar' then o.guardPulsar = true end
+                end
+            end
+        end
+        C.excludeSkill = o.guardPulsar and 'Laser Pulsar' or nil
+        C.pulsarHoverUntil = 0
+        task.spawn(function()
+            local okW, errW = pcall(C.watchFight, target, stats, o, on)
+            if not okW then C.log('fight watch error: ' .. tostring(errW)) end
+        end)
         do
             local r0 = C.rootOf(target.model)
             local p0 = r0 and C.toPos(r0.Position)
@@ -3583,6 +3850,8 @@ local function buildEngine(C)
             -- Log 340a2876: standing still 25 studs over the floor with the stamina reserve hit ("fires paused": no air-fire Geppo) drew 8 Flight
             -- Strike notes in 55 s and a kick with Juzo at 8%. After a note, or while fires are paused, hold low instead.
             if o.kind == 'boss' and (os.clock() - (C.flightNoteAt or -1e9) < 30 or GPOMove.stamLocked) then h = math.min(h, 10) end
+            -- the guard-break Pulsar is the one cast that wants a low hover (the beam is 48 long, 6 to 9 wide): only while it charges and fires
+            if os.clock() < (C.pulsarHoverUntil or 0) then h = math.min(h, optv('GAJozuPulsarHover', 4)) end
             local hWanted = h
             h = math.min(h, math.max(3, roomClear - 4)) -- never aim into the ceiling (second floor) above the target
             if h < hWanted - 1 and os.clock() - (C.hoverCapLogAt or -1e9) > 10 then
@@ -3620,7 +3889,12 @@ local function buildEngine(C)
         end
         fighting = false
         C.noNoclipNav, C.noSight = false, false
+        C.excludeSkill, C.pulsarHoverUntil, C.holdOverride = nil, 0, nil
+        stats.secs, stats.killed = os.clock() - fightT0, killed
+        C.lastFight = stats
         C.log(string.format('fight end: %s killed=%s after %.1fs', target.name, tostring(killed), os.clock() - fightT0))
+        C.log(string.format('fight stats: damage taken %.0f in %d hits (biggest %.0f)%s', stats.dmg, stats.hits, stats.big,
+            C.moveSummary ~= '' and (' | moves: ' .. C.moveSummary) or ''))
         return killed
     end
 
@@ -4507,6 +4781,14 @@ local function buildFarms(C)
             Tooltip = 'Needs your spawn point set at Impel Down (Robo NPC). Flies out to the drown spot and sinks; the shark executes you and the game respawns you at your spawn. If you respawn anywhere else, it flies back and stops using this.' })
         g:AddSlider('GAJozuHover', { Text = 'Hover height over Juzo (studs)', Default = 16, Min = 10, Max = 60, Rounding = 0,
             Tooltip = 'How far above Juzo the fight holds you. Log 9801ab10: 33 to 34 studs over the floor drew Greater Flight Strike notes, 21 to 26 drew none. The cave ceiling still caps it (4 studs under the roof). Higher = fewer hits, but the skills need a clear line to him.' })
+        g:AddSlider('GAJozuResumeHP', { Text = 'Resume the fight at HP %', Default = 75, Min = 50, Max = 100, Rounding = 0,
+            Tooltip = 'After a low-HP retreat the farm heals at the cave mouth (Self Repair) and goes back at this HP. Juzo regenerates while you are away, so lower = faster return.' })
+        g:AddToggle('GAJozuGuardPulsar', { Text = 'Guard break: Laser Pulsar when Juzo guards', Default = true,
+            Tooltip = 'Laser Pulsar is held back during the fight and cast only while Juzo is guarding (a child, attribute or animation with block or guard in its name; the fight log shows which signal fired). It turns the body to him and lowers the hover for the cast only. Needs Laser Pulsar ticked in Combat > Skills. Not verified in game: what his guard is called and whether a Pulsar breaks it.' })
+        g:AddSlider('GAJozuPulsarHold', { Text = 'Guard-break Pulsar charge (s)', Default = 2.5, Min = 0.5, Max = 10, Rounding = 1,
+            Tooltip = 'How long the Pulsar charges for a guard break (the game allows up to 10 s). Uncalibrated: longer may outlast his guard.' })
+        g:AddSlider('GAJozuPulsarHover', { Text = 'Hover during the Pulsar (studs)', Default = 4, Min = 2, Max = 12, Rounding = 0,
+            Tooltip = 'Hover height over Juzo only while the Pulsar charges and fires, so the beam (48 studs long, 6 to 9 wide) lines up with him. The normal hover applies the rest of the time.' })
         g:AddInput('GAJozuDrownSpot', { Text = 'Drown spot (x, z)', Default = '2362, -10399', Placeholder = 'x, z',
             Tooltip = 'Open deep water near Turtleback Cove (from your recording: the splash at 2362, -5, -10399).' })
     end
@@ -4710,14 +4992,32 @@ local function buildFarms(C)
             setStatus('Jozu: low HP, retreating to the cave mouth')
             if not C.planTo(ent, alive, 60) then C.log('jozu: the retreat found no way, recovering where I stand') end
         end
-        local t0 = os.clock()
-        while alive() and os.clock() - t0 < 120 do
+        -- Self Repair is a Grounded skill (Cyborg.lua): stand on the floor first
+        hrp = C.root()
+        if hrp and alive() then
+            local fl = GPOSafe.floorY(C.toPos(hrp.Position))
+            if fl and hrp.Position.Y - fl > 3.5 then C.glideRaw({ x = hrp.Position.X, y = fl + 2.5, z = hrp.Position.Z }, alive, 8) end
+        end
+        -- Heal with Self Repair. Juzo can follow to Bomi and hit during the charge, which ends it (and the skill's 25 s cooldown still runs);
+        -- he is pulled back to his spawn afterwards, so the next cast is tried as soon as it is ready and no hit landed in the last 2.5 s.
+        local resume = optv('GAJozuResumeHP', 75) / 100
+        local t0, lastHp, lastHitAt, lastLog = os.clock(), nil, -1e9, 0
+        while alive() and os.clock() - t0 < 150 do
             local h = C.humanoid()
             if not h or h.Health <= 0 then return end
             local f = Pure.healthFraction(h.Health, h.MaxHealth) or 1
-            if f >= 0.8 then return end
+            if f >= resume then return end
+            if lastHp and h.Health < lastHp - 1 then lastHitAt = os.clock() end
+            lastHp = h.Health
+            if os.clock() - lastHitAt > 2.5 and C.castByName('Self Repair') then
+                C.log(string.format('jozu: Self Repair started at %d%% hp', math.floor(f * 100)))
+            end
+            if os.clock() - lastLog > 10 then
+                lastLog = os.clock()
+                C.log(string.format('jozu: recovering, hp %d%%, last hit %.0f s ago, Self Repair: %s', math.floor(f * 100), os.clock() - lastHitAt, tostring(C.byNameWhy or 'not tried yet')))
+            end
             setStatus(string.format('Jozu: recovering HP (%d%%)', math.floor(f * 100)))
-            task.wait(1)
+            task.wait(0.5)
         end
     end
     job('GAAutoJozu', function(alive)
@@ -4749,7 +5049,7 @@ local function buildFarms(C)
                         C.bump('Jozu')
                         juzo.lastKill, juzo.killPos, juzo.needReturn = os.clock(), target.pos, true
                         C.log('jozu: killed')
-                        if C.webhookReward then pcall(C.webhookReward, 'Juzo the Diamondback defeated') end
+                        if C.webhookReward then pcall(C.webhookReward, 'Juzo the Diamondback defeated', nil, C.lastFight) end
                     end
                 else
                     local goal, where, src = jozuLocation()
@@ -7591,7 +7891,7 @@ local function buildWebhook(C)
         scan(C.character())
         return sn
     end
-    local base
+    local base, sessionBase
     local function send(embed)
         if #queue >= 15 then table.remove(queue, 1) end
         embed.footer = { text = 'GPO' }
@@ -7612,7 +7912,15 @@ local function buildWebhook(C)
     end
     -- A report: what was gained since the last report (Peli, EXP, level, bounty, tools that appeared in the backpack). Waits 3 s so the drop has landed.
     -- Nothing gained: grey and "no rewards". Anything gained: the color of the best tool rarity, else Common (white) for currency only.
-    function C.webhookReward(title, extra)
+    local function fmtTime(sec)
+        sec = math.max(0, math.floor((sec or 0) + 0.5))
+        if sec >= 3600 then return string.format('%dh %02dm', sec // 3600, (sec % 3600) // 60) end
+        return string.format('%dm %02ds', sec // 60, sec % 60)
+    end
+    -- session figures for the report: kills of the fought target, fight times, damage, the best rarity dropped, earnings since the script started
+    local session = { t0 = os.clock(), kills = 0, secs = 0, fastest = nil, dmg = 0, hits = 0, best = nil, bestName = nil }
+    -- fight (optional): C.lastFight { secs, dmg, hits, big, killed } adds fight time and damage taken, and counts the kill in the session line.
+    function C.webhookReward(title, extra, fight)
         if not enabled('rewards') or not validUrl(Options.GPOWebhookURL and Options.GPOWebhookURL.Value) then return end
         base = base or snap()
         local before = base
@@ -7621,17 +7929,21 @@ local function buildWebhook(C)
                 local now = snap()
                 base = now
                 local fields, best, any = {}, nil, false
-                local function delta(label, a, b)
+                local shown = {}
+                -- changed: "+gain" with the new total under it (gain and total are the same number space as the stat the game shows)
+                local function delta(label, key, a, b)
                     if a and b and b ~= a then
                         any = true
-                        fields[#fields + 1] = { name = label, value = '`' .. (b > a and '+' or '') .. fmt(b - a) .. '`', inline = true }
+                        shown[key] = true
+                        fields[#fields + 1] = { name = label, value = '`' .. (b > a and '+' or '') .. fmt(b - a) .. '`\nnow `' .. fmt(b) .. '`', inline = true }
                     end
                 end
-                delta('Peli', before.peli, now.peli)
-                delta('EXP', before.exp, now.exp)
-                delta('Bounty', before.bounty, now.bounty)
+                delta('Peli', 'peli', before.peli, now.peli)
+                delta('EXP', 'exp', before.exp, now.exp)
+                delta('Bounty', 'bounty', before.bounty, now.bounty)
                 if before.level and now.level and now.level > before.level then
                     any = true
+                    shown.level = true
                     fields[#fields + 1] = { name = 'Level', value = '`' .. before.level .. ' -> ' .. now.level .. '`', inline = true }
                 end
                 local lines = {}
@@ -7648,6 +7960,33 @@ local function buildWebhook(C)
                 table.sort(lines)
                 if #lines > 0 then fields[#fields + 1] = { name = 'Items', value = table.concat(lines, '\n'):sub(1, 900), inline = false } end
                 for _, f in ipairs(extra or {}) do fields[#fields + 1] = f end
+                -- what the character has now, for the stats that did not change in this report
+                local tot = {}
+                for _, st in ipairs({ { 'Peli', 'peli' }, { 'Bounty', 'bounty' }, { 'EXP', 'exp' }, { 'Level', 'level' } }) do
+                    if now[st[2]] and not shown[st[2]] then tot[#tot + 1] = st[1] .. ' `' .. fmt(now[st[2]]) .. '`' end
+                end
+                if #tot > 0 then fields[#fields + 1] = { name = 'Totals now', value = table.concat(tot, '  |  '), inline = false } end
+                if best and (not session.best or RARITY[best].rank > RARITY[session.best].rank) then session.best = best session.bestName = #lines > 0 and lines[1] or nil end
+                if fight then
+                    fields[#fields + 1] = { name = 'Fight time', value = '`' .. fmtTime(fight.secs) .. '`', inline = true }
+                    fields[#fields + 1] = { name = 'Damage taken', value = string.format('`%s` in %d hits\nbiggest `%s`', fmt(fight.dmg or 0), fight.hits or 0, fmt(fight.big or 0)), inline = true }
+                    if fight.killed and fight.secs then
+                        session.kills = session.kills + 1
+                        session.secs = session.secs + fight.secs
+                        session.dmg = session.dmg + (fight.dmg or 0)
+                        session.hits = session.hits + (fight.hits or 0)
+                        if not session.fastest or fight.secs < session.fastest then session.fastest = fight.secs end
+                        local hours = (os.clock() - session.t0) / 3600
+                        local sl = { string.format('Kill #%d  |  average %s  |  fastest %s', session.kills, fmtTime(session.secs / session.kills), fmtTime(session.fastest)),
+                            string.format('Average damage taken `%s` per kill', fmt(session.dmg / session.kills)) }
+                        if hours > 0.02 then sl[#sl + 1] = string.format('%.1f kills per hour  |  running %s', session.kills / hours, fmtTime(hours * 3600)) end
+                        local sb = sessionBase
+                        if sb and sb.peli and now.peli then sl[#sl + 1] = string.format('Since the script started: Peli `%s`%s', (now.peli - sb.peli >= 0 and '+' or '') .. fmt(now.peli - sb.peli),
+                            (sb.bounty and now.bounty) and string.format(', Bounty `%s`', (now.bounty - sb.bounty >= 0 and '+' or '') .. fmt(now.bounty - sb.bounty)) or '') end
+                        if session.best then sl[#sl + 1] = 'Best drop this session: ' .. session.best .. (session.bestName and (' (' .. session.bestName .. ')') or '') end
+                        fields[#fields + 1] = { name = 'Session', value = table.concat(sl, '\n'):sub(1, 1000), inline = false }
+                    end
+                end
                 local color = GREY
                 if any then color = best and RARITY[best].color or RARITY.Common.color end
                 send({ title = tostring(title):sub(1, 200), description = any and (best and ('Best drop: ' .. best) or 'Rewards') or 'No rewards', color = color, fields = fields })
@@ -7655,8 +7994,8 @@ local function buildWebhook(C)
             if not ok then C.log('webhook: report failed: ' .. tostring(err)) end
         end)
     end
-    C.onCleanup(function() base = nil end)
-    task.delay(6, function() pcall(function() base = base or snap() end) end)
+    C.onCleanup(function() base, sessionBase = nil, nil end)
+    task.delay(6, function() pcall(function() base = base or snap() sessionBase = sessionBase or base end) end)
     g:AddButton({ Text = 'Send a test message', Func = function()
         if type(req) ~= 'function' then return C.notify('This executor has no request function (syn.request / http_request / request).') end
         if not validUrl(Options.GPOWebhookURL.Value) then return C.notify('Paste a valid Discord webhook URL first and press Enter.') end
@@ -7841,6 +8180,7 @@ local function buildTelemetry(C)
                     parts[#parts + 1] = 'target=none'
                 end
                 parts[#parts + 1] = string.format('skill: cast=%s busy=%.1fs', tostring(C.castWhy), math.max(0, C.skillBusyUntil - now))
+                if ft and now - (C.fightAt or 0) < 1.5 and C.moveSummary and C.moveSummary ~= '' then parts[#parts + 1] = 'boss moves (est): ' .. C.moveSummary end
                 if C.navNote and now - (C.navAt or 0) < 2 then parts[#parts + 1] = 'nav: ' .. C.navNote end
                 local nearP = 0
                 for _, p in ipairs(Players:GetPlayers()) do
