@@ -2115,7 +2115,8 @@ local function buildEngine(C)
             local t = C.trip
             if t then C.log(string.format('trip end: %s %s after %.0f s', t.label, ok and 'arrived' or 'stopped', os.clock() - t.startAt)) end
             C.trip = nil
-            if frame then frame.Visible = false end
+            -- Log f59aa9f0: this threw "cannot access 'Instance' (lacking capability Plugin)" and ended the Juzo job for 40 minutes. Cosmetic: never throw.
+            if frame then pcall(function() frame.Visible = false end) end
         end
         task.spawn(function()
             while not C.unloaded do
@@ -3430,6 +3431,7 @@ local function buildEngine(C)
         local roomAt, roomClear, lineAt, lineBlocked = 0, 60, 0, false
         local hpMark, hpAt = target.hum.Health, os.clock()
         local fightT0 = os.clock()
+        local lastTargetPct, lastTargetPos
         local awayAt, recoverCool = nil, 0
         local sightAt, sightBadAt, vantageCool, sightOk, lastSightLog = 0, nil, 0, true, -1e9
         C.noSight = false
@@ -3441,7 +3443,20 @@ local function buildEngine(C)
                 tostring(o.kind), tostring(o.style), tostring(o.dist), tostring(o.height), tostring(o.m1), tostring(o.skills), tostring(o.dive)))
         end
         while alive() do
-            if not target.model.Parent or target.hum.Health <= 0 then killed = true break end
+            if not target.model.Parent or target.hum.Health <= 0 then
+                -- Log f59aa9f0: after a grip death and respawn the boss model streamed out, this counted as a kill, and the Juzo job flew a 5000 stud
+                -- drown trip from Impel Down. A removed model is a kill only when it was nearly dead and we were close to it.
+                if target.hum.Health <= 0 then killed = true
+                else
+                    local hrpK = C.root()
+                    local near = hrpK and lastTargetPos and Pure.dist(C.toPos(hrpK.Position), lastTargetPos) < 300
+                    killed = (lastTargetPct or 1) <= 0.15 and near and true or false
+                    C.log(string.format('fight: %s left the world at %s%% hp, %s: %s', target.name, tostring(math.floor((lastTargetPct or 1) * 100)), near and 'close by' or 'far away', killed and 'counted as a kill' or 'NOT counted as a kill'))
+                end
+                break
+            end
+            lastTargetPct = Pure.healthFraction(target.hum.Health, target.hum.MaxHealth)
+            do local rr = C.rootOf(target.model) lastTargetPos = rr and C.toPos(rr.Position) or lastTargetPos end
             local reason = C.pauseReason(o.kind)
             if reason then C.setStatus('paused: ' .. reason) task.wait(0.5) break end
             -- stall: no damage landed for 25 s (other floor, unreachable, invulnerable until something else dies): skip it for 45 s
@@ -3633,7 +3648,21 @@ local function buildEngine(C)
                     end
                 end
                 task.spawn(function()
-                    body(function() return C.jobs[id] == mine and Toggles[id].Value end)
+                    -- An error in a job body used to end the job silently (log f59aa9f0: 40 minutes frozen after a GUI error). It is logged with a
+                    -- traceback and the body is started again after 2 s, up to 25 times, while the toggle stays on.
+                    local function aliveFn() return C.jobs[id] == mine and Toggles[id].Value end
+                    local restarts = 0
+                    while aliveFn() do
+                        local ok, err = xpcall(body, function(e)
+                            local tb = (debug and debug.traceback) and debug.traceback('', 2) or ''
+                            return tostring(e) .. ' | ' .. tostring(tb):gsub('\n', ' / '):sub(1, 700)
+                        end, aliveFn)
+                        if ok then break end
+                        restarts = restarts + 1
+                        C.log(string.format('job %s: error %s (restart %d/25)', id, tostring(err), restarts))
+                        if restarts >= 25 then C.log('job ' .. id .. ': too many errors, stopping it') break end
+                        task.wait(2)
+                    end
                     if C.jobs[id] == mine then C.setStatus('idle') end
                 end)
             end
@@ -4671,12 +4700,35 @@ local function buildFarms(C)
         local t0 = os.clock()
         while alive() and os.clock() - t0 < secs and C.character() == char0 do task.wait(0.25) end
     end
+    -- Log f59aa9f0: HP went 2000 to 80 over 25 s next to Juzo while the fight sat paused ("health below limit"), then a grip killed the character.
+    -- Low HP now flies to the cave mouth (the Bomi NPC outside it) and waits there until HP is back to 80%.
+    local function recoverHp(alive, near)
+        local ent = near and C.turtlebackEntrance(near)
+        local hrp = C.root()
+        if ent and hrp and Pure.flatDist(C.toPos(hrp.Position), ent) > 40 then
+            C.log('jozu: HP low, retreating to the cave mouth to recover')
+            setStatus('Jozu: low HP, retreating to the cave mouth')
+            if not C.planTo(ent, alive, 60) then C.log('jozu: the retreat found no way, recovering where I stand') end
+        end
+        local t0 = os.clock()
+        while alive() and os.clock() - t0 < 120 do
+            local h = C.humanoid()
+            if not h or h.Health <= 0 then return end
+            local f = Pure.healthFraction(h.Health, h.MaxHealth) or 1
+            if f >= 0.8 then return end
+            setStatus(string.format('Jozu: recovering HP (%d%%)', math.floor(f * 100)))
+            task.wait(1)
+        end
+    end
     job('GAAutoJozu', function(alive)
         local nextPosterAt, lastStream, deadSince, failedTrips = 0, 0, nil, 0
         while alive() do
             local charAtStart = C.character()
             local reason = C.pauseReason('boss')
-            if reason then setStatus('paused: ' .. reason) task.wait(1)
+            if reason == 'health below limit' then
+                local goal0 = jozuLocation()
+                recoverHp(alive, goal0)
+            elseif reason then setStatus('paused: ' .. reason) task.wait(1)
             else
                 local patterns = juzoPatterns()
                 local matches = {}
@@ -4685,6 +4737,10 @@ local function buildFarms(C)
                 end
                 if #matches == 0 then matches = C.liveMobs(patterns) end -- not listed under Replication.Bosses
                 local target = C.nearestOf(matches)
+                if target then -- a model that is streamed in but 700+ studs away is not a fight yet: travel first (log f59aa9f0: fight started at 4292 studs)
+                    local hrpT = C.root()
+                    if hrpT and Pure.flatDist(C.toPos(hrpT.Position), target.pos) > 700 then target = nil end
+                end
                 if target then
                     deadSince = nil
                     if not juzo.lastSeen or os.clock() - juzo.lastSeen > 60 then C.log(string.format('jozu: "%s" is live at (%.0f, %.0f, %.0f)', target.name, target.pos.x, target.pos.y, target.pos.z)) end
