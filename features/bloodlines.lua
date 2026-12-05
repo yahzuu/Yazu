@@ -1937,8 +1937,10 @@ ParryGrp:AddToggle('BL_ParryPlayers', { Text = 'Also parry other players', Defau
 ParryGrp:AddToggle('BL_ParryLearn', { Text = 'Learn attack animations from hits I take', Default = true })
 ParryGrp:AddInput('BL_ParryInclude', { Default = '', Text = 'Always parry animation ids', Placeholder = '123456, 789012' })
 ParryGrp:AddInput('BL_ParryExclude', { Default = '', Text = 'Never parry animation ids', Placeholder = '123456, 789012' })
-ParryGrp:AddToggle('BL_ParrySmart', { Text = 'Smart timing (trains itself)', Default = true,
-    Tooltip = 'Learns, per enemy animation, how long after it starts the hit lands, then raises Block just before that moment (a perfect guard window is about 0.6 s). It adjusts the lead from what the server answers: PerfectGuarded keeps it, BlockedAttack means too early, a hit with no block up means too late. Saved between sessions.' })
+local PARRY_MODE_SMART, PARRY_MODE_PERFECT, PARRY_MODE_REGULAR = 'Smart (perfect, else regular)', 'Perfect only', 'Regular only'
+ParryGrp:AddDropdown('BL_ParryMode', { Text = 'Block Type', Default = PARRY_MODE_SMART,
+    Values = { PARRY_MODE_SMART, PARRY_MODE_PERFECT, PARRY_MODE_REGULAR },
+    Tooltip = 'Regular block: held up around the attack, takes less damage. Perfect block: Block raised just before the hit lands (inside about 0.6 s of the call), which stuns the attacker. Smart: perfect once it knows that animation\'s timing (learned from the hits and guards you take, saved between sessions), a regular block until then. Perfect only: skips animations whose timing is not learned yet. Regular only: never uses timing.' })
 ParryGrp:AddToggle('BL_ParryFace', { Text = 'Face the attacker when blocking', Default = true,
     Tooltip = 'The study notes say blocks only work when you face the attacker. Turns your character toward the enemy (no movement) as the block goes up.' })
 ParryGrp:AddToggle('BL_ParryOnMelee', { Text = 'Trigger: enemy MeleeCooldown on (never fired in the log)', Default = false })
@@ -2041,11 +2043,17 @@ do
         local delay = Options.BL_ParryDelay.Value
         local hold = Options.BL_ParryHold.Value
         local planned = false
-        local profile = Toggles.BL_ParrySmart.Value and id and parry.model[id] or nil
+        local mode = Options.BL_ParryMode.Value
+        local profile = (mode ~= PARRY_MODE_REGULAR) and id and parry.model[id] or nil
+        if mode == PARRY_MODE_PERFECT and not (profile and #profile.s >= PARRY_PLAN.minSamples) then
+            logParry(string.format('skip %s %s: perfect only, timing of this animation not learned yet (it learns from hits)', model.Name, why))
+            return
+        end
         if profile then
             local startDelay, planHold, state = Pure.parryPlan(profile, PARRY_PLAN)
             if startDelay then
                 delay, hold, planned = startDelay, planHold, true
+                if mode == PARRY_MODE_PERFECT then hold = math.min(hold, math.max(profile.lead, 0.05) + PARRY_PLAN.tail + 0.15) end
                 parry.plan = { id = id, at = os.clock() }
             elseif planHold == 'rare' or state == 'rare' then
                 logParry(string.format('skip %s %s: this animation rarely connects (%d hits, %d whiffs)', model.Name, why, profile.h, profile.m))
@@ -2303,7 +2311,7 @@ do
     end
     ParryGrp:AddButton({ Text = 'Show Parry Stats', Func = function()
         local s = parry.stats
-        Library:Notify(string.format('Perfect guards %d, blocked hits %d, guard breaks %d, Block refused %d', s.perfect, s.blocked, s.broken, s.refused), 8)
+        Library:Notify(string.format('Perfect blocks %d, regular blocks %d, guard breaks %d, Block refused %d', s.perfect, s.blocked, s.broken, s.refused), 8)
     end })
 
     local function onDamaged(amount)
@@ -2528,6 +2536,27 @@ EspGrp:AddSlider('BL_EspMaxHighlights', { Text = 'Highlight Nearest Players', De
 spacer(EspGrp, 'NPC labels')
 EspGrp:AddToggle('BL_EspStatus', { Text = 'NPC Status (stun, block, skill)', Default = true })
 EspGrp:AddSlider('BL_EspDistance', { Text = 'Max Distance', Default = 1000, Min = 100, Max = 5000, Rounding = 0 })
+
+-- The player labels are always on: a saved config must not hide them (yours had half of them switched off). They are set on
+-- here, kept on for the first 20 s while configs autoload, and are not written to configs (see main.lua).
+local ESP_ALWAYS = { 'BL_EspPlayers', 'BL_EspSmart', 'BL_EspClan', 'BL_EspVillage', 'BL_EspChakraBar', 'BL_EspBlood', 'BL_EspBloodline' }
+State.BloodlinesEspAlways = ESP_ALWAYS
+do
+    local function enforce()
+        for _, idx in ipairs(ESP_ALWAYS) do
+            local toggle = Toggles[idx]
+            if toggle and toggle.Value ~= true then toggle:SetValue(true) end
+        end
+    end
+    enforce()
+    task.spawn(function()
+        local untilT = os.clock() + 20
+        while os.clock() < untilT do
+            task.wait(1)
+            enforce()
+        end
+    end)
+end
 
 local function adorneeOf(inst)
     if not inst then return nil end
