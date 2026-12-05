@@ -5689,37 +5689,115 @@ local function buildFarms(C)
     end, true)
 
     -- ---------- bounty ----------
+    -- Auto Bounty. Logs fbfef557 and c05ecbe6: the models in workspace.BountyCharacters are parked stubs at (0, 99999, 0) (the recording's
+    -- snapshots show the same for Borj, Ryuma and Ghost Princess), so flying to them goes into the void. The real hunted NPC has to be found
+    -- another way: a live boss of that name (like Auto Jozu, which waits for Juzo to stream in), or the poster's own Hunting ObjectValue
+    -- (the poster script reads Hunting.Value:GetPivot() for its marker), which is empty until the server fills it.
+    local bountyProbeAt = {}
+    local function realPos(model)
+        local r = model and model.Parent and C.rootOf(model)
+        if not r then return nil end
+        local p = C.toPos(r.Position)
+        if p.y > 5000 or p.y < -2000 or (p.x == 0 and p.z == 0) then return nil end
+        return p
+    end
+    local function posterTool(name)
+        local LPx, want = C.LocalPlayer, tostring(name):lower()
+        for _, holder in ipairs({ LPx:FindFirstChildOfClass('Backpack'), LPx.Character }) do
+            for _, t in ipairs(holder and holder:GetChildren() or {}) do
+                if t:IsA('Tool') and t.Name:lower():find('poster', 1, true) and t.Name:lower():find(want, 1, true) then return t end
+            end
+        end
+        return nil
+    end
+    -- where the real boss is: { model, hum, name, pos } or nil (with the reason logged at most every 30 s)
+    local function resolveBounty(name, alive)
+        for _, b in ipairs(C.liveBosses()) do -- a live boss of that name that is not the stub
+            if b.name:lower() == name:lower() and b.model.Parent ~= workspace:FindFirstChild('BountyCharacters') and realPos(b.model) then return b end
+        end
+        local mobs = C.liveMobs and C.liveMobs({ name }) or {}
+        for _, b in ipairs(mobs) do
+            if b.model.Parent ~= workspace:FindFirstChild('BountyCharacters') and realPos(b.model) then return b end
+        end
+        local tool = posterTool(name)
+        local function fromPoster()
+            local hv = tool and tool:FindFirstChild('Hunting')
+            local m = hv and hv.Value
+            local p = m and realPos(m)
+            if p then return { model = m, hum = m:FindFirstChildOfClass('Humanoid'), name = name, pos = p } end
+            return nil, hv and hv.Value
+        end
+        local hit, hval = fromPoster()
+        if hit then return hit end
+        if tool and tool.Parent ~= C.character() then -- the poster's own script only shows its marker while it is equipped
+            local hum = C.humanoid()
+            if hum then pcall(function() hum:EquipTool(tool) end) task.wait(1.2) end
+            hit, hval = fromPoster()
+            if hit then return hit end
+        end
+        if os.clock() - (bountyProbeAt[name] or -99) > 30 then
+            bountyProbeAt[name] = os.clock()
+            local render = tool and tool:FindFirstChild('Render')
+            local rm = render and render.Value
+            C.log(string.format('bounty: where is %s? poster=%s, Hunting.Value=%s, Render.Value=%s at %s, no live boss of that name outside BountyCharacters',
+                name, tool and tool.Name or 'none', hval and hval:GetFullName() or 'empty', rm and rm:GetFullName() or 'none',
+                (rm and C.rootOf(rm)) and string.format('(%.0f, %.0f, %.0f)', rm.PrimaryPart and rm.PrimaryPart.Position.X or 0, rm.PrimaryPart and rm.PrimaryPart.Position.Y or 0, rm.PrimaryPart and rm.PrimaryPart.Position.Z or 0) or '?'))
+        end
+        return nil
+    end
     job('GABounty', function(alive)
         while alive() do
             local reason = C.pauseReason('boss')
             if reason then setStatus('paused: ' .. reason) task.wait(1)
             else
-                local list = {}
                 local bc = workspace:FindFirstChild('BountyCharacters')
+                local named = Pure.splitList(Options.GABountyBosses.Value)
+                local names, seen = {}, {}
                 for _, m in ipairs(bc and bc:GetChildren() or {}) do
-                    local h, r = m:FindFirstChildOfClass('Humanoid'), C.rootOf(m)
-                    -- BountyCharacters also holds a copy of every PLAYER with a bounty (attribute NPC = false, your own name included): log fbfef557 targeted "Robloxiandellow"
+                    -- BountyCharacters also holds a copy of every PLAYER with a bounty (attribute NPC = false, your own name included)
                     local isNpc = m:GetAttribute('NPC') ~= false and m.Name ~= C.LocalPlayer.Name and not game:GetService('Players'):FindFirstChild(m.Name)
-                    if isNpc and h and r and h.Health > 0 and m ~= C.character() then
-                        list[#list + 1] = { model = m, hum = h, name = m.Name, pos = C.toPos(r.Position) }
+                    local h = m:FindFirstChildOfClass('Humanoid')
+                    if isNpc and h and h.Health > 0 and not seen[m.Name] then
+                        seen[m.Name] = true
+                        names[#names + 1] = { name = m.Name, stub = m, named = Pure.matchesAny(m.Name, named) }
                     end
                 end
-                local named = Pure.splitList(Options.GABountyBosses.Value)
-                for _, b in ipairs(C.liveBosses()) do
-                    if Pure.matchesAny(b.name, named) then list[#list + 1] = b end
-                end
-                local target = C.nearestOf(list)
-                if target then
-                    local onBoard = bc and bc:FindFirstChild(target.name)
-                    if tog('GABountyBoard', true) and C.takeBoardPoster and onBoard then
-                        local okP = C.takeBoardPoster(onBoard, alive)
-                        if not okP then C.log('bounty: no poster for ' .. target.name .. ', fighting anyway') end
+                table.sort(names, function(a, b) if a.named ~= b.named then return a.named end return a.name < b.name end)
+                local fought, unresolved = false, {}
+                for _, n in ipairs(names) do
+                    if not alive() then break end
+                    if tog('GABountyBoard', true) and C.takeBoardPoster then
+                        if not C.takeBoardPoster(n.stub, alive) then C.log('bounty: no poster for ' .. n.name) end
                         if not alive() then break end
                     end
-                    if bossFight(target, alive, 'Bounty: ') then C.bump('Bounty') end
-                else
-                    setStatus('bounty: no target loaded (BountyCharacters empty, no named boss live)')
-                    task.wait(2)
+                    local tgt = resolveBounty(n.name, alive)
+                    if tgt then
+                        local here = C.root() and C.toPos(C.root().Position)
+                        if here and Pure.flatDist(here, tgt.pos) > 250 then
+                            setStatus('bounty: flying to ' .. n.name)
+                            C.log(string.format('bounty: %s is at (%.0f, %.0f, %.0f), %.0f studs away, travelling', n.name, tgt.pos.x, tgt.pos.y, tgt.pos.z, Pure.flatDist(here, tgt.pos)))
+                            C.travelTo({ x = tgt.pos.x, y = tgt.pos.y + 6, z = tgt.pos.z }, alive, 400, 'Bounty: ' .. n.name)
+                            local t0 = os.clock()
+                            tgt = nil
+                            while alive() and os.clock() - t0 < 12 and not tgt do -- it streams in once you are close
+                                tgt = resolveBounty(n.name, alive)
+                                if not tgt then task.wait(1) end
+                            end
+                        end
+                        if tgt and alive() then
+                            if bossFight(tgt, alive, 'Bounty: ') then C.bump('Bounty') end
+                            fought = true
+                            break
+                        end
+                    else
+                        unresolved[#unresolved + 1] = n.name
+                    end
+                end
+                if not fought and alive() then
+                    if #names == 0 then setStatus('bounty: no NPC bounty loaded (BountyCharacters has none)')
+                    elseif #unresolved > 0 then setStatus('bounty: location of ' .. table.concat(unresolved, ', ') .. ' not revealed yet (see the log)')
+                    else setStatus('bounty: waiting') end
+                    task.wait(5)
                 end
             end
         end
