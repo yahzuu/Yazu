@@ -2578,10 +2578,14 @@ local function npcStatusText(model)
     return '\n[' .. table.concat(parts, ', ') .. ']'
 end
 
--- One line each: 'HP 900/1000'. Callers put it on its own line.
-local function healthLine(hum)
+-- 'HP 900 / 1000' ; with withPercent 'HP 900 / 1000  (90%)'. Callers put it on its own line.
+local function healthLine(hum, withPercent)
     if not hum then return nil end
-    return string.format('HP %d / %d', math.floor(hum.Health), math.floor(hum.MaxHealth))
+    local text = string.format('HP %d / %d', math.floor(hum.Health), math.floor(hum.MaxHealth))
+    if withPercent and hum.MaxHealth > 0 then
+        text = text .. string.format('  (%d%%)', math.floor(hum.Health / hum.MaxHealth * 100 + 0.5))
+    end
+    return text
 end
 
 -- ---------------------------------------------------------------
@@ -2720,7 +2724,7 @@ local function collectMarkers(add)
             local root = model:FindFirstChild('HumanoidRootPart')
             if not root then return end
             local text = model.Name
-            local npcHp = healthLine(model:FindFirstChildOfClass('Humanoid'))
+            local npcHp = healthLine(model:FindFirstChildOfClass('Humanoid'), true)
             if npcHp then text = text .. '\n' .. npcHp end
             if combat and Toggles.BL_EspStatus.Value then text = text .. npcStatusText(model) end
             add(model, root, combat and model or nil, text, combat and 'BL_EspCombatColor' or 'BL_EspDialogColor')
