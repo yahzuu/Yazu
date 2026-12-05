@@ -429,6 +429,60 @@ function Pure.itemChanged(before, after)
 end
 
 -- 'QuestA, QuestB@Npc Name' -> { { quest = 'QuestA' }, { quest = 'QuestB', npc = 'Npc Name' } }; separators , ; newline.
+-- npcTable: the game's NPC table (name -> dialogue tree). Every string under a key `Quest` or `QuestName` is a quest offered by
+-- that NPC. Returns an array of { quest, npc } sorted by quest name, one entry per quest (first NPC by name wins).
+function Pure.questIndex(npcTable, maxNodes)
+    local found, order = {}, {}
+    local nodes = 0
+    local names = {}
+    for npcName in pairs(npcTable) do if type(npcName) == 'string' then names[#names + 1] = npcName end end
+    table.sort(names)
+    local function walk(value, npcName, depth, seen)
+        if depth > 8 or nodes > maxNodes or seen[value] then return end
+        seen[value] = true
+        for k, v in pairs(value) do
+            nodes = nodes + 1
+            if (k == 'Quest' or k == 'QuestName') and type(v) == 'string' and v ~= '' and #v <= 60 and not found[v] then
+                found[v] = npcName
+                order[#order + 1] = v
+            end
+            if type(v) == 'table' then walk(v, npcName, depth + 1, seen) end
+        end
+    end
+    for _, npcName in ipairs(names) do
+        if type(npcTable[npcName]) == 'table' then walk(npcTable[npcName], npcName, 0, {}) end
+    end
+    table.sort(order)
+    local list = {}
+    for _, quest in ipairs(order) do list[#list + 1] = { quest = quest, npc = found[quest] } end
+    return list
+end
+
+-- mode: 'Typed list' | 'Starter set' | 'All discovered'. typed = parseQuestList(...) entries (always kept, first, with their NPC);
+-- starter = names; index = Pure.questIndex(...) entries (may be empty when the game could not be read).
+function Pure.questPlan(mode, typed, starter, index)
+    local out, seen = {}, {}
+    local function add(quest, npc)
+        if quest and not seen[quest] then
+            seen[quest] = true
+            out[#out + 1] = { quest = quest, npc = npc }
+        end
+    end
+    local npcOf = {}
+    for _, e in ipairs(index) do npcOf[e.quest] = e.npc end
+    for _, e in ipairs(typed) do add(e.quest, e.npc or npcOf[e.quest]) end
+    if mode == 'Starter set' then
+        for _, name in ipairs(starter) do
+            if #index == 0 or npcOf[name] then add(name, npcOf[name]) end
+        end
+    elseif mode == 'All discovered' then
+        for _, e in ipairs(index) do
+            if not string.find(e.quest, 'PROPOSAL', 1, true) then add(e.quest, e.npc) end
+        end
+    end
+    return out
+end
+
 function Pure.parseQuestList(text)
     local list, seen = {}, {}
     for token in string.gmatch(text or '', '[^,;\n]+') do
@@ -566,6 +620,13 @@ local BUILD = {
     QuestPaceSeconds    = 4,      -- the game's own gap between the probe and the start (4.2 s in the recording)
     QuestRepeatAfter    = 120,    -- seconds before a finished quest may be looked at again (uncalibrated)
     QuestMaxStartsPerHour = 12,   -- uncalibrated safety cap
+    -- Starter set. Names are quest names from your GameManager dumps (BL_Quests_*.txt); which ones to include comes from the study
+    -- notes: quests the hubs repeat (Wraps, Sharkman, InnKeeper, Slowcoach, Avalanche, Chakra Crops, Samurai's Retribution,
+    -- Damsel, Flower Bouquet, Training Bells = Parkour Training) and the repeatable NPCs in B12 (Jobless Farmer, Notorious
+    -- Negotiator, Sword Of Mello, Frosty Facilitator). Each name is checked against the live game before it is used.
+    StarterQuests = { 'Combat Training', 'Parkour Training', 'Flower Bouquet', 'Bracelet Retrieval', 'Wraps Retrieval',
+        'Quenching Thirst', "InnKeeper's Reunion", 'A Run For Your Life', 'Avalanche', 'Search For The Chakra Crops',
+        "Samurai's Retribution", 'Hostage Retrieval', 'Hostage Retrieval 2' },
     QuestProgressAction = 'GetQuestProgress',
     QuestStartAction    = 'StartQuest',
     QuestStartArg       = 2,
@@ -3089,7 +3150,9 @@ end
 --  only "Start" is known. UNVERIFIED in game: whether the server needs you near the quest giver (use Name@Npc).
 -- ================================================================
 
-AutoGrp:AddInput('BL_QuestNames', { Default = '', Text = 'Quest names', Placeholder = 'Quest, Quest@Npc Name' })
+AutoGrp:AddDropdown('BL_QuestMode', { Text = 'Quests To Run', Default = 'Starter set', Values = { 'Starter set', 'All discovered', 'Typed list' },
+    Tooltip = 'Starter set: repeatable early quests from your dumps, checked against the live game. All discovered: every quest the game lists (except proposals). Typed list: only the names below. Names typed below are always added.' })
+AutoGrp:AddInput('BL_QuestNames', { Default = '', Text = 'Extra quest names (optional)', Placeholder = 'Quest, Quest@Npc Name' })
 AutoGrp:AddSlider('BL_QuestInterval', { Text = 'Quest Check Interval (s)', Default = 8, Min = 2, Max = 120, Rounding = 0 })
 AutoGrp:AddToggle('BL_AutoQuest', { Text = 'Auto Quest (accept and turn in)', Default = false,
     Tooltip = 'Calls GetQuestProgress for each listed quest and StartQuest when the status is Start. Statuses are logged. Untested in game.' })
@@ -3123,6 +3186,40 @@ local function dialogNpcCFrame(name)
     return nil
 end
 
+-- Reads the game's own NPC table (the same module the Discover button reads) once per Refresh. Empty when it cannot be read.
+local questIndexCache
+local function questIndex(refresh)
+    if questIndexCache and not refresh then return questIndexCache end
+    local index = {}
+    if type(getloadedmodules) == 'function' then
+        local okModules, modules = pcall(getloadedmodules)
+        if okModules and type(modules) == 'table' then
+            for _, module in ipairs(modules) do
+                local ok, data = pcall(require, module)
+                if ok and type(data) == 'table' and type(rawget(data, 'NPC')) == 'table' then
+                    local found = Pure.questIndex(data.NPC, 30000)
+                    if #found > #index then index = found end
+                end
+            end
+        end
+    end
+    questIndexCache = index
+    return index
+end
+
+local function activeQuestList()
+    return Pure.questPlan(Options.BL_QuestMode.Value, Pure.parseQuestList(Options.BL_QuestNames.Value), BUILD.StarterQuests, questIndex(false))
+end
+
+AutoGrp:AddButton({ Text = 'Show Quest List', Func = function()
+    local index = questIndex(true)
+    local list = activeQuestList()
+    local names = {}
+    for i, e in ipairs(list) do names[i] = e.quest .. (e.npc and ('@' .. e.npc) or '') end
+    Library:Notify(string.format('%d quests found in the game, %d will run (%s): %s', #index, #list, Options.BL_QuestMode.Value,
+        #names > 0 and table.concat(names, ', ') or 'none'), 15)
+end })
+
 -- One quest at a time, in the order of the list, paced like the game's own dialogue:
 --   nothing running  -> probe the listed quests in order (at most 3 per pass); the first "Start" one is travelled to (if an NPC is
 --                       given), waited on for QuestPaceSeconds, then GetQuestProgress + StartQuest, and becomes the current quest
@@ -3136,11 +3233,11 @@ local function probeQuest(name)
 end
 
 local function questPass(state)
-    local list = Pure.parseQuestList(Options.BL_QuestNames.Value)
+    local list = activeQuestList()
     if #list == 0 then
         if not state.warned then
             state.warned = true
-            Library:Notify('Auto Quest: no quest names set; type the quest names you want')
+            Library:Notify('Auto Quest: no quests to run (mode ' .. tostring(Options.BL_QuestMode.Value) .. '); use Show Quest List')
         end
         return
     end
