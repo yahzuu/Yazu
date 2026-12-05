@@ -15,6 +15,9 @@
 --            Settings flags, quest and board state
 --    gui     text that shows up on screen (dialogue, quest and notification labels) and chat lines
 --    prompt  ProximityPrompts you trigger;  click  what you click in the world (path, class, ClickDetector?)
+--    kf      animation keyframe names as they are reached (attack hit frames show up here)
+--    hp      every change of your own health;  track  your position, velocity and state four times a second
+--    alert   written the moment the game's own script sends BanMe: what this script had on and where you were
 --    key     keys you press (never while a text box has focus);  mark  notes from "Mark moment"
 --  Limits: other players' own remote calls never reach your client, so "out" is only you; their skills show up as
 --  "in" events and "anim" lines. RemoteFunction.OnClientInvoke is not observable from here. Nothing in this file
@@ -163,8 +166,9 @@ return function(State, Tabs, Services, Library)
         NPC_RADIUS = 300,          -- studs: NPCs inside this distance get animation watchers and snapshot lines
         SNAP_NPCS = 10, SNAP_PLAYERS = 12,
         VALUE_CAP = 120,           -- values listed per root in a snapshot
-        WATCH_VALUE_CAP = 150,     -- ValueBase.Changed connections for my own status values
+        WATCH_VALUE_CAP = 300,     -- ValueBase.Changed connections for my own status values
         TREE_CAP = 400,
+        TRACK_EVERY = 0.25,        -- seconds between motion rows
         QUIET = {},                -- remote names that carry nothing useful; filled from the log's top counts, not guessed
     }
     local SLOT_KEY = '__YazuBLRecSlot'
@@ -319,7 +323,7 @@ return function(State, Tabs, Services, Library)
     local slot = genv[SLOT_KEY]
     if not slot then slot = { installed = false, active = nil } genv[SLOT_KEY] = slot end
 
-    local function describeCall(self, method, args)
+    local function describeCall(self, method, args, ours)
         local list = {}
         for i = 1, math.min(args.n, 8) do list[i] = args[i] end
         local src
@@ -327,11 +331,27 @@ return function(State, Tabs, Services, Library)
             local ok, s = pcall(getcallingscript)
             if ok and typeof(s) == 'Instance' then src = path(s) end
         end
-        return { self = self, method = method, list = list, argc = args.n, src = src }
+        return { self = self, method = method, list = list, argc = args.n, src = src, ours = ours == true }
     end
 
+    local function scriptTogglesOn()
+        local on = {}
+        for id, t in pairs(Toggles) do
+            if type(t) == 'table' and t.Value == true and string.sub(id, 1, 3) ~= 'BLR' then on[#on + 1] = id end
+        end
+        table.sort(on)
+        return on
+    end
+
+    local lastTrack = nil
     local function recordOut(call, returned)
         local self = call.self
+        if call.ours and not Toggles.BLROurs.Value then return end
+        if call.list[1] == 'BanMe' and not counts.__banAlert then
+            -- the first anti-cheat report of the session: keep what this script was doing and where the character was
+            counts.__banAlert = true
+            writeBulk('alert', { kind = 'BanMe', reason = clean(call.list[2]), src = call.src, scriptToggles = scriptTogglesOn(), lastTrack = clean(lastTrack) })
+        end
         if CFG.QUIET[self.Name] then
             local sig = Pure.signature(self.Name, call.list)
             counts['out:' .. sig] = (counts['out:' .. sig] or 0) + 1
@@ -359,10 +379,10 @@ return function(State, Tabs, Services, Library)
             local method = getnamecallmethod()
             local active = slot.active
             if active and (method == 'FireServer' or method == 'InvokeServer') then
-                local ours = type(checkcaller) == 'function' and checkcaller()
-                if not ours and typeof(self) == 'Instance' then
+                local ours = type(checkcaller) == 'function' and checkcaller() == true
+                if typeof(self) == 'Instance' then
                     local args = table.pack(...)
-                    local okCall, call = pcall(describeCall, self, method, args)
+                    local okCall, call = pcall(describeCall, self, method, args, ours)
                     if okCall and method == 'InvokeServer' then
                         -- keep the server's answer: this is where quest, fruit and other return shapes become known
                         if setnamecallmethod then pcall(setnamecallmethod, method) end
@@ -412,6 +432,8 @@ return function(State, Tabs, Services, Library)
     --  3. animations: me, every other player, NPCs near me
     -- ============================================================
     local animWatched, animCount = {}, 0
+    local valueRoots = {}
+    local watchValuesUnder
     local function watchAnimator(model, who)
         if animWatched[model] or animCount >= CFG.MAX_ANIM_WATCH then return end
         local hum = model:FindFirstChildOfClass('Humanoid')
@@ -422,10 +444,21 @@ return function(State, Tabs, Services, Library)
         keep(animator.AnimationPlayed:Connect(function(track)
             if not rec.on or not Toggles.BLRAnim.Value then return end
             local ok, id = pcall(function() return track.Animation and track.Animation.AnimationId or '' end)
-            throttled('anim', who .. '|' .. track.Name, function()
+            local digits = ok and string.match(tostring(id), '%d+') or track.Name
+            -- keyed by animation id, not track name: NPC tracks are all called "Animation"
+            throttled('anim', who .. '|' .. digits, function()
                 return { who = who, anim = track.Name, id = ok and id or '', len = track.Length,
-                    prio = tostring(track.Priority), loop = track.Looped, kind = npcKind(model) }
+                    prio = tostring(track.Priority), loop = track.Looped, kind = npcKind(model), speed = track.Speed }
             end)
+            if not track.Looped and Toggles.BLRAnim.Value then
+                local startedAt = os.clock()
+                track.KeyframeReached:Connect(function(name)
+                    if not rec.on then return end
+                    throttled('kf', who .. '|' .. digits .. '|' .. tostring(name), function()
+                        return { who = who, id = digits, keyframe = tostring(name), at = math.floor((os.clock() - startedAt) * 1000) / 1000 }
+                    end)
+                end)
+            end
         end))
         keep(model.AncestryChanged:Connect(function(_, parent)
             if not parent then animWatched[model] = nil animCount = math.max(0, animCount - 1) end
@@ -438,7 +471,14 @@ return function(State, Tabs, Services, Library)
         end
         eachNpcModel(function(m)
             local d = distanceTo(m)
-            if d and d <= CFG.NPC_RADIUS then watchAnimator(m, m.Name) end
+            if d and d <= CFG.NPC_RADIUS then
+                watchAnimator(m, m.Name)
+                local settings = m:FindFirstChild('Settings')
+                if settings and not valueRoots[settings] then
+                    valueRoots[settings] = true
+                    watchValuesUnder(settings)
+                end
+            end
         end)
     end
 
@@ -473,7 +513,7 @@ return function(State, Tabs, Services, Library)
             throttled('value', v.Name, function() return { path = path(v), value = clean(val) } end)
         end))
     end
-    local function watchValuesUnder(root)
+    function watchValuesUnder(root)
         if not root then return end
         for _, d in ipairs(root:GetDescendants()) do
             if d:IsA('ValueBase') then watchValue(d) end
@@ -500,6 +540,18 @@ return function(State, Tabs, Services, Library)
         end
         local bp = LocalPlayer:FindFirstChildOfClass('Backpack')
         if bp then watchFolder(bp, 'backpack') end
+        local function watchHealth(c)
+            local hum = c and c:FindFirstChildOfClass('Humanoid')
+            if not hum then return end
+            local last = hum.Health
+            keep(hum.HealthChanged:Connect(function(h)
+                if rec.on and Toggles.BLRWorld.Value then
+                    write('hp', { hp = math.floor(h * 10) / 10, max = hum.MaxHealth, delta = math.floor((h - last) * 10) / 10 })
+                end
+                last = h
+            end))
+        end
+        watchHealth(char)
         keep(LocalPlayer.CharacterAdded:Connect(function(newChar)
             if not rec.on then return end
             write('world', { op = 'respawn' })
@@ -508,6 +560,7 @@ return function(State, Tabs, Services, Library)
             watchValuesUnder(newChar)
             watchAttributes(newChar, 'character')
             watchFolder(newChar, 'character')
+            watchHealth(newChar)
         end))
         for _, folder in ipairs(ReplicatedStorage:GetChildren()) do
             if string.find(folder.Name, LocalPlayer.Name, 1, true) then watchValuesUnder(folder) end
@@ -645,12 +698,7 @@ return function(State, Tabs, Services, Library)
         snap.me.charValues = char and valuesUnder(char, CFG.VALUE_CAP) or nil
         snap.me.folders = folderNamesFor(LocalPlayer)
         -- which of this script's own toggles are on: a ban or kick can then be tied to what was running
-        local on = {}
-        for id, t in pairs(Toggles) do
-            if type(t) == 'table' and t.Value == true and string.sub(id, 1, 3) ~= 'BLR' then on[#on + 1] = id end
-        end
-        table.sort(on)
-        snap.me.scriptToggles = on
+        snap.me.scriptToggles = scriptTogglesOn()
         if full then
             for _, folder in ipairs(ReplicatedStorage:GetChildren()) do
                 if string.find(folder.Name, LocalPlayer.Name, 1, true) then
@@ -708,7 +756,7 @@ return function(State, Tabs, Services, Library)
     -- ============================================================
     --  start / stop
     -- ============================================================
-    local snapAccum, snapTick = 0, 0
+    local snapAccum, snapTick, trackAccum = 0, 0, 0
     local function start()
         if type(writefile) ~= 'function' or type(appendfile) ~= 'function' then
             notify('writefile / appendfile missing in this executor: cannot record.')
@@ -730,8 +778,9 @@ return function(State, Tabs, Services, Library)
         rec.on, rec.bytes, rec.lines, rec.dropped, rec.seq = true, 0, 0, 0, 0
         rec.started = os.clock()
         queue, counts = {}, {}
-        animWatched, animCount, inConns, valueWatched, valueCount = {}, 0, {}, {}, 0
-        snapAccum, snapTick = 0, 0
+        animWatched, animCount, inConns, valueWatched, valueCount, valueRoots = {}, 0, {}, {}, 0, {}
+        snapAccum, snapTick, trackAccum = 0, 0, 0
+        lastTrack = nil
         if Toggles.BLROut.Value then
             if installOutHook() then slot.active = function(call, returned) if rec.on and Toggles.BLROut.Value then recordOut(call, returned) end end
             else notify('hookmetamethod missing: outgoing remotes not recorded.') end
@@ -781,6 +830,9 @@ return function(State, Tabs, Services, Library)
     G:AddToggle('BLRSnap', { Text = 'Snapshots (me, players, NPCs)', Default = true })
     G:AddToggle('BLRGui', { Text = 'On-screen text and chat', Default = true })
     G:AddToggle('BLRKeys', { Text = 'My keys and clicks', Default = true })
+    G:AddToggle('BLRTrack', { Text = 'My motion (4 per second)', Default = true })
+    G:AddToggle('BLROurs', { Text = 'Also this script\'s own remote calls', Default = false,
+        Tooltip = 'Off: only the game\'s own calls. On: calls made by this script are written too, marked ours = true.' })
     G:AddSlider('BLRSnapEvery', { Text = 'Snapshot every (s)', Default = 5, Min = 2, Max = 30, Rounding = 0 })
     G:AddInput('BLRNote', { Text = 'Note', Default = '', Placeholder = 'what you are about to do' })
     G:AddButton({ Text = 'Mark moment', Func = function()
@@ -809,6 +861,20 @@ return function(State, Tabs, Services, Library)
             refreshAnimWatch()
             local text = string.format('REC %s | %d events | %d dropped | %.2f MB', rec.file or '?', rec.seq, rec.dropped, Pure.megabytes(rec.bytes))
             if text ~= shown then shown = text info:SetText(text) end
+        end
+        trackAccum = trackAccum + dt
+        if trackAccum >= CFG.TRACK_EVERY and Toggles.BLRTrack.Value then
+            trackAccum = 0
+            local char = LocalPlayer.Character
+            local r = rootOf(char)
+            local hum = char and char:FindFirstChildOfClass('Humanoid')
+            if r then
+                local v = r.AssemblyLinearVelocity
+                lastTrack = { p = { x = math.floor(r.Position.X * 10) / 10, y = math.floor(r.Position.Y * 10) / 10, z = math.floor(r.Position.Z * 10) / 10 },
+                    v = v and { x = math.floor(v.X * 10) / 10, y = math.floor(v.Y * 10) / 10, z = math.floor(v.Z * 10) / 10 } or nil,
+                    state = hum and tostring(hum:GetState()) or nil, hp = hum and math.floor(hum.Health) or nil }
+                write('track', lastTrack)
+            end
         end
         if Toggles.BLRSnap.Value and snapAccum >= Options.BLRSnapEvery.Value then
             snapAccum = 0
