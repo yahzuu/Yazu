@@ -5260,11 +5260,19 @@ local function buildFarms(C)
         local t0, part = os.clock(), nil
         while alive() and os.clock() - t0 < 8 do
             local hrp = C.root()
-            local pb, d = hrp and boardNear(C.toPos(hrp.Position))
+            local pb, d = nil, math.huge
+            if hrp then pb, d = boardNear(C.toPos(hrp.Position)) end
             if pb and d < 25 then part = pb break end
             task.wait(0.5)
         end
         if not part then C.log('bounty: no board within 25 studs at the ' .. label .. ' spot') return false end
+        do -- the game refuses Interact from 25 studs or more and takePosterOf wants under 22: stand right next to the board
+            local hrp = C.root()
+            if hrp and (hrp.Position - part.Position).Magnitude >= 15 then
+                local bp = C.toPos(part.Position)
+                C.travelTo({ x = bp.x + 3, y = bp.y + 2, z = bp.z }, alive, 60, 'Bounty: ' .. label .. ' board')
+            end
+        end
         local ok, why = takePosterOf(model, alive, part)
         C.log('bounty: ' .. label .. ' board, poster for ' .. model.Name .. ': ' .. tostring(why))
         return ok
@@ -5690,7 +5698,9 @@ local function buildFarms(C)
                 local bc = workspace:FindFirstChild('BountyCharacters')
                 for _, m in ipairs(bc and bc:GetChildren() or {}) do
                     local h, r = m:FindFirstChildOfClass('Humanoid'), C.rootOf(m)
-                    if h and r and h.Health > 0 and m ~= C.character() then
+                    -- BountyCharacters also holds a copy of every PLAYER with a bounty (attribute NPC = false, your own name included): log fbfef557 targeted "Robloxiandellow"
+                    local isNpc = m:GetAttribute('NPC') ~= false and m.Name ~= C.LocalPlayer.Name and not game:GetService('Players'):FindFirstChild(m.Name)
+                    if isNpc and h and r and h.Health > 0 and m ~= C.character() then
                         list[#list + 1] = { model = m, hum = h, name = m.Name, pos = C.toPos(r.Position) }
                     end
                 end
