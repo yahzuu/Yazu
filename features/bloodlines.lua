@@ -351,6 +351,13 @@ function Pure.avoidDecision(active, dist, enter, exit, awaySeconds, minAway)
     return 'hold'
 end
 
+-- The game's own click handler (ClientGui L8185-8190): an item that carries a ClearedToPickUp string can only be taken by a player
+-- whose name is inside that string. `value` is nil when the item has no such string.
+function Pure.clearedToPickUp(value, playerName)
+    if value == nil then return true end
+    return string.find(tostring(value), tostring(playerName), 1, true) ~= nil
+end
+
 function Pure.spotKey(x, y, z)
     return string.format('%d,%d,%d', math.floor(x / 6), math.floor(y / 6), math.floor(z / 6))
 end
@@ -3282,7 +3289,9 @@ local function nearestLoot(maxRange)
         local part = holder and adorneeOf(holder)
         local flag = holder and holder:FindFirstChild(BUILD.LootActiveName)
         local active = not (flag and flag:IsA('BoolValue') and flag.Value == false)
-        if part and active and not Pure.nameInList(holder.Name, Options.BL_LootIgnore.Value) and not (cooldownUntil[holder] and now < cooldownUntil[holder]) then
+        local clearedValue = holder and holder:FindFirstChild('ClearedToPickUp')
+        if part and active and Pure.clearedToPickUp(clearedValue and clearedValue.Value or nil, LocalPlayer.Name)
+            and not Pure.nameInList(holder:GetAttribute('RealName') or holder.Name, Options.BL_LootIgnore.Value) and not (cooldownUntil[holder] and now < cooldownUntil[holder]) then
             local p = part.Position
             candidates[#candidates + 1] = { holder = holder, part = part, x = p.X, y = p.Y, z = p.Z }
         end
@@ -3345,35 +3354,34 @@ end
 -- ---------------- Fruits ----------------
 UtilGrp:AddSlider('BL_FruitInterval', { Text = 'Fruit Scan Interval (s)', Default = 3, Min = 1, Max = 30, Rounding = 0 })
 UtilGrp:AddToggle('BL_AutoFruits', { Text = 'Auto Fruits (NearbyFruitsPlease)', Default = false,
-    Tooltip = 'Asks the server for nearby fruits, walks to each and tries click / prompt / pickup. Return shape UNVERIFIED; see the log.' })
+    Tooltip = 'Takes fruit that is in the world (ID + Active, the same objects the game\'s own click handler uses) by walking to it and sending PickUp. The game only lets you take it from under 8 studs, so the trip ends right on top of it.' })
 UtilGrp:AddToggle('BL_FruitRoam', { Text = 'Fruit farm: revisit remembered fruit spots', Default = true,
     Tooltip = 'Every spot where a fruit was seen is remembered (and saved). When nothing is nearby, the nearest spot not visited for the respawn time is visited next. Fruit trees keep their place; the respawn time is a guess.' })
 UtilGrp:AddSlider('BL_FruitRespawn', { Text = 'Fruit Respawn Guess (s)', Default = 180, Min = 30, Max = 1200, Rounding = 0 })
-UtilGrp:AddInput('BL_FruitPriority', { Default = 'Life Up, Chakra', Text = 'Fruits to take first (name contains)',
+UtilGrp:AddInput('BL_FruitPriority', { Default = 'Life Up, Chakra Fruit', Text = 'Fruits to take first (name contains)',
     Placeholder = 'Life Up, Chakra',
-    Tooltip = 'The guide names Life Up Fruit and Chakra Fruit; the in-game object names are UNVERIFIED, so check the collect log.' })
+    Tooltip = 'Life Up Fruit and Chakra Fruit are item names in the game\'s own item list.' })
 
-UtilGrp:AddInput('BL_FruitNames', { Default = 'Apple, Orange, Banana, Mango, Pear, Fruit', Text = 'Fruit object names (world scan)',
+UtilGrp:AddInput('BL_FruitNames', { Default = 'Apple, Orange, Banana, Mango, Pear, Life Up Fruit, Chakra Fruit, Fruit Of Forgetfulness', Text = 'Fruit names to take',
     Placeholder = 'Apple, Orange, ...',
-    Tooltip = 'NearbyFruitsPlease returned a plain true/false in your collect log, so fruits are found by scanning the world for objects whose name contains one of these words AND that can be clicked or have a prompt or an ID. The words come from the progression guide; the real object names are UNVERIFIED. Use Probe Fruits to see them.' })
+    Tooltip = 'The game\'s own client script puts fruit into the world as objects with an ID, an Active flag and a Pickupable tag (it asks NearbyFruitsPlease about every 11 s; the true/false in your collect log means "none nearby"). Those objects are found here by name. The names come from the game\'s fruit table (GameManager.FruitRarity and the item list).' })
 
--- Objects in the world that look like pickable fruit. Yields every few thousand nodes so a large map does not freeze the client.
+-- Fruit that is in the world right now: the same objects the game's click handler uses (an ID value plus an Active flag, which the
+-- loose-item registry already tracks), filtered by the fruit names and by the game's own ClearedToPickUp rule.
 local function scanFruitObjects(origin, radius)
+    ensureItemScan()
     local words = Pure.parseNameSet(Options.BL_FruitNames.Value)
-    local out, seen, nodes = {}, {}, 0
-    local okList, all = pcall(function() return workspace:GetDescendants() end)
-    if not okList then return out end
-    for _, node in ipairs(all) do
-        nodes = nodes + 1
-        if nodes % 4000 == 0 then task.wait() end
-        if (node:IsA('Model') or node:IsA('BasePart')) and Pure.nameHasAny(node.Name, words) and not node:FindFirstChildOfClass('Humanoid') then
-            local holder = node
-            if seen[holder] == nil then
-                seen[holder] = true
-                local actionable = holder:FindFirstChildWhichIsA('ClickDetector', true) or holder:FindFirstChildWhichIsA('ProximityPrompt', true)
-                    or holder:FindFirstChild(BUILD.LootIdName, true)
+    local out = {}
+    for idValue in pairs(lootIds) do
+        local holder = idValue.Parent
+        if holder and holder.Parent then
+            local realName = holder:GetAttribute('RealName') or holder.Name
+            if Pure.nameHasAny(realName, words) then
+                local flag = holder:FindFirstChild(BUILD.LootActiveName)
+                local active = not (flag and flag:IsA('BoolValue') and flag.Value == false)
+                local cleared = holder:FindFirstChild('ClearedToPickUp')
                 local part = adorneeOf(holder)
-                if actionable and part then
+                if active and part and Pure.clearedToPickUp(cleared and cleared.Value or nil, LocalPlayer.Name) then
                     local pos = part.Position
                     if (pos - origin).Magnitude <= radius then
                         out[#out + 1] = { inst = holder, part = part, x = pos.X, y = pos.Y, z = pos.Z }
@@ -3385,43 +3393,40 @@ local function scanFruitObjects(origin, radius)
     return out
 end
 
-UtilGrp:AddButton({ Text = 'Probe Fruits (write file)', Tooltip = 'Writes every object within 600 studs whose name matches the fruit words (clickable or not), with its class, path and what is inside, to YazuDumper/BL_FruitProbe_<time>.txt. Paste it back.',
+UtilGrp:AddButton({ Text = 'Probe Drops and Fruits (write file)', Tooltip = 'Writes every pickable object (ID + Active) within 600 studs - fruit, trinkets, quest rewards, mob drops - with its name, real name and children, to YazuDumper/BL_DropProbe_<time>.txt. Press it right after a kill or next to a fruit and paste the file back.',
     Func = function()
-        task.spawn(function()
-            local _, _, root = getCharacter()
-            if not root then Library:Notify('No living character') return end
-            local words = Pure.parseNameSet(Options.BL_FruitNames.Value)
-            local lines, found = { 'fruit probe at ' .. tostring(root.Position) .. ' words=' .. Options.BL_FruitNames.Value }, 0
-            local okList, all = pcall(function() return workspace:GetDescendants() end)
-            if not okList then Library:Notify('Could not list the workspace') return end
-            local nodes = 0
-            for _, node in ipairs(all) do
-                nodes = nodes + 1
-                if nodes % 4000 == 0 then task.wait() end
-                if found < 200 and (node:IsA('Model') or node:IsA('BasePart') or node:IsA('ClickDetector') or node:IsA('ProximityPrompt')) and Pure.nameHasAny(node.Name, words) then
-                    local part = adorneeOf(node)
-                    local dist = part and (part.Position - root.Position).Magnitude
-                    if dist and dist <= 600 then
-                        found = found + 1
-                        local kids = {}
-                        for _, child in ipairs(node:GetChildren()) do
-                            if #kids < 12 then kids[#kids + 1] = child.ClassName .. ':' .. child.Name end
+        ensureItemScan()
+        local _, _, root = getCharacter()
+        if not root then Library:Notify('No living character') return end
+        local lines, found = { 'drop probe at ' .. tostring(root.Position) .. ' time ' .. tostring(os.time()) }, 0
+        for idValue in pairs(lootIds) do
+            local holder = idValue.Parent
+            local part = holder and adorneeOf(holder)
+            if part and found < 300 then
+                local dist = (part.Position - root.Position).Magnitude
+                if dist <= 600 then
+                    found = found + 1
+                    local kids = {}
+                    for _, child in ipairs(holder:GetChildren()) do
+                        if #kids < 12 then
+                            local okValue, value = pcall(function() return child.Value end)
+                            kids[#kids + 1] = child.ClassName .. ':' .. child.Name .. (okValue and value ~= nil and ('=' .. tostring(value)) or '')
                         end
-                        lines[#lines + 1] = string.format('%s [%s] %.0f studs at %s | children: %s', node:GetFullName(), node.ClassName, dist, tostring(part.Position), table.concat(kids, ', '))
                     end
+                    lines[#lines + 1] = string.format('%s [%s] real=%s %.0f studs | %s', holder:GetFullName(), holder.ClassName, tostring(holder:GetAttribute('RealName')), dist, table.concat(kids, ', '))
                 end
             end
-            lines[#lines + 1] = 'matches: ' .. found
-            if type(writefile) ~= 'function' then
-                print(table.concat(lines, '\n'))
-                Library:Notify('Found ' .. found .. ' (writefile missing; printed to the console)')
-                return
-            end
-            pcall(function() if type(isfolder) ~= 'function' or not isfolder('YazuDumper') then makefolder('YazuDumper') end end)
-            local path = 'YazuDumper/BL_FruitProbe_' .. tostring(os.time()) .. '.txt'
-            local ok, err = pcall(writefile, path, table.concat(lines, '\n'))
-            Library:Notify(ok and ('Found ' .. found .. ' fruit-like objects; saved ' .. path) or ('Write error: ' .. tostring(err)), 8)
-        end)
+        end
+        lines[#lines + 1] = 'pickable objects within 600 studs: ' .. found
+        if type(writefile) ~= 'function' then
+            print(table.concat(lines, '\n'))
+            Library:Notify('Found ' .. found .. ' (writefile missing; printed to the console)')
+            return
+        end
+        pcall(function() if type(isfolder) ~= 'function' or not isfolder('YazuDumper') then makefolder('YazuDumper') end end)
+        local path = 'YazuDumper/BL_DropProbe_' .. tostring(os.time()) .. '.txt'
+        local ok, err = pcall(writefile, path, table.concat(lines, '\n'))
+        Library:Notify(ok and ('Found ' .. found .. ' pickable objects; saved ' .. path) or ('Write error: ' .. tostring(err)), 8)
     end })
 
 local FRUIT_SPOT_FILE, FRUIT_SPOT_CAP = 'Yazu/bloodlines_fruit_spots.json', 300
@@ -3526,18 +3531,21 @@ local function fruitPass(state)
         logCollect('fruits: return shape ' .. shape)
     end
     local list = parseFruits(result)
-    if type(result) ~= 'table' then
-        -- The server answered true/false only (seen in your collect log), so there are no positions to read: scan the world.
+    -- The server's answer is a table of fruit objects, or false when none are near (your collect log shows "boolean"). The game's
+    -- own script moves those objects into the world, so what can be picked up is found in the world, not in the answer.
+    do
         local _, _, scanRoot = getCharacter()
-        if scanRoot and os.clock() - (state.scanAt or -1e9) >= 6 then
-            state.scanAt = os.clock()
-            state.scanned = scanFruitObjects(scanRoot.Position, 900)
-            if #state.scanned ~= state.scanCount then
-                state.scanCount = #state.scanned
-                logCollect('fruits: world scan found ' .. #state.scanned .. ' pickable fruit-like objects')
-            end
+        local scanned = scanRoot and scanFruitObjects(scanRoot.Position, 900) or {}
+        if #scanned ~= state.scanCount then
+            state.scanCount = #scanned
+            logCollect('fruits: ' .. #scanned .. ' pickable fruit objects in the world')
         end
-        list = state.scanned or {}
+        local have = {}
+        for _, fruit in ipairs(scanned) do have[fruit.inst] = true end
+        for _, fruit in ipairs(list) do
+            if fruit.inst and not have[fruit.inst] then scanned[#scanned + 1] = fruit end
+        end
+        list = scanned
     end
     local shown = {}
     for _, fruit in ipairs(list) do
