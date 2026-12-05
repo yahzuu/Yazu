@@ -17,6 +17,25 @@ function Pure.nameMatches(name, filter)
     return string.find(string.lower(name), string.lower(filter), 1, true) ~= nil
 end
 
+-- Does `name` contain any of the comma/semicolon separated entries of `text` (case-insensitive)? Empty text matches nothing.
+function Pure.nameInList(name, text)
+    local lowered = string.lower(tostring(name or ''))
+    for token in string.gmatch(text or '', '[^,;\n]+') do
+        local entry = string.match(token, '^%s*(.-)%s*$')
+        if entry ~= '' and string.find(lowered, string.lower(entry), 1, true) then return true end
+    end
+    return false
+end
+
+-- 'Chakra 165/165' ; nil when the current value is missing. A missing max shows the current value alone.
+function Pure.resourceText(label, current, maximum)
+    if not (type(current) == 'number' and Pure.isFinite(current)) then return nil end
+    if type(maximum) == 'number' and Pure.isFinite(maximum) and maximum > 0 then
+        return string.format('%s %d/%d', label, math.floor(current + 0.5), math.floor(maximum + 0.5))
+    end
+    return string.format('%s %d', label, math.floor(current + 0.5))
+end
+
 -- candidates: array of { x = number, y = number, z = number, ... }
 function Pure.pickNearest(candidates, ox, oy, oz)
     local best, bestSq
@@ -1878,6 +1897,8 @@ ParryGrp:AddInput('BL_ParryInclude', { Default = '', Text = 'Always parry animat
 ParryGrp:AddInput('BL_ParryExclude', { Default = '', Text = 'Never parry animation ids', Placeholder = '123456, 789012' })
 ParryGrp:AddToggle('BL_ParrySmart', { Text = 'Smart timing (trains itself)', Default = true,
     Tooltip = 'Learns, per enemy animation, how long after it starts the hit lands, then raises Block just before that moment (a perfect guard window is about 0.6 s). It adjusts the lead from what the server answers: PerfectGuarded keeps it, BlockedAttack means too early, a hit with no block up means too late. Saved between sessions.' })
+ParryGrp:AddToggle('BL_ParryFace', { Text = 'Face the attacker when blocking', Default = true,
+    Tooltip = 'The study notes say blocks only work when you face the attacker. Turns your character toward the enemy (no movement) as the block goes up.' })
 ParryGrp:AddToggle('BL_ParryOnMelee', { Text = 'Trigger: enemy MeleeCooldown on (never fired in the log)', Default = false })
 ParryGrp:AddToggle('BL_ParryOnSkill', { Text = 'Trigger: enemy CurrentSkill set', Default = true })
 ParryGrp:AddToggle('BL_ParryLog', { Text = 'Log animations, hits and my blocks', Default = false })
@@ -1992,11 +2013,24 @@ do
         if not planned and Toggles.BL_ParryHoldAnim.Value and length then hold = math.max(hold, math.min(length + 0.15 - delay, PARRY_MAX_HOLD)) end
         logParry(string.format('PARRY %s %s (%dm) %s delay=%.2f hold=%.2f', model.Name, why, math.floor(distance),
             planned and 'PLANNED' or 'default', delay, hold))
-        if delay <= 0 then
+        local function raise()
+            if Toggles.BL_ParryFace.Value and model.Parent and root.Parent then
+                local _, _, me = getCharacter()
+                if me and not rt.safety.active then
+                    local e = root.Position
+                    local here = me.Position
+                    if (e.X - here.X) ^ 2 + (e.Z - here.Z) ^ 2 > 1 then
+                        me.CFrame = CFrame.new(here, Vector3.new(e.X, here.Y, e.Z))
+                    end
+                end
+            end
             requestBlock(hold)
+        end
+        if delay <= 0 then
+            raise()
         else
             task.delay(delay, function()
-                if Toggles.BL_AutoParry.Value then requestBlock(hold) end
+                if Toggles.BL_AutoParry.Value then raise() end
             end)
         end
     end
@@ -2421,6 +2455,10 @@ EspGrp:AddToggle('BL_EspClan', { Text = 'Show player clan', Default = true,
     Callback = function(state) if state then installHook() end end })
 task.defer(function() if Toggles.BL_EspClan.Value then installHook() end end)
 EspGrp:AddToggle('BL_EspVillage', { Text = 'Show village and rank', Default = true })
+EspGrp:AddToggle('BL_EspChakraBar', { Text = 'Show chakra', Default = true,
+    Tooltip = 'Players\' Backpack.chakra / Backpack.maxChakra values (seen on another player in your probe).' })
+EspGrp:AddToggle('BL_EspBlood', { Text = 'Show blood', Default = true,
+    Tooltip = 'Players\' Backpack.blood value (0 on the probed player). UNVERIFIED: that this is the blood bar the notes describe.' })
 EspGrp:AddToggle('BL_EspBloodline', { Text = 'Show player bloodline', Default = true,
     Tooltip = 'Read from the boolean attribute on the player character that is true (eight names seen in recordings). "?" = none of them is set yet.' })
 EspGrp:AddSlider('BL_EspDetail', { Text = 'Full Detail Within (studs)', Default = 150, Min = 20, Max = 1000, Rounding = 0 })
@@ -2587,6 +2625,20 @@ local function collectMarkers(add)
                 local line = Toggles.BL_EspVillage.Value and Pure.villageLine(entry)
                 if line then text = text .. '\n' .. line end
                 text = text .. healthText(hum)
+                local pack = item.player:FindFirstChild('Backpack')
+                local function packNumber(name)
+                    local value = pack and pack:FindFirstChild(name)
+                    if value and value:IsA('ValueBase') and type(value.Value) == 'number' then return value.Value end
+                    return nil
+                end
+                if Toggles.BL_EspChakraBar.Value then
+                    local chakraText = Pure.resourceText('Chakra', packNumber('chakra'), packNumber('maxChakra'))
+                    if chakraText then text = text .. ' | ' .. chakraText end
+                end
+                if Toggles.BL_EspBlood.Value then
+                    local bloodText = Pure.resourceText('Blood', packNumber('blood'), nil)
+                    if bloodText then text = text .. ' | ' .. bloodText end
+                end
             end
             local color = 'BL_EspPlayersColor'
             if smart then
@@ -2937,6 +2989,8 @@ end
 
 -- ---------------- Loot drops (includes quest rewards and other players' drops) ----------------
 UtilGrp:AddSlider('BL_LootInterval', { Text = 'Loot Interval (s)', Default = 1, Min = 0.3, Max = 5, Rounding = 1 })
+UtilGrp:AddInput('BL_LootIgnore', { Default = 'Sand Cloud', Text = 'Never pick up (names)', Placeholder = 'name, name',
+    Tooltip = 'Sand Cloud is a Gaara drop the study notes flag as one to skip (they do not say what it does).' })
 UtilGrp:AddSlider('BL_LootRange', { Text = 'Loot Range (studs)', Default = 200, Min = 20, Max = 1500, Rounding = 0 })
 UtilGrp:AddToggle('BL_AutoLoot', { Text = 'Auto Loot Drops (verified pickup)', Default = false,
     Tooltip = 'Picks up loose items: objects with an ID value and an Active flag (the PickUp click handler). Untested in game.' })
@@ -2951,7 +3005,7 @@ local function nearestLoot(maxRange)
         local part = holder and adorneeOf(holder)
         local flag = holder and holder:FindFirstChild(BUILD.LootActiveName)
         local active = not (flag and flag:IsA('BoolValue') and flag.Value == false)
-        if part and active and not (cooldownUntil[holder] and now < cooldownUntil[holder]) then
+        if part and active and not Pure.nameInList(holder.Name, Options.BL_LootIgnore.Value) and not (cooldownUntil[holder] and now < cooldownUntil[holder]) then
             local p = part.Position
             candidates[#candidates + 1] = { holder = holder, part = part, x = p.X, y = p.Y, z = p.Z }
         end
