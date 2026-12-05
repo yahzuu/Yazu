@@ -158,12 +158,46 @@ function Pure.contextLines(source, patterns, radius, maxBlocks)
     return blocks
 end
 
--- Offense 2E (game client script, dumped): airborne for over 5 s with no part within 9 studs below the root and Y above the last
--- sampled Y. Keep the hover goal inside that ray. groundBelow: true/false from a downward ray, nil when the ray could not run.
--- Without a ground hit the goal drops to just above the target's own root.
-function Pure.hoverGoalY(goalY, targetY, groundBelow)
-    if groundBelow == true then return goalY end
-    return math.min(goalY, targetY + 1)
+-- Offense 2E (game client script, dumped): airborne for over 5 s with nothing within 9 studs below the root (a ray that ignores only my
+-- own character) and nothing in the 4-8 stud box below. groundDistance = how far below the goal the first part is (nil: nothing
+-- found within the probe). The goal is lowered until the ground is within `maxAbove` studs; with no ground at all it drops to just
+-- above the target's own root. This is what really limits hover height, whatever the slider says.
+function Pure.hoverGoalY(goalY, targetY, groundDistance, maxAbove)
+    if groundDistance == nil then return math.min(goalY, targetY + 1) end
+    if groundDistance > maxAbove then return goalY - (groundDistance - maxAbove) end
+    return goalY
+end
+
+-- Stand spot on the line from the target to me (so it never flips when the target turns), `offset` studs out and `height` up.
+function Pure.hoverStand(tx, ty, tz, mx, mz, offset, height)
+    local dx, dz = mx - tx, mz - tz
+    local len = math.sqrt(dx * dx + dz * dz)
+    if not Pure.isFinite(len) or len < 0.01 then return tx + offset, ty + height, tz end
+    return tx + dx / len * offset, ty + height, tz + dz / len * offset
+end
+
+-- q in 0..1 of a list (linear interpolation).
+function Pure.quantile(list, q)
+    local n = #list
+    if n == 0 then return nil end
+    local copy = {}
+    for i, v in ipairs(list) do copy[i] = v end
+    table.sort(copy)
+    local pos = 1 + (n - 1) * q
+    local lo = math.floor(pos)
+    local hi = math.min(n, lo + 1)
+    return copy[lo] + (copy[hi] - copy[lo]) * (pos - lo)
+end
+
+-- history: array of { t, amount } of earlier damage to me (newest last). A hit whose amount equals a hit from the last `window`
+-- seconds is a damage-over-time tick (poison, fire, lava: -3 every 0.13 s and -1 every 0.5 s in your recording), not a new attack.
+function Pure.isDamageTick(history, now, amount, window)
+    for i = #history, 1, -1 do
+        local h = history[i]
+        if now - h.t > window then break end
+        if math.abs(h.amount - amount) < 0.01 then return true end
+    end
+    return false
 end
 
 -- ---------- Self-training parry model ----------
@@ -171,7 +205,7 @@ end
 --             lead = how early (s) before the expected impact Block is raised, h = hits, m = whiffs,
 --             p = perfect guards, b = plain blocks (Block was up too early), l = hits taken with no block up (too late) }
 function Pure.parryProfile(lead)
-    return { s = {}, lead = lead or 0.3, h = 0, m = 0, p = 0, b = 0, l = 0 }
+    return { s = {}, lead = lead or 0.3, h = 0, m = 0, p = 0, b = 0, l = 0, g = 0 }
 end
 
 function Pure.median(list)
@@ -204,24 +238,25 @@ function Pure.parryAdjust(profile, outcome, cfg)
     elseif outcome == 'late' then
         profile.l = profile.l + 1
         profile.lead = math.min(cfg.maxLead, profile.lead + cfg.stepLate)
+    elseif outcome == 'broken' then
+        profile.g = profile.g + 1
     end
 end
 
--- Returns startDelay, hold, 'plan' ; or nil, 'few' (not enough samples) ; or nil, 'rare' (this animation rarely connects).
--- startDelay is counted from the animation's start. Block is raised `lead` before the median impact and held past the spread.
+-- Returns startDelay, hold, 'plan' ; or nil, 'few' (not enough samples) ; 'rare' (rarely connects) ; 'breaker' (it breaks my guard).
+-- startDelay counts from the animation's start: Block goes up `lead` before the earliest usual impact (25th percentile) and stays up
+-- until the late end of the impacts (90th percentile), so a multi-hit move is covered and a plain block still takes less damage
+-- when the perfect-guard timing is missed.
 function Pure.parryPlan(profile, cfg)
     local n = #profile.s
     if n < cfg.minSamples then return nil, 'few' end
     local total = profile.h + profile.m
     if total >= cfg.rateAfter and profile.h / total < cfg.minRate then return nil, 'rare' end
-    local med = Pure.median(profile.s)
-    local lo, hi = profile.s[1], profile.s[1]
-    for _, v in ipairs(profile.s) do
-        if v < lo then lo = v end
-        if v > hi then hi = v end
-    end
+    if (profile.g or 0) >= 2 and profile.g >= profile.h * 0.5 then return nil, 'breaker' end
+    local first = Pure.quantile(profile.s, 0.25)
+    local last = Pure.quantile(profile.s, 0.9)
     local lead = math.min(cfg.maxLead, math.max(cfg.minLead, profile.lead))
-    return math.max(0, med - lead), math.min(cfg.maxHold, lead + cfg.tail + (hi - lo) / 2), 'plan'
+    return math.max(0, first - lead), math.min(cfg.maxHold, lead + (last - first) + cfg.tail), 'plan'
 end
 
 -- cands: newest first, { id, age, attack }. A candidate whose age matches a trained profile wins; otherwise the newest within
@@ -249,7 +284,7 @@ function Pure.parrySanitize(data, minLead, maxLead)
     end
     local lead = tonumber(data.lead)
     if lead and Pure.isFinite(lead) then profile.lead = math.min(maxLead, math.max(minLead, lead)) end
-    for _, key in ipairs({ 'h', 'm', 'p', 'b', 'l' }) do
+    for _, key in ipairs({ 'h', 'm', 'p', 'b', 'l', 'g' }) do
         local v = tonumber(data[key])
         if v and Pure.isFinite(v) and v >= 0 and v < 1e6 then profile[key] = math.floor(v) end
     end
@@ -919,7 +954,7 @@ local parry = {
     recent = {},                           -- enemy animations seen in the last few seconds
     model = {},                            -- animation id -> self-training profile (Pure.parryProfile)
     pending = {},                          -- planned parries still waiting to see whether a hit follows
-    plan = nil, lastHit = nil,
+    plan = nil, lastHit = nil, damageHistory = {},
 }
 
 -- Quest assist: while Auto Quest runs with 'Quest assist' on, the grip and loot loops run even if their own toggles are off.
@@ -1453,7 +1488,10 @@ FarmGrp:AddDropdown('BL_StandMode', { Text = 'Stand Position', Default = 'Hover'
 FarmGrp:AddToggle('BL_SmoothFollow', { Text = 'Smooth Follow (every frame, no stop-motion)', Default = true,
     Tooltip = 'Moves a little every frame toward the stand spot and keeps facing the target. Off = old behaviour: one teleport per interval.' })
 FarmGrp:AddSlider('BL_FollowSpeed', { Text = 'Follow Speed (studs/s) - uncalibrated', Default = 60, Min = 10, Max = 200, Rounding = 0 })
-FarmGrp:AddSlider('BL_HoverHeight', { Text = 'Hover Height Above Target (studs)', Default = 3, Min = 1, Max = 6, Rounding = 1 })
+FarmGrp:AddSlider('BL_HoverHeight', { Text = 'Hover Height Above Target (studs)', Default = 3, Min = 1, Max = 12, Rounding = 1,
+    Tooltip = 'What you asked for. The game bans (2E) when nothing is within 9 studs below you for 5 s, so the follower measures the ground under the hover spot every frame and lowers it until the ground is within 7.5 studs. Directly above a mob counts as ground.' })
+FarmGrp:AddToggle('BL_HoverAim', { Text = 'Hover: aim at the target (pitch down too)', Default = true,
+    Tooltip = 'Faces the target\'s body, not just its direction on the ground. Off = turns left/right only.' })
 FarmGrp:AddSlider('BL_HoverOffset', { Text = 'Hover Horizontal Offset (studs)', Default = 2, Min = 0, Max = 10, Rounding = 1 })
 FarmGrp:AddSlider('BL_OrbitSpeed', { Text = 'Orbit Speed (deg/s)', Default = 180, Min = 30, Max = 720, Rounding = 0 })
 FarmGrp:AddDropdown('BL_TargetPriority', { Text = 'Target Priority', Default = 'Nearest', Values = { 'Nearest', 'Lowest Health' } })
@@ -1539,15 +1577,15 @@ do
         return 1
     end
 
-    local HOVER_RAY_STUDS = 7         -- the game's own ground check reaches 9 studs below the root (Offense 2E)
+    local HOVER_PROBE_STUDS = 60      -- how far down the ground is looked for
+    local HOVER_MAX_ABOVE = 7.5       -- the game's own ground check reaches 9 studs below the root (Offense 2E); 1.5 studs of margin
     local FOLLOW_JUMP_DISTANCE = 40   -- farther than this the follower would take seconds; jump once instead
 
     -- Stand spot for the current mode. Hover = Behind, raised by the hover height and pulled in to the hover offset.
     local function standGoal(orbit, tp, look, origin)
         local mode = Options.BL_StandMode.Value
         if mode == 'Hover' then
-            return Pure.relativeStand('Behind', tp.X, tp.Y, tp.Z, look.X, look.Z, origin.X, origin.Z,
-                Options.BL_HoverOffset.Value, Options.BL_HoverHeight.Value, orbit)
+            return Pure.hoverStand(tp.X, tp.Y, tp.Z, origin.X, origin.Z, Options.BL_HoverOffset.Value, Options.BL_HoverHeight.Value)
         end
         return Pure.relativeStand(mode, tp.X, tp.Y, tp.Z, look.X, look.Z, origin.X, origin.Z,
             Options.BL_StandDistance.Value, Options.BL_StandHeight.Value, orbit)
@@ -1565,22 +1603,24 @@ do
         state.orbit = state.orbit + math.rad(Options.BL_OrbitSpeed.Value) * dt
         local pos, tp = root.Position, target.root.Position
         local sx, sy, sz = standGoal(state.orbit, tp, target.root.CFrame.LookVector, pos)
-        if Options.BL_StandMode.Value == 'Hover' then
+        local hover = Options.BL_StandMode.Value == 'Hover'
+        if hover then
             local char = getCharacter()
             local ok, hit = pcall(function()
                 local params = RaycastParams.new()
                 params.FilterType = Enum.RaycastFilterType.Exclude
                 params.FilterDescendantsInstances = { char }
-                return workspace:Raycast(Vector3.new(sx, sy, sz), Vector3.new(0, -HOVER_RAY_STUDS, 0), params)
+                return workspace:Raycast(Vector3.new(sx, sy, sz), Vector3.new(0, -HOVER_PROBE_STUDS, 0), params)
             end)
-            local grounded = nil
-            if ok then grounded = (hit ~= nil) end
-            sy = Pure.hoverGoalY(sy, tp.Y, grounded)
+            local distance = nil
+            if ok and hit then distance = hit.Distance end
+            sy = Pure.hoverGoalY(sy, tp.Y, distance, HOVER_MAX_ABOVE)
         end
         local nx, ny, nz = Pure.stepToward(pos.X, pos.Y, pos.Z, sx, sy, sz, Options.BL_FollowSpeed.Value * dt)
         if not (Pure.isFinite(nx) and Pure.isFinite(ny) and Pure.isFinite(nz)) then return false end
         local here = Vector3.new(nx, ny, nz)
-        root.CFrame = CFrame.new(here, Vector3.new(tp.X, ny, tp.Z))
+        local aimY = (hover and Toggles.BL_HoverAim.Value) and tp.Y or ny
+        root.CFrame = CFrame.new(here, Vector3.new(tp.X, aimY, tp.Z))
         zeroVelocity(root)
         rt.moverAt = os.clock()
         return true
@@ -2008,6 +2048,9 @@ do
             elseif planHold == 'rare' or state == 'rare' then
                 logParry(string.format('skip %s %s: this animation rarely connects (%d hits, %d whiffs)', model.Name, why, profile.h, profile.m))
                 return
+            elseif planHold == 'breaker' or state == 'breaker' then
+                logParry(string.format('skip %s %s: it breaks my guard (%d times), blocking does not help', model.Name, why, profile.g))
+                return
             end
         end
         if not planned and Toggles.BL_ParryHoldAnim.Value and length then hold = math.max(hold, math.min(length + 0.15 - delay, PARRY_MAX_HOLD)) end
@@ -2170,6 +2213,17 @@ do
     -- ---------------- hits I take: attribute them to an enemy animation, learn its timing, adjust the lead ----------------
     local function attributeHit(kind, amount)
         local now = os.clock()
+        if kind == 'damage' and amount then
+            -- damage-over-time ticks (poison, fire, lava) are not attacks and would poison the timing samples
+            local history = parry.damageHistory
+            local tick = Pure.isDamageTick(history, now, amount, 0.8)
+            history[#history + 1] = { t = now, amount = amount }
+            while #history > 12 do table.remove(history, 1) end
+            if tick then
+                logParry(string.format('damage -%.1f: repeating tick, not attributed', amount))
+                return
+            end
+        end
         local cfg = parryConfig()
         local cands = {}
         for i = #parry.recent, 1, -1 do
