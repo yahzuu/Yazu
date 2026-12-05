@@ -147,6 +147,96 @@ function Pure.hoverGoalY(goalY, targetY, groundBelow)
     return math.min(goalY, targetY + 1)
 end
 
+-- ---------- Self-training parry model ----------
+-- profile = { s = { seconds from the enemy animation's start to the moment a hit on me landed, newest last, max 20 },
+--             lead = how early (s) before the expected impact Block is raised, h = hits, m = whiffs,
+--             p = perfect guards, b = plain blocks (Block was up too early), l = hits taken with no block up (too late) }
+function Pure.parryProfile(lead)
+    return { s = {}, lead = lead or 0.3, h = 0, m = 0, p = 0, b = 0, l = 0 }
+end
+
+function Pure.median(list)
+    local n = #list
+    if n == 0 then return nil end
+    local copy = {}
+    for i, v in ipairs(list) do copy[i] = v end
+    table.sort(copy)
+    if n % 2 == 1 then return copy[(n + 1) / 2] end
+    return (copy[n / 2] + copy[n / 2 + 1]) / 2
+end
+
+function Pure.parryRecord(profile, age, cap)
+    if not Pure.isFinite(age) or age < 0 then return false end
+    profile.s[#profile.s + 1] = age
+    while #profile.s > (cap or 20) do table.remove(profile.s, 1) end
+    profile.h = profile.h + 1
+    return true
+end
+
+function Pure.parryMiss(profile) profile.m = profile.m + 1 end
+
+-- outcome: 'perfect' (guard landed inside the perfect window), 'blocked' (a block was up but the perfect window had ended: raised
+-- too early), 'late' (hit with no block up: raised too late), 'broken' (guard broken, no timing information).
+function Pure.parryAdjust(profile, outcome, cfg)
+    if outcome == 'perfect' then profile.p = profile.p + 1
+    elseif outcome == 'blocked' then
+        profile.b = profile.b + 1
+        profile.lead = math.max(cfg.minLead, profile.lead - cfg.stepEarly)
+    elseif outcome == 'late' then
+        profile.l = profile.l + 1
+        profile.lead = math.min(cfg.maxLead, profile.lead + cfg.stepLate)
+    end
+end
+
+-- Returns startDelay, hold, 'plan' ; or nil, 'few' (not enough samples) ; or nil, 'rare' (this animation rarely connects).
+-- startDelay is counted from the animation's start. Block is raised `lead` before the median impact and held past the spread.
+function Pure.parryPlan(profile, cfg)
+    local n = #profile.s
+    if n < cfg.minSamples then return nil, 'few' end
+    local total = profile.h + profile.m
+    if total >= cfg.rateAfter and profile.h / total < cfg.minRate then return nil, 'rare' end
+    local med = Pure.median(profile.s)
+    local lo, hi = profile.s[1], profile.s[1]
+    for _, v in ipairs(profile.s) do
+        if v < lo then lo = v end
+        if v > hi then hi = v end
+    end
+    local lead = math.min(cfg.maxLead, math.max(cfg.minLead, profile.lead))
+    return math.max(0, med - lead), math.min(cfg.maxHold, lead + cfg.tail + (hi - lo) / 2), 'plan'
+end
+
+-- cands: newest first, { id, age, attack }. A candidate whose age matches a trained profile wins; otherwise the newest within
+-- 0.9 s (the old rule); otherwise the newest one already known to be an attack, within `window`.
+function Pure.pickAttacker(cands, profiles, tol, window)
+    for _, c in ipairs(cands) do
+        local prof = profiles[c.id]
+        if prof and #prof.s >= 2 and math.abs(c.age - Pure.median(prof.s)) <= tol then return c end
+    end
+    for _, c in ipairs(cands) do
+        if c.age <= 0.9 then return c end
+    end
+    for _, c in ipairs(cands) do
+        if c.attack and c.age <= window then return c end
+    end
+    return nil
+end
+
+-- Accepts a decoded profile from the saved file; returns a clean profile or nil.
+function Pure.parrySanitize(data, minLead, maxLead)
+    if type(data) ~= 'table' or type(data.s) ~= 'table' then return nil end
+    local profile = Pure.parryProfile(0.3)
+    for _, v in ipairs(data.s) do
+        if type(v) == 'number' and Pure.isFinite(v) and v >= 0 and v <= 6 and #profile.s < 20 then profile.s[#profile.s + 1] = v end
+    end
+    local lead = tonumber(data.lead)
+    if lead and Pure.isFinite(lead) then profile.lead = math.min(maxLead, math.max(minLead, lead)) end
+    for _, key in ipairs({ 'h', 'm', 'p', 'b', 'l' }) do
+        local v = tonumber(data[key])
+        if v and Pure.isFinite(v) and v >= 0 and v < 1e6 then profile[key] = math.floor(v) end
+    end
+    return profile
+end
+
 -- Hysteresis for the low-health retreat. Returns 'retreat', 'return', 'hold' or 'none'.
 function Pure.safetyDecision(retreated, hpPct, enterPct, exitPct)
     if not Pure.isFinite(hpPct) then return 'hold' end
@@ -405,6 +495,7 @@ local ReplicatedStorage = Services.ReplicatedStorage
 local LocalPlayer      = Services.LocalPlayer
 local Lighting         = game:GetService('Lighting')
 local CoreGui          = game:GetService('CoreGui')
+local HttpService       = game:GetService('HttpService')
 
 -- ================================================================
 --  BUILD CONFIG
@@ -745,8 +836,17 @@ local parry = {
     blocking = false, holdUntil = 0,
     watched = {}, log = {},
     learned = {}, counts = {},             -- animation id -> true / attributed hit count
-    recent = {},                           -- enemy animations seen in the last second or so
+    recent = {},                           -- enemy animations seen in the last few seconds
+    model = {},                            -- animation id -> self-training profile (Pure.parryProfile)
+    pending = {},                          -- planned parries still waiting to see whether a hit follows
+    plan = nil, lastHit = nil,
 }
+
+-- Quest assist: while Auto Quest runs with 'Quest assist' on, the grip and loot loops run even if their own toggles are off.
+function rt.assistOn()
+    local quest, assist = Toggles.BL_AutoQuest, Toggles.BL_QuestAssist
+    return quest ~= nil and assist ~= nil and quest.Value == true and assist.Value == true
+end
 
 function rt.streaming()
     local ok, value = pcall(function() return workspace.StreamingEnabled end)
@@ -1282,6 +1382,10 @@ FarmGrp:AddSlider('BL_MaxTargetDistance', { Text = 'Max Target Distance (0 = any
 FarmGrp:AddToggle('BL_AutoAttack', { Text = 'Auto Attack (no movement)', Default = false })
 FarmGrp:AddToggle('BL_AutoFarm', { Text = 'Auto Farm (Combat NPCs)', Default = false,
     Tooltip = 'Moves next to the target, faces it, swings. Travels back to remembered spawns or the farm anchor when none is loaded. Untested in game.' })
+FarmGrp:AddToggle('BL_FinishKnocked', { Text = 'Finish targets: grip, then collect drops', Default = true,
+    Tooltip = 'When the Auto Farm target is knocked, grips it; when it is gone (gripped, killed or despawned), collects loose items nearby before the next target.' })
+FarmGrp:AddSlider('BL_DropWait', { Text = 'Wait For Drops (s)', Default = 3, Min = 0.5, Max = 8, Rounding = 1 })
+FarmGrp:AddSlider('BL_DropRange', { Text = 'Drop Pickup Range (studs)', Default = 60, Min = 10, Max = 200, Rounding = 0 })
 FarmGrp:AddButton({ Text = 'Target Filter: Manda', Func = function()
     Options.BL_TargetFilter:SetValue('Manda')
     Library:Notify('Auto Farm now only targets Combat NPCs with "Manda" in the name')
@@ -1301,6 +1405,8 @@ TargetGrp:AddInput('BL_PlayerIgnore', { Default = '', Text = 'Ignore player name
 TargetGrp:AddToggle('BL_PlayerSkipFriends', { Text = 'Skip Friends', Default = true })
 TargetGrp:AddToggle('BL_AutoGrip', { Text = 'Auto Grip (knocked targets)', Default = false,
     Tooltip = 'Moves next to a knocked target and fires Grip. NPCs: Settings.Knocked. Players: unknown flag, see the HP setting.' })
+TargetGrp:AddToggle('BL_GripAnyNpc', { Text = 'Grip any NPC type once it is knocked', Default = true,
+    Tooltip = 'Quest targets are not always Combat NPCs. Only NPCs whose Settings.Knocked is true are considered.' })
 TargetGrp:AddToggle('BL_GripNpcs', { Text = 'Grip Combat NPCs', Default = true })
 TargetGrp:AddToggle('BL_GripPlayers', { Text = 'Grip Players', Default = true })
 TargetGrp:AddSlider('BL_GripRange', { Text = 'Grip Search Range (studs)', Default = 80, Min = 10, Max = 500, Rounding = 0 })
@@ -1400,6 +1506,8 @@ do
         return true
     end
 
+    local finishTarget   -- assigned after the grip functions
+
     local function combatTick(kind, state, owner)
         local char, hum, root = getCharacter()
         if not char then return 0.5 end
@@ -1408,7 +1516,15 @@ do
         local interval = Options.BL_AttackInterval.Value
 
         local target = state.target
-        if target and (not target.model.Parent or target.hum.Health <= 0 or isKnocked(target)) then target = nil end
+        if target and (not target.model.Parent or target.hum.Health <= 0 or isKnocked(target)) then
+            local ended = target
+            state.target = nil
+            target = nil
+            if kind == 'npc' and Toggles.BL_FinishKnocked.Value and finishTarget then
+                finishTarget(ended, owner)
+                return interval
+            end
+        end
         if target and Options.BL_TargetPriority.Value == 'Lowest Health' and now - state.pickedAt > 1 then target = nil end
         if target and kind == 'npc' and not Pure.nameMatches(target.name, Options.BL_TargetFilter.Value) then target = nil end
         if target then
@@ -1548,6 +1664,16 @@ do
         if Toggles.BL_GripNpcs.Value then
             for _, entry in ipairs(collectTargets('')) do consider(entry, isKnocked(entry)) end
         end
+        if Toggles.BL_GripAnyNpc.Value then
+            eachNpc(function(model, kind)
+                if kind == BUILD.NPCCombat then return end
+                local hum = model:FindFirstChildOfClass('Humanoid')
+                local root = model:FindFirstChild('HumanoidRootPart')
+                if not hum or not root or flagOf(model, BUILD.SettingsKnocked) ~= true then return end
+                local p = root.Position
+                consider({ model = model, hum = hum, root = root, x = p.X, y = p.Y, z = p.Z, hp = hum.Health, name = model.Name, kind = 'npc' }, true)
+            end)
+        end
         if Toggles.BL_GripPlayers.Value then
             local hpLimit = Options.BL_GripPlayerHP.Value
             for _, entry in ipairs(collectPlayers()) do
@@ -1562,6 +1688,29 @@ do
 
     local gripped = setmetatable({}, { __mode = 'k' })
 
+    -- The caller holds the move slot as `owner`. Returns true when a Grip was sent.
+    local function gripTarget(target, owner)
+        local _, _, root = getCharacter()
+        if not root then return false end
+        local mine = myGripping()
+        if mine ~= nil and mine ~= BUILD.GripNone then return false end
+        local origin = root.Position
+        local tp = target.root.Position
+        local sx, sy, sz = Pure.standPosition(tp.X, tp.Y, tp.Z, origin.X, origin.Z, Options.BL_GripDistance.Value, 0)
+        if not travelTo(owner, CFrame.new(Vector3.new(sx, sy, sz), Vector3.new(tp.X, sy, tp.Z))) then return false end
+        for _ = 1, 3 do
+            if not (target.model.Parent and getCharacter()) then break end
+            DataEvent:FireServer(BUILD.GripAction)
+            task.wait(0.35)
+            local mineNow = myGripping()
+            if flagOf(target.model, BUILD.SettingsBeingGripped) == true or (mineNow ~= nil and mineNow ~= BUILD.GripNone) then
+                break
+            end
+        end
+        gripped[target.model] = os.clock()
+        return true
+    end
+
     local function gripOnce()
         local _, _, root = getCharacter()
         if not root then return false end
@@ -1574,43 +1723,48 @@ do
         local target = Pure.pickNearest(fresh, origin.X, origin.Y, origin.Z)
         if not target then return false end
         if not rt.tryMove('grip') then return false end
-        local acted = false
-        local mine = myGripping()
-        if mine ~= nil and mine ~= BUILD.GripNone then
-            rt.releaseMove('grip')
-            return false
-        end
-        local tp = target.root.Position
-        local sx, sy, sz = Pure.standPosition(tp.X, tp.Y, tp.Z, origin.X, origin.Z, Options.BL_GripDistance.Value, 0)
-        if travelTo('grip', CFrame.new(Vector3.new(sx, sy, sz), Vector3.new(tp.X, sy, tp.Z))) then
-            acted = true
-            for _ = 1, 3 do
-                if not (target.model.Parent and getCharacter()) then break end
-                DataEvent:FireServer(BUILD.GripAction)
-                task.wait(0.35)
-                local mineNow = myGripping()
-                if flagOf(target.model, BUILD.SettingsBeingGripped) == true or (mineNow ~= nil and mineNow ~= BUILD.GripNone) then
-                    break
-                end
-            end
-            gripped[target.model] = os.clock()
-        end
+        local acted = gripTarget(target, 'grip')
         rt.releaseMove('grip')
         return acted
     end
 
-    Toggles.BL_AutoGrip:OnChanged(function()
+    -- After a farm target ends: grip it if it was knocked, then collect loose items near where it fell. The caller holds the
+    -- move slot as `owner`; it is released here because the loot pass takes its own.
+    function finishTarget(target, owner)
+        local knocked = target.model.Parent and target.hum.Health > 0 and isKnocked(target)
+        if knocked and not (gripped[target.model] and os.clock() - gripped[target.model] < 8) then
+            pcall(gripTarget, target, owner)
+        end
+        rt.releaseMove(owner)
+        if not rt.lootOnce then return end
+        local deadline = os.clock() + Options.BL_DropWait.Value
+        local looted, idleSince = 0, nil
+        while os.clock() < deadline and looted < 8 and getCharacter() and not rt.safety.active do
+            local ok, did = pcall(rt.lootOnce, Options.BL_DropRange.Value)
+            if ok and did then
+                looted = looted + 1
+                idleSince = nil
+            else
+                idleSince = idleSince or os.clock()
+                if looted > 0 and os.clock() - idleSince > 0.8 then break end
+                task.wait(0.3)
+            end
+        end
+    end
+
+    local function startGripLoop()
         gripRun = gripRun + 1
         local mine = gripRun
-        if not Toggles.BL_AutoGrip.Value then return end
+        local function wanted() return Toggles.BL_AutoGrip.Value or rt.assistOn() end
+        if not wanted() then return end
         if not DataEvent then
             Library:Notify('Auto Grip unavailable: DataEvent missing')
-            Toggles.BL_AutoGrip:SetValue(false)
+            if Toggles.BL_AutoGrip.Value then Toggles.BL_AutoGrip:SetValue(false) end
             return
         end
         task.spawn(function()
             local warned = false
-            while gripRun == mine and Toggles.BL_AutoGrip.Value do
+            while gripRun == mine and wanted() do
                 local wait = 0.5
                 if getCharacter() and not rt.safety.active then
                     local ok, acted = pcall(gripOnce)
@@ -1623,7 +1777,9 @@ do
                 task.wait(wait)
             end
         end)
-    end)
+    end
+    rt.restartGrip = startGripLoop
+    Toggles.BL_AutoGrip:OnChanged(startGripLoop)
 
     onCleanup(function()
         combatRun.npc, combatRun.player = combatRun.npc + 1, combatRun.player + 1
@@ -1659,6 +1815,8 @@ ParryGrp:AddToggle('BL_ParryPlayers', { Text = 'Also parry other players', Defau
 ParryGrp:AddToggle('BL_ParryLearn', { Text = 'Learn attack animations from hits I take', Default = true })
 ParryGrp:AddInput('BL_ParryInclude', { Default = '', Text = 'Always parry animation ids', Placeholder = '123456, 789012' })
 ParryGrp:AddInput('BL_ParryExclude', { Default = '', Text = 'Never parry animation ids', Placeholder = '123456, 789012' })
+ParryGrp:AddToggle('BL_ParrySmart', { Text = 'Smart timing (trains itself)', Default = true,
+    Tooltip = 'Learns, per enemy animation, how long after it starts the hit lands, then raises Block just before that moment (a perfect guard window is about 0.6 s). It adjusts the lead from what the server answers: PerfectGuarded keeps it, BlockedAttack means too early, a hit with no block up means too late. Saved between sessions.' })
 ParryGrp:AddToggle('BL_ParryOnMelee', { Text = 'Trigger: enemy MeleeCooldown on (never fired in the log)', Default = false })
 ParryGrp:AddToggle('BL_ParryOnSkill', { Text = 'Trigger: enemy CurrentSkill set', Default = true })
 ParryGrp:AddToggle('BL_ParryLog', { Text = 'Log animations, hits and my blocks', Default = false })
@@ -1668,6 +1826,12 @@ ParryGrp:AddToggle('BL_ParryLog', { Text = 'Log animations, hits and my blocks',
 -- {true}; once, shortly after Knocked, it answered {} and the call 0.5 s later was accepted.
 local PARRY_MAX_HOLD = 3.5
 local PARRY_REFUSED_BACKOFF = 0.5
+-- Uncalibrated starting values. 0.3 s lead = the middle of the ~0.6 s PBCooldown window seen after Block (recordings).
+local PARRY_PLAN = { minSamples = 2, rateAfter = 6, minRate = 0.3, minLead = 0.05, maxLead = 0.55, stepEarly = 0.07, stepLate = 0.12,
+    tail = 0.2, maxHold = PARRY_MAX_HOLD }
+local PARRY_ATTRIBUTE_WINDOW = 3.6     -- Manda's hits land up to ~2.9 s after the animation starts (recordings)
+local PARRY_PENDING_WINDOW = 4
+local PARRY_MODEL_FILE = 'Yazu/bloodlines_parry_model.json'
 parry.stats = { perfect = 0, blocked = 0, broken = 0, refused = 0 }
 parry.noBlockUntil = 0
 
@@ -1722,7 +1886,7 @@ do
         }
     end
 
-    local function trigger(model, why, length)
+    local function trigger(model, why, length, id)
         local _, _, myRoot = getCharacter()
         local root = model:FindFirstChild('HumanoidRootPart')
         if not myRoot or not root then return end
@@ -1738,10 +1902,35 @@ do
                 return
             end
         end
+        if id then
+            -- a parry that was triggered: did a hit follow within the window? Counted as a whiff when not.
+            local token = { id = id, hit = false }
+            parry.pending[#parry.pending + 1] = token
+            task.delay(PARRY_PENDING_WINDOW, function()
+                for i, t in ipairs(parry.pending) do
+                    if t == token then table.remove(parry.pending, i) break end
+                end
+                local profile = parry.model[id]
+                if not token.hit and profile then Pure.parryMiss(profile) parry.markDirty() end
+            end)
+        end
         local delay = Options.BL_ParryDelay.Value
         local hold = Options.BL_ParryHold.Value
-        if Toggles.BL_ParryHoldAnim.Value and length then hold = math.max(hold, math.min(length + 0.15 - delay, PARRY_MAX_HOLD)) end
-        logParry(string.format('PARRY %s %s (%dm) delay=%.2f hold=%.2f', model.Name, why, math.floor(distance), delay, hold))
+        local planned = false
+        local profile = Toggles.BL_ParrySmart.Value and id and parry.model[id] or nil
+        if profile then
+            local startDelay, planHold, state = Pure.parryPlan(profile, PARRY_PLAN)
+            if startDelay then
+                delay, hold, planned = startDelay, planHold, true
+                parry.plan = { id = id, at = os.clock() }
+            elseif planHold == 'rare' or state == 'rare' then
+                logParry(string.format('skip %s %s: this animation rarely connects (%d hits, %d whiffs)', model.Name, why, profile.h, profile.m))
+                return
+            end
+        end
+        if not planned and Toggles.BL_ParryHoldAnim.Value and length then hold = math.max(hold, math.min(length + 0.15 - delay, PARRY_MAX_HOLD)) end
+        logParry(string.format('PARRY %s %s (%dm) %s delay=%.2f hold=%.2f', model.Name, why, math.floor(distance),
+            planned and 'PLANNED' or 'default', delay, hold))
         if delay <= 0 then
             requestBlock(hold)
         else
@@ -1765,12 +1954,12 @@ do
         local recent = parry.recent
         recent[#recent + 1] = { t = now, id = Pure.animId(info.id), name = model.Name, length = info.length, looped = info.looped,
             rank = Pure.priorityRank(info.priority), dist = distance, attack = isAttack }
-        while #recent > 0 and now - recent[1].t > 2 do table.remove(recent, 1) end
+        while #recent > 0 and now - recent[1].t > PARRY_ATTRIBUTE_WINDOW do table.remove(recent, 1) end
         logParry(string.format('enemy %s: anim id=%s prio=%s looped=%s len=%.2f dist=%d -> %s (%s)', model.Name,
             tostring(Pure.animId(info.id)), tostring(info.priority), tostring(info.looped), tonumber(info.length) or -1,
             distance == math.huge and -1 or math.floor(distance), isAttack and 'ATTACK' or 'ignore', why))
         if isAttack and Toggles.BL_AutoParry.Value and Toggles.BL_ParryOnAnim.Value then
-            trigger(model, 'anim ' .. tostring(Pure.animId(info.id)), info.length)
+            trigger(model, 'anim ' .. tostring(Pure.animId(info.id)), info.length, Pure.animId(info.id))
         end
     end
 
@@ -1883,6 +2072,63 @@ do
     Toggles.BL_ParryLog:OnChanged(refreshWatch)
     Toggles.BL_ParryPlayers:OnChanged(refreshWatch)
 
+    -- ---------------- hits I take: attribute them to an enemy animation, learn its timing, adjust the lead ----------------
+    local function attributeHit(kind, amount)
+        local now = os.clock()
+        local cfg = parryConfig()
+        local cands = {}
+        for i = #parry.recent, 1, -1 do
+            local r = parry.recent[i]
+            local age = now - r.t
+            if age > PARRY_ATTRIBUTE_WINDOW then break end
+            local plausible = not r.looped and r.id and r.rank >= 0 and r.length >= cfg.minLength and r.length <= cfg.maxLength
+                and r.dist <= Options.BL_ParryRange.Value * 1.5
+            if plausible then cands[#cands + 1] = { id = r.id, age = age, attack = r.attack, entry = r } end
+        end
+        local pick = Pure.pickAttacker(cands, parry.model, 0.35, PARRY_ATTRIBUTE_WINDOW)
+        if not pick then
+            logParry(string.format('HIT (%s)%s with no matching enemy animation', kind, amount and string.format(' -%.1f hp', amount) or ''))
+            return
+        end
+        local r = pick.entry
+        local last = parry.lastHit
+        if last and last.id == r.id and now - last.at < 0.3 then
+            -- the same hit reported twice (guard event, then chip damage): count it once
+            if kind ~= 'damage' then last.at = now end
+            return
+        end
+        parry.lastHit = { id = r.id, at = now }
+        local profile = parry.model[r.id]
+        if not profile then
+            profile = Pure.parryProfile(0.3)
+            parry.model[r.id] = profile
+        end
+        Pure.parryRecord(profile, pick.age)
+        for _, token in ipairs(parry.pending) do
+            if token.id == r.id then token.hit = true end
+        end
+        local outcome
+        if kind == 'perfect' then outcome = 'perfect'
+        elseif kind == 'blocked' then outcome = 'blocked'
+        elseif kind == 'broken' then outcome = 'broken'
+        elseif not parry.blocking and parry.plan and parry.plan.id == r.id and now - parry.plan.at < PARRY_PENDING_WINDOW then
+            outcome = 'late'
+        end
+        if outcome then Pure.parryAdjust(profile, outcome, PARRY_PLAN) end
+        logParry(string.format('HIT (%s)%s %.2fs after %s anim id=%s len=%.2f -> %s, lead now %.2f, %d samples', kind,
+            amount and string.format(' -%.1f hp', amount) or '', pick.age, r.name, r.id, r.length, outcome or 'sample only', profile.lead, #profile.s))
+        if kind ~= 'damage' and not parry.learned[r.id] then
+            parry.learned[r.id] = true
+            Library:Notify('Auto Parry learned attack animation ' .. r.id)
+            logParry('LEARNED ' .. r.id .. ' (confirmed by the server\'s guard answer)')
+        elseif kind == 'damage' and Toggles.BL_ParryLearn.Value and not r.attack and Pure.learnAttack(parry.counts, r.id, 2) then
+            parry.learned[r.id] = true
+            Library:Notify('Auto Parry learned attack animation ' .. r.id)
+            logParry('LEARNED ' .. r.id)
+        end
+        parry.markDirty()
+    end
+
     -- ---------------- the server's own verdicts on my block ----------------
     -- PerfectGuarded / BlockedAttack / ArmorBroken arrive on DataEvent with no arguments (recordings). ArmorBroken means the guard
     -- is gone: the hold is cut so EndBlock goes out at once.
@@ -1891,13 +2137,16 @@ do
             if kind == 'PerfectGuarded' then
                 parry.stats.perfect = parry.stats.perfect + 1
                 logParry('GUARD perfect')
+                attributeHit('perfect')
             elseif kind == 'BlockedAttack' then
                 parry.stats.blocked = parry.stats.blocked + 1
                 logParry('GUARD blocked')
+                attributeHit('blocked')
             elseif kind == 'ArmorBroken' then
                 parry.stats.broken = parry.stats.broken + 1
                 parry.holdUntil = 0
                 logParry('GUARD broken: releasing the block')
+                attributeHit('broken')
             end
         end)
     end
@@ -1906,28 +2155,74 @@ do
         Library:Notify(string.format('Perfect guards %d, blocked hits %d, guard breaks %d, Block refused %d', s.perfect, s.blocked, s.broken, s.refused), 8)
     end })
 
-    -- ---------------- hits I take: log them and learn which animation caused them ----------------
     local function onDamaged(amount)
-        local now = os.clock()
-        local cfg = parryConfig()
-        for i = #parry.recent, 1, -1 do
-            local r = parry.recent[i]
-            if now - r.t > 0.9 then break end
-            local plausible = not r.looped and r.id and r.rank >= 0 and r.length >= cfg.minLength and r.length <= cfg.maxLength
-                and r.dist <= Options.BL_ParryRange.Value * 1.5
-            if plausible then
-                logParry(string.format('HIT -%.1f hp, %.2fs after %s anim id=%s prio=%s len=%.2f (%s)', amount, now - r.t, r.name,
-                    r.id, tostring(r.rank), r.length, r.attack and 'was ATTACK' or 'was ignored'))
-                if Toggles.BL_ParryLearn.Value and not r.attack and Pure.learnAttack(parry.counts, r.id, 2) then
-                    parry.learned[r.id] = true
-                    Library:Notify('Auto Parry learned attack animation ' .. r.id)
-                    logParry('LEARNED ' .. r.id)
-                end
-                return
+        attributeHit('damage', amount)
+    end
+
+    -- ---------------- the trained model: saved between sessions ----------------
+    local function saveModel()
+        if type(writefile) ~= 'function' then return false end
+        local data, count = {}, 0
+        for id, profile in pairs(parry.model) do
+            if count < 400 then data[id] = profile count = count + 1 end
+        end
+        local ok, json = pcall(function() return HttpService:JSONEncode(data) end)
+        if not ok then return false end
+        pcall(function() if type(isfolder) == 'function' and not isfolder('Yazu') then makefolder('Yazu') end end)
+        return (pcall(writefile, PARRY_MODEL_FILE, json))
+    end
+    local saveQueued = false
+    function parry.markDirty()
+        if saveQueued then return end
+        saveQueued = true
+        task.delay(20, function()
+            saveQueued = false
+            saveModel()
+        end)
+    end
+    local function loadModel()
+        if type(readfile) ~= 'function' or type(isfile) ~= 'function' then return 0 end
+        local okFile, exists = pcall(isfile, PARRY_MODEL_FILE)
+        if not (okFile and exists) then return 0 end
+        local okRead, body = pcall(readfile, PARRY_MODEL_FILE)
+        if not okRead then return 0 end
+        local okJson, data = pcall(function() return HttpService:JSONDecode(body) end)
+        if not okJson or type(data) ~= 'table' then return 0 end
+        local n = 0
+        for id, raw in pairs(data) do
+            local profile = Pure.parrySanitize(raw, PARRY_PLAN.minLead, PARRY_PLAN.maxLead)
+            if profile and type(id) == 'string' and string.match(id, '^%d+$') then
+                parry.model[id] = profile
+                if #profile.s >= 2 then parry.learned[id] = true end
+                n = n + 1
             end
         end
-        logParry(string.format('HIT -%.1f hp with no recent enemy animation', amount))
+        return n
     end
+    local loaded = loadModel()
+    if loaded > 0 then Library:Notify('Auto Parry: loaded ' .. loaded .. ' trained animations') end
+
+    ParryGrp:AddButton({ Text = 'Show Parry Model', Func = function()
+        local rows = {}
+        for id, profile in pairs(parry.model) do rows[#rows + 1] = { id = id, profile = profile } end
+        table.sort(rows, function(a, b) return a.profile.h > b.profile.h end)
+        if #rows == 0 then Library:Notify('Parry model is empty: it fills from hits and guards') return end
+        for i = 1, math.min(#rows, 8) do
+            local p = rows[i].profile
+            local med = Pure.median(p.s)
+            Library:Notify(string.format('%s: impact %.2fs after start (%d samples), lead %.2f, hits %d whiffs %d | perfect %d early %d late %d',
+                rows[i].id, med or -1, #p.s, p.lead, p.h, p.m, p.p, p.b, p.l), 10)
+        end
+    end })
+    ParryGrp:AddButton({ Text = 'Save Parry Model', Func = function()
+        Library:Notify(saveModel() and ('Saved ' .. PARRY_MODEL_FILE) or 'Could not save the parry model', 6)
+    end })
+    ParryGrp:AddButton({ Text = 'Clear Parry Model', Func = function()
+        parry.model, parry.pending = {}, {}
+        saveModel()
+        Library:Notify('Parry model cleared')
+    end })
+    onCleanup(function() saveModel() end)
 
     local healthConn
     local function watchMyHealth(char)
@@ -2585,7 +2880,7 @@ UtilGrp:AddSlider('BL_LootRange', { Text = 'Loot Range (studs)', Default = 200, 
 UtilGrp:AddToggle('BL_AutoLoot', { Text = 'Auto Loot Drops (verified pickup)', Default = false,
     Tooltip = 'Picks up loose items: objects with an ID value and an Active flag (the PickUp click handler). Untested in game.' })
 
-local function nearestLoot()
+local function nearestLoot(maxRange)
     ensureItemScan()
     local _, _, root = getCharacter()
     if not root then return nil end
@@ -2602,12 +2897,12 @@ local function nearestLoot()
     end
     local origin = root.Position
     local pick, distance = Pure.pickNearest(candidates, origin.X, origin.Y, origin.Z)
-    if pick and distance <= Options.BL_LootRange.Value then return pick end
+    if pick and distance <= (maxRange or Options.BL_LootRange.Value) then return pick end
     return nil
 end
 
-local function lootOnce()
-    local pick = nearestLoot()
+local function lootOnce(maxRange)
+    local pick = nearestLoot(maxRange)
     if not pick then return false end
     if not rt.tryMove('loot') then return false end
     local activate = makeActivator(pick.holder)
@@ -2622,20 +2917,23 @@ local function lootOnce()
     return true
 end
 
+rt.lootOnce = lootOnce
+
 do
     local run = 0
-    Toggles.BL_AutoLoot:OnChanged(function()
+    local function startLootLoop()
         run = run + 1
         local mine = run
-        if not Toggles.BL_AutoLoot.Value then return end
+        local function wanted() return Toggles.BL_AutoLoot.Value or rt.assistOn() end
+        if not wanted() then return end
         if not DataEvent then
             Library:Notify('Auto Loot unavailable: DataEvent missing')
-            Toggles.BL_AutoLoot:SetValue(false)
+            if Toggles.BL_AutoLoot.Value then Toggles.BL_AutoLoot:SetValue(false) end
             return
         end
         task.spawn(function()
             local warned = false
-            while run == mine and Toggles.BL_AutoLoot.Value do
+            while run == mine and wanted() do
                 if getCharacter() and not rt.safety.active then
                     local called, err = pcall(lootOnce)
                     if not called and not warned then
@@ -2646,7 +2944,9 @@ do
                 task.wait(Options.BL_LootInterval.Value)
             end
         end)
-    end)
+    end
+    rt.restartLoot = startLootLoop
+    Toggles.BL_AutoLoot:OnChanged(startLootLoop)
     onCleanup(function() run = run + 1 end)
 end
 
@@ -2793,6 +3093,15 @@ AutoGrp:AddInput('BL_QuestNames', { Default = '', Text = 'Quest names', Placehol
 AutoGrp:AddSlider('BL_QuestInterval', { Text = 'Quest Check Interval (s)', Default = 8, Min = 2, Max = 120, Rounding = 0 })
 AutoGrp:AddToggle('BL_AutoQuest', { Text = 'Auto Quest (accept and turn in)', Default = false,
     Tooltip = 'Calls GetQuestProgress for each listed quest and StartQuest when the status is Start. Statuses are logged. Untested in game.' })
+
+AutoGrp:AddToggle('BL_QuestAssist', { Text = 'Quest assist: grip knocked NPCs, pick up drops', Default = true,
+    Tooltip = 'While Auto Quest is on, the Auto Grip and Auto Loot loops run even when their own toggles are off. Pair it with Auto Farm for kill quests.' })
+local function assistChanged()
+    if rt.restartGrip then rt.restartGrip() end
+    if rt.restartLoot then rt.restartLoot() end
+end
+Toggles.BL_AutoQuest:OnChanged(assistChanged)
+Toggles.BL_QuestAssist:OnChanged(assistChanged)
 
 local questLog = {}
 local function logQuest(text)
