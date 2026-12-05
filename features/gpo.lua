@@ -4931,28 +4931,6 @@ local function buildFarms(C)
     T(B, 'GPOEventBoss', 'World boss from the server announcement', false,
         'Reads Events.note ("<boss> has arrived at <island>!"), travels to that island (it must be in CompassGuider) and fights it. Boss model names are unconfirmed.')
     T(B, 'GABounty', 'Auto Bounty')
-    B:AddToggle('GABountyBoard', { Text = 'Take the poster at the Impel Down board first', Default = true,
-        Tooltip = 'The bounty targets rotate on the Impel Down board (Borj, Ryuma, Ghost Princess). Flies to the board of that boss (Thriller Bark for Borj, Ryuma, Ghost Princess; Impel Down otherwise), fires BountyHunting.Remotes.Interact for the target, then goes to the fight.' })
-    B:AddInput('GABountyBoard2', { Text = 'Thriller Bark board spot x,y,z (empty: recorded)', Default = '', Placeholder = 'stand next to the board, press the button',
-        Tooltip = 'Borj, Ryuma and Ghost Princess are taken at the Thriller Bark board. Empty uses (9404, 17, -7024) from your recording. Also kept in GPO_bounty_board2.txt.' })
-    B:AddButton({ Text = 'Save my position as the Thriller Bark board', Func = function()
-        local hrp = C.root()
-        if not hrp then return end
-        local text = string.format('%.1f,%.1f,%.1f', hrp.Position.X, hrp.Position.Y, hrp.Position.Z)
-        Options.GABountyBoard2:SetValue(text)
-        local okW = type(writefile) == 'function' and pcall(writefile, 'GPO_bounty_board2.txt', text)
-        C.notify(okW and 'Thriller Bark board saved (also to GPO_bounty_board2.txt).' or 'Thriller Bark board set for this session (no writefile here).')
-    end })
-    task.defer(function()
-        if type(readfile) == 'function' and type(isfile) == 'function' then
-            local okF, exists = pcall(isfile, 'GPO_bounty_board2.txt')
-            local okR, text = false, nil
-            if okF and exists then okR, text = pcall(readfile, 'GPO_bounty_board2.txt') end
-            if okR and type(text) == 'string' and text:match('%d') and tostring(Options.GABountyBoard2.Value or '') == '' then
-                pcall(function() Options.GABountyBoard2:SetValue(text:match('^%s*(.-)%s*$')) end)
-            end
-        end
-    end)
     B:AddInput('GABountyBosses', { Text = 'Bounty boss names', Default = CFG.BOUNTY_BOSS_DEFAULT, Placeholder = 'comma separated' })
 
     local function waitSpot()
@@ -5276,12 +5254,6 @@ local function buildFarms(C)
     end
     local function takeJuzoPoster(alive) return takePosterOf(bountyJuzo(), alive) end
     -- Auto Bounty: fly to the Impel Down board, take the poster of this boss, come back for the fight
-    local function board2Spot()
-        local x, y, z = tostring(Options.GABountyBoard2 and Options.GABountyBoard2.Value or ''):match('^%s*(-?[%d%.]+)%s*,%s*(-?[%d%.]+)%s*,%s*(-?[%d%.]+)%s*$')
-        x, y, z = tonumber(x), tonumber(y), tonumber(z)
-        if x and y and z then return { x = x, y = y, z = z } end
-        return nil
-    end
     local function takeAtSpot(model, alive, spot, label)
         setStatus('bounty: going to the ' .. label .. ' board for ' .. model.Name .. "'s poster")
         if not C.travelTo({ x = spot.x, y = spot.y + 3, z = spot.z }, alive, 400, 'Bounty: ' .. label) or not alive() then return false end
@@ -5297,28 +5269,38 @@ local function buildFarms(C)
         C.log('bounty: ' .. label .. ' board, poster for ' .. model.Name .. ': ' .. tostring(why))
         return ok
     end
-    -- Recording gpo_1796429502 (stood at the Thriller Bark board): Interact fired with Board = Workspace.Boards["Thriller Bark"].Board for Borj,
-    -- Ryuma and Ghost Princess, and the server answered "Check your backpack for <name>'s Bounty Poster". The player stood at (9404, 17, -7024).
-    -- The Impel Down board is the one that lists Juzo (earlier recording); the other names in that hotbar (Soul King, Saw Shark, Flame Admiral Zeke)
-    -- are not tied to a board by any artifact, so they use the Impel Down board as before.
-    local THRILLER_BOSSES = { 'borj', 'ryuma', 'ghost princess' }
-    local THRILLER_FALLBACK = { x = 9404, y = 17, z = -7024 }
+    -- Every Bounty Boards board shows EVERY model in workspace.BountyCharacters (dump: BountyHuntingServiceClient.AddBoard / Board._main add
+    -- each BountyCharacters child as a poster on each board), so any board works for any boss: use the nearest one. Boards in the dump:
+    -- Workspace.Boards has Desert Kingdom, Impel Down, Rose Kingdom, Thriller Bark (tag "Bounty Boards", attribute ID). Positions known from
+    -- recordings: Impel Down (5925, 6, -9485) and Thriller Bark (9404, 17, -7024), both where the player stood when firing Interact.
+    -- Boards that are streamed in are taken from their real part position; Desert Kingdom and Rose Kingdom have no known position yet.
+    local KNOWN_BOARDS = {
+        { label = 'Thriller Bark', pos = { x = 9404, y = 17, z = -7024 } },
+        { label = 'Impel Down', pos = IMPEL_FALLBACK },
+    }
     C.takeBoardPoster = function(model, alive)
         if not model or model.Parent == nil or hasPosterNamed(model.Name) then return true end
-        local lname = model.Name:lower()
-        for _, n in ipairs(THRILLER_BOSSES) do
-            if lname:find(n, 1, true) then
-                return takeAtSpot(model, alive, board2Spot() or THRILLER_FALLBACK, 'Thriller Bark')
+        local hrp = C.root()
+        local here = hrp and C.toPos(hrp.Position)
+        local cands = {}
+        for _, kb in ipairs(KNOWN_BOARDS) do cands[#cands + 1] = { label = kb.label, pos = kb.pos } end
+        local ok0, tagged = pcall(function() return game:GetService('CollectionService'):GetTagged('Bounty Boards') end)
+        for _, part in ipairs(ok0 and tagged or {}) do
+            if part:IsA('BasePart') then
+                local grp = part.Parent and part.Parent.Name or 'board'
+                local pp = C.toPos(part.Position)
+                for i = #cands, 1, -1 do
+                    if cands[i].label == grp then table.remove(cands, i) end
+                end
+                cands[#cands + 1] = { label = grp, pos = { x = pp.x, y = pp.y, z = pp.z } }
             end
         end
-        local home = homePoint()
-        setStatus('bounty: going to the Impel Down board for ' .. model.Name .. "'s poster")
-        if not C.travelTo({ x = home.x, y = home.y + 3, z = home.z }, alive, 400, 'Bounty: board') or not alive() then return false end
-        local t0 = os.clock()
-        while alive() and not findBoard() and os.clock() - t0 < 8 do task.wait(0.5) end
-        local ok, why = takePosterOf(model, alive)
-        C.log('bounty: poster for ' .. model.Name .. ': ' .. tostring(why))
-        return ok
+        if here then table.sort(cands, function(a, b) return Pure.flatDist(here, a.pos) < Pure.flatDist(here, b.pos) end) end
+        for i = 1, math.min(2, #cands) do
+            if not alive() then return false end
+            if takeAtSpot(model, alive, cands[i].pos, cands[i].label) then return true end
+        end
+        return false
     end
     -- sink at sea so the shark executes you and the game respawns you at your spawn point (devil fruit users cannot swim)
     local function drownToSpawn(alive)
