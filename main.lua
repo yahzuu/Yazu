@@ -38,6 +38,7 @@ local Tabs = {
     ESP    = Window:AddTab('ESP'),
     Misc   = Window:AddTab('Misc'),
     Dumper = Window:AddTab('Dumper'),
+    Spy    = Window:AddTab('Spy'),
     
 }
 
@@ -141,6 +142,7 @@ table.sort(MiscToggleIds)
 safeLoad('features/dumper.lua')
 safeLoad('features/game_dumper.lua')
 safeLoad('features/universal_dumper.lua')
+safeLoad('features/spy.lua') -- Spy tab: watch another script (remotes, HTTP, loadstring, hooks, GUIs), any game
 
 local placeFeatures = {
     [185655149] = 'features/bloxburg.lua',
@@ -202,6 +204,8 @@ if placeId == 10266164381 then
     -- the ESP player labels are always on; never saved, and a saved "off" is ignored while the autoload runs
     for _, idx in ipairs(State.BloodlinesEspAlways or {}) do BloodlinesNoSaveIds[#BloodlinesNoSaveIds + 1] = idx end
 end
+-- the spy never resumes paused or in a noisy mode from a saved config
+for _, idx in ipairs({ 'SpyPause', 'SpyPropAll' }) do if Toggles[idx] then BloodlinesNoSaveIds[#BloodlinesNoSaveIds + 1] = idx end end
 
 -- ── 6. UI Settings tab ────────────────────────────────────────
 local UIGrp = Tabs['UI Settings']:AddRightGroupbox('Menu')
@@ -268,9 +272,11 @@ if placeId == 10266164381 then
 end
 SaveManager:LoadAutoloadConfig()
 for idx, original in pairs(espGated) do Toggles[idx].SetValue = original end
+if type(State.BloodlinesEnforceEsp) == 'function' then pcall(State.BloodlinesEnforceEsp) end
 if blRecordSetValue then Toggles.BLRecord.SetValue = blRecordSetValue end
 for idx, original in pairs(gatedSetValue) do Toggles[idx].SetValue = original end
 task.delay(1.5, function()
+    if type(State.BloodlinesEnforceEsp) == 'function' then pcall(State.BloodlinesEnforceEsp) end
     for _, idx in ipairs(MiscToggleIds) do
         local toggle = Toggles[idx]
         if toggle and toggle.Value then toggle:SetValue(false) end
