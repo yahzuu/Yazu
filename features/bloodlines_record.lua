@@ -113,7 +113,11 @@ function Pure.rateOk(state, now, maxPerSec)
     return true
 end
 
-function Pure.fileName(unixTime) return string.format('bl_%d.jsonl', math.floor(unixTime)) end
+-- part 1 keeps the plain name; later parts (the 64 MB file filled up and recording continued) get _p2, _p3 ...
+function Pure.fileName(unixTime, part)
+    if part and part > 1 then return string.format('bl_%d_p%d.jsonl', math.floor(unixTime), part) end
+    return string.format('bl_%d.jsonl', math.floor(unixTime))
+end
 
 function Pure.megabytes(bytes) return math.floor(bytes / 1048576 * 100 + 0.5) / 100 end
 
@@ -159,6 +163,7 @@ return function(State, Tabs, Services, Library)
         BUILD = { placeId = 10266164381, placeVersion = 1669 },    -- placeVersion: dump header, informational
         FOLDER = 'Yazu/bloodlines_records',
         MAX_BYTES = 64 * 1048576,
+        MAX_PARTS = 16,                 -- 16 x 64 MB; after that recording stops instead of filling the disk
         MAX_PER_SEC = 300,
         FLUSH_EVERY = 2,
         FIRST_N = 25, EVERY_K = 100,
@@ -239,11 +244,25 @@ return function(State, Tabs, Services, Library)
         local chunk = table.concat(queue, '\n') .. '\n'
         queue = {}
         if rec.bytes + #chunk > CFG.MAX_BYTES then
-            rec.on, rec.limit = false, true
-            pcall(appendfile, rec.file, '{"k":"limit","d":"MAX_BYTES reached, recording stopped"}\n')
-            notify('64 MB limit reached, recording stopped.')
-            if Toggles.BLRecord then Toggles.BLRecord:SetValue(false) end
-            return
+            if (rec.part or 1) >= CFG.MAX_PARTS then
+                rec.on, rec.limit = false, true
+                pcall(appendfile, rec.file, '{"k":"limit","d":"MAX_PARTS reached, recording stopped"}\n')
+                notify('disk limit reached (' .. CFG.MAX_PARTS .. ' files), recording stopped.')
+                if Toggles.BLRecord then Toggles.BLRecord:SetValue(false) end
+                return
+            end
+            -- continue in a new file; the old one ends with a pointer to it
+            rec.part = (rec.part or 1) + 1
+            local nextFile = CFG.FOLDER .. '/' .. Pure.fileName(rec.baseTime, rec.part)
+            pcall(appendfile, rec.file, '{"k":"next","d":"' .. nextFile .. '"}\n')
+            local okNew = pcall(writefile, nextFile, HttpService:JSONEncode({ k = 'meta', d = { continuation = true, part = rec.part, previous = rec.file } }) .. '\n')
+            if not okNew then
+                rec.on = false
+                notify('could not open the next recording file; stopped.')
+                if Toggles.BLRecord then Toggles.BLRecord:SetValue(false) end
+                return
+            end
+            rec.file, rec.bytes = nextFile, 0
         end
         local ok = pcall(appendfile, rec.file, chunk)
         if ok then rec.bytes = rec.bytes + #chunk rec.lines = rec.lines + 1 else rec.dropped = rec.dropped + 1 end
@@ -764,7 +783,8 @@ return function(State, Tabs, Services, Library)
         end
         pcall(function() if not isfolder('Yazu') then makefolder('Yazu') end end)
         pcall(function() if not isfolder(CFG.FOLDER) then makefolder(CFG.FOLDER) end end)
-        rec.file = CFG.FOLDER .. '/' .. Pure.fileName(os.time())
+        rec.baseTime, rec.part = os.time(), 1
+        rec.file = CFG.FOLDER .. '/' .. Pure.fileName(rec.baseTime)
         local meta = {
             placeId = game.PlaceId, gameId = game.GameId, jobId = game.JobId, placeVersion = game.PlaceVersion,
             expectedPlaceVersion = CFG.BUILD.placeVersion, player = LocalPlayer.Name,
@@ -815,8 +835,9 @@ return function(State, Tabs, Services, Library)
     -- ============================================================
     --  UI
     -- ============================================================
-    G:AddToggle('BLRecord', { Text = 'Record', Default = false, Callback = function(v)
+    G:AddToggle('BLRecord', { Text = 'Record (starts automatically)', Default = true, Callback = function(v)
         if v then
+            if rec.on then return end
             if not start() then Toggles.BLRecord:SetValue(false) end
         else
             stop()
@@ -846,6 +867,12 @@ return function(State, Tabs, Services, Library)
         if rec.file and type(setclipboard) == 'function' then setclipboard(rec.file) notify('copied ' .. rec.file) end
     end })
     local info = G:AddLabel('not recording', true)
+    -- Always recording: the toggle defaults to on, and Linoria does not call the callback for a default, so start here.
+    task.defer(function()
+        if Toggles.BLRecord.Value and not rec.on and not rec.limit then
+            if not start() then Toggles.BLRecord:SetValue(false) end
+        end
+    end)
 
     local shown, acc = '', 0
     local conn = RunService.Heartbeat:Connect(function(dt)
