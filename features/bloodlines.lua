@@ -139,6 +139,14 @@ function Pure.contextLines(source, patterns, radius, maxBlocks)
     return blocks
 end
 
+-- Offense 2E (game client script, dumped): airborne for over 5 s with no part within 9 studs below the root and Y above the last
+-- sampled Y. Keep the hover goal inside that ray. groundBelow: true/false from a downward ray, nil when the ray could not run.
+-- Without a ground hit the goal drops to just above the target's own root.
+function Pure.hoverGoalY(goalY, targetY, groundBelow)
+    if groundBelow == true then return goalY end
+    return math.min(goalY, targetY + 1)
+end
+
 -- Hysteresis for the low-health retreat. Returns 'retreat', 'return', 'hold' or 'none'.
 function Pure.safetyDecision(retreated, hpPct, enterPct, exitPct)
     if not Pure.isFinite(hpPct) then return 'hold' end
@@ -196,6 +204,25 @@ function Pure.bloodlineOf(getAttribute, names)
     end
     if #found == 0 then return nil end
     return table.concat(found, '/')
+end
+
+-- Known bloodline names that are true win. Otherwise every true boolean attribute that is not a known non-bloodline flag is
+-- listed as `Name*` (unconfirmed: a bloodline this build has not shown before, or some other flag). nil when nothing is true.
+function Pure.bloodlineFromAttrs(attrs, known, ignore)
+    local out = {}
+    for _, name in ipairs(known) do
+        if attrs[name] == true then out[#out + 1] = name end
+    end
+    if #out > 0 then return table.concat(out, '/') end
+    local skip = {}
+    for _, name in ipairs(ignore) do skip[name] = true end
+    local unknown = {}
+    for name, value in pairs(attrs) do
+        if value == true and not skip[name] then unknown[#unknown + 1] = name end
+    end
+    if #unknown == 0 then return nil end
+    table.sort(unknown)
+    return table.concat(unknown, '*/') .. '*'
 end
 
 -- rank: 1 = nearest. Highlights go to the nearest `limit` only; the engine renders a limited number of them.
@@ -469,7 +496,12 @@ local BUILD = {
     -- Bloodline of a player: one boolean attribute on the CHARACTER, true for exactly one of these names. SEEN in recordings
     -- bl_1796469555 / bl_1796470318 (PlaceVersion 1672): 40 players over 333 snapshots, never more than one of them true at once, and your own
     -- bloodline (Uzumaki) among them. Only these eight were seen; a bloodline not in the list shows as "?" until its name is added.
-    Bloodlines = { 'Haruno', 'Uzumaki', 'Zetsu', 'Senju', 'Chinoike', 'Lee', 'Gaara', 'Otsutsuki' },
+    -- Character attributes that were true in your recordings/probes: Haruno, Uzumaki, Zetsu, Senju, Chinoike, Lee, Gaara,
+    -- Otsutsuki (recordings), Hyuga (player probe). Hoshigaki comes from the client script (u5.Bloodline == "Hoshigaki"),
+    -- not from an attribute seen on a player: UNVERIFIED as an attribute name.
+    Bloodlines = { 'Haruno', 'Uzumaki', 'Zetsu', 'Senju', 'Chinoike', 'Lee', 'Gaara', 'Otsutsuki', 'Hyuga', 'Hoshigaki' },
+    -- Boolean character attributes seen that are NOT bloodlines (probes, client script). Any other true boolean is shown as Name*.
+    NonBloodlineFlags = { 'isRaining', 'Jumped', 'otsuAnimations', 'NightGuy' },
 
     FruitsFunction = 'NearbyFruitsPlease', -- DataFunction:InvokeServer, L18525; return shape UNKNOWN (logged at run time)
     FallKillAction = 'killme',             -- DataEvent:FireServer("KillMe"), single call site L7467 inside the fall damage branch
@@ -1236,12 +1268,12 @@ FarmGrp:AddInput('BL_TargetFilter', { Default = '', Text = 'Target name contains
 FarmGrp:AddSlider('BL_AttackInterval', { Text = 'Attack / Reposition Interval (s) - uncalibrated', Default = 0.4, Min = 0.1, Max = 2, Rounding = 2 })
 FarmGrp:AddSlider('BL_StandDistance', { Text = 'Stand Distance (studs) - uncalibrated', Default = 5, Min = 2, Max = 15, Rounding = 1 })
 FarmGrp:AddSlider('BL_StandHeight', { Text = 'Stand Height Offset', Default = 0, Min = -5, Max = 10, Rounding = 1 })
-FarmGrp:AddDropdown('BL_StandMode', { Text = 'Stand Position', Default = 'Behind', Values = { 'Behind', 'Front', 'Left', 'Right', 'Orbit', 'Hover' },
-    Tooltip = 'Relative to the way the target faces. Behind is the way past a held block, if the block is directional (UNVERIFIED). Hover floats above and behind the target, facing it. Long hovers look like the Freefall pattern seen before a ban (inference only).' })
+FarmGrp:AddDropdown('BL_StandMode', { Text = 'Stand Position', Default = 'Hover', Values = { 'Behind', 'Front', 'Left', 'Right', 'Orbit', 'Hover' },
+    Tooltip = 'Relative to the way the target faces. Behind is the way past a held block, if the block is directional (UNVERIFIED). Hover floats above and behind the target, facing it. The game bans (Offense 2E) for being airborne over 5 s with no ground within 9 studs below, so Hover keeps ground under you (see the Anti-Cheat dump).' })
 FarmGrp:AddToggle('BL_SmoothFollow', { Text = 'Smooth Follow (every frame, no stop-motion)', Default = true,
     Tooltip = 'Moves a little every frame toward the stand spot and keeps facing the target. Off = old behaviour: one teleport per interval.' })
 FarmGrp:AddSlider('BL_FollowSpeed', { Text = 'Follow Speed (studs/s) - uncalibrated', Default = 60, Min = 10, Max = 200, Rounding = 0 })
-FarmGrp:AddSlider('BL_HoverHeight', { Text = 'Hover Height (studs)', Default = 5, Min = 1, Max = 20, Rounding = 1 })
+FarmGrp:AddSlider('BL_HoverHeight', { Text = 'Hover Height Above Target (studs)', Default = 3, Min = 1, Max = 6, Rounding = 1 })
 FarmGrp:AddSlider('BL_HoverOffset', { Text = 'Hover Horizontal Offset (studs)', Default = 2, Min = 0, Max = 10, Rounding = 1 })
 FarmGrp:AddSlider('BL_OrbitSpeed', { Text = 'Orbit Speed (deg/s)', Default = 180, Min = 30, Max = 720, Rounding = 0 })
 FarmGrp:AddDropdown('BL_TargetPriority', { Text = 'Target Priority', Default = 'Nearest', Values = { 'Nearest', 'Lowest Health' } })
@@ -1250,6 +1282,11 @@ FarmGrp:AddSlider('BL_MaxTargetDistance', { Text = 'Max Target Distance (0 = any
 FarmGrp:AddToggle('BL_AutoAttack', { Text = 'Auto Attack (no movement)', Default = false })
 FarmGrp:AddToggle('BL_AutoFarm', { Text = 'Auto Farm (Combat NPCs)', Default = false,
     Tooltip = 'Moves next to the target, faces it, swings. Travels back to remembered spawns or the farm anchor when none is loaded. Untested in game.' })
+FarmGrp:AddButton({ Text = 'Target Filter: Manda', Func = function()
+    Options.BL_TargetFilter:SetValue('Manda')
+    Library:Notify('Auto Farm now only targets Combat NPCs with "Manda" in the name')
+end })
+FarmGrp:AddButton({ Text = 'Target Filter: Any', Func = function() Options.BL_TargetFilter:SetValue('') end })
 FarmGrp:AddButton({ Text = 'Set Farm Anchor Here', Func = function()
     local _, _, root = getCharacter()
     if not root then Library:Notify('No living character') return end
@@ -1316,6 +1353,7 @@ do
         return 1
     end
 
+    local HOVER_RAY_STUDS = 7         -- the game's own ground check reaches 9 studs below the root (Offense 2E)
     local FOLLOW_JUMP_DISTANCE = 40   -- farther than this the follower would take seconds; jump once instead
 
     -- Stand spot for the current mode. Hover = Behind, raised by the hover height and pulled in to the hover offset.
@@ -1341,6 +1379,18 @@ do
         state.orbit = state.orbit + math.rad(Options.BL_OrbitSpeed.Value) * dt
         local pos, tp = root.Position, target.root.Position
         local sx, sy, sz = standGoal(state.orbit, tp, target.root.CFrame.LookVector, pos)
+        if Options.BL_StandMode.Value == 'Hover' then
+            local char = getCharacter()
+            local ok, hit = pcall(function()
+                local params = RaycastParams.new()
+                params.FilterType = Enum.RaycastFilterType.Exclude
+                params.FilterDescendantsInstances = { char }
+                return workspace:Raycast(Vector3.new(sx, sy, sz), Vector3.new(0, -HOVER_RAY_STUDS, 0), params)
+            end)
+            local grounded = nil
+            if ok then grounded = (hit ~= nil) end
+            sy = Pure.hoverGoalY(sy, tp.Y, grounded)
+        end
         local nx, ny, nz = Pure.stepToward(pos.X, pos.Y, pos.Z, sx, sy, sz, Options.BL_FollowSpeed.Value * dt)
         if not (Pure.isFinite(nx) and Pure.isFinite(ny) and Pure.isFinite(nz)) then return false end
         local here = Vector3.new(nx, ny, nz)
@@ -2173,7 +2223,7 @@ local function collectMarkers(add)
             local clan = entry and entry.clan
             local bloodline
             if Toggles.BL_EspBloodline.Value then
-                bloodline = Pure.bloodlineOf(function(name) return item.char:GetAttribute(name) end, BUILD.Bloodlines) or '?'
+                bloodline = Pure.bloodlineFromAttrs(item.char:GetAttributes(), BUILD.Bloodlines, BUILD.NonBloodlineFlags) or '?'
             end
             if clan and Toggles.BL_EspClan.Value then text = text .. ' [' .. clan .. ']' end
             if bloodline then text = text .. ' (' .. bloodline .. ')' end
@@ -2940,6 +2990,47 @@ local function discoverQuests()
     Library:Notify(ok and ('Found ' .. #order .. ' candidate names; saved ' .. path) or ('Write error: ' .. tostring(err)), 8)
 end
 
+-- Dumps the quest definitions table itself (requirements, rewards, steps) so quests can be ranked by what they ask for.
+AutoGrp:AddButton({ Text = 'Dump Quest Definitions', Tooltip = 'Writes the contents of the game\'s Quests table to YazuDumper/BL_QuestDefs_<time>.txt. Paste it back to rank easy quests.',
+    Func = function()
+        task.spawn(function()
+            if type(getloadedmodules) ~= 'function' then Library:Notify('getloadedmodules missing on this executor') return end
+            local lines, nodes = {}, 0
+            local function dump(value, path, depth, seen)
+                if depth > 6 or nodes > 30000 or seen[value] then return end
+                seen[value] = true
+                for k, v in pairs(value) do
+                    nodes = nodes + 1
+                    local key = tostring(k)
+                    if type(v) == 'table' then
+                        lines[#lines + 1] = path .. '.' .. key .. ' (table)'
+                        dump(v, path .. '.' .. key, depth + 1, seen)
+                    elseif type(v) ~= 'function' then
+                        lines[#lines + 1] = path .. '.' .. key .. ' = ' .. tostring(v)
+                    end
+                end
+            end
+            local okM, modules = pcall(getloadedmodules)
+            if not okM or type(modules) ~= 'table' then Library:Notify('getloadedmodules failed') return end
+            local found = 0
+            for _, module in ipairs(modules) do
+                local ok, data = pcall(require, module)
+                if ok and type(data) == 'table' and type(rawget(data, 'Quests')) == 'table' then
+                    found = found + 1
+                    dump(data.Quests, module.Name .. '.Quests', 0, {})
+                end
+            end
+            if found == 0 then Library:Notify('No loaded module has a Quests table') return end
+            if type(writefile) ~= 'function' or type(makefolder) ~= 'function' then
+                print(table.concat(lines, '\n'))
+                Library:Notify('Printed to the console (writefile missing)')
+                return
+            end
+            local path = ensureFolder() .. '/BL_QuestDefs_' .. tostring(os.time()) .. '.txt'
+            local ok, err = pcall(writefile, path, table.concat(lines, '\n'))
+            Library:Notify(ok and ('Saved ' .. path .. ' (' .. #lines .. ' lines)') or ('Write error: ' .. tostring(err)), 8)
+        end)
+    end })
 AutoGrp:AddButton({ Text = 'Discover Quest Names', Func = function() task.spawn(discoverQuests) end })
 AutoGrp:AddButton({ Text = 'Save Quest Log', Func = function()
     if type(writefile) ~= 'function' or type(makefolder) ~= 'function' then
