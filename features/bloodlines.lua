@@ -177,6 +177,23 @@ function Pure.playerClass(isFriend, hp, maxHp, hurtFrac)
     return 'normal'
 end
 
+-- list: the GetPlayerList answer (userId string -> entry). Returns a cleaned entry or nil; empty strings become nil.
+function Pure.playerEntry(list, userId)
+    if type(list) ~= 'table' or userId == nil then return nil end
+    local e = list[tostring(userId)]
+    if type(e) ~= 'table' then return nil end
+    local function text(v) if type(v) == 'string' and v ~= '' then return v end return nil end
+    return { clan = text(e.Clan), leader = text(e.ClanLeader), village = text(e.Village), rank = text(e.Rank),
+        title = text(e.Title), gameName = text(e.GameName) }
+end
+
+-- 'Village . Rank' line, or nil when neither is known.
+function Pure.villageLine(entry)
+    if not entry then return nil end
+    if entry.village and entry.rank then return entry.village .. ' - ' .. entry.rank end
+    return entry.village or entry.rank
+end
+
 function Pure.stripNumericSuffix(name)
     local stripped = string.gsub(name, '%d+$', '')
     stripped = string.gsub(stripped, '%s+$', '')
@@ -387,6 +404,12 @@ local BUILD = {
     LootIdName      = 'ID',
     LootActiveName  = 'Active',
 
+    -- Player list: DataFunction:InvokeServer("GetPlayerList") with no further arguments, called by the game's own
+    -- ClientGui.LocalScript about every 11 s. SEEN in recordings bl_1796469555 / bl_1796470318 (PlaceVersion 1672): the answer is a
+    -- table keyed by the UserId as a string, each entry { ID, RealName (Roblox name), GameName, Clan, ClanLeader, Village, Rank, Title,
+    -- Ironline }; Clan is "" for players without one. Rank is missing for some entries. The script only reads the game's own answer.
+    PlayerListAction = 'GetPlayerList',
+
     FruitsFunction = 'NearbyFruitsPlease', -- DataFunction:InvokeServer, L18525; return shape UNKNOWN (logged at run time)
     FallKillAction = 'killme',             -- DataEvent:FireServer("KillMe"), single call site L7467 inside the fall damage branch
 
@@ -521,6 +544,7 @@ end
 hook.remote = DataEvent
 hook.func = DataFunction
 hook.spy = nil                         -- set by the parry log; called as spy(action, ...) for the game's own InvokeServer calls
+hook.playerList, hook.playerListAt = hook.playerList, hook.playerListAt   -- last GetPlayerList answer and when it arrived
 hook.reasons = hook.reasons or {}      -- BanMe reason string -> times dropped (at most 20 distinct reasons kept)
 hook.reasonKinds = hook.reasonKinds or 0
 
@@ -553,10 +577,17 @@ local function installHook()
                     return nil
                 end
             end
-        elseif hook.spy and self == hook.func and (method == 'InvokeServer' or method == 'invokeServer') then
+        elseif self == hook.func and (method == 'InvokeServer' or method == 'invokeServer') then
             local action = ...
-            if type(action) == 'string' and not (type(checkcaller) == 'function' and checkcaller()) then
-                pcall(hook.spy, ...)
+            if type(action) == 'string' then
+                if hook.spy and not (type(checkcaller) == 'function' and checkcaller()) then pcall(hook.spy, ...) end
+                if action == BUILD.PlayerListAction then
+                    -- keep the game's own answer for the ESP; no extra traffic is sent
+                    if type(setnamecallmethod) == 'function' then pcall(setnamecallmethod, method) end
+                    local ret = table.pack(oldNamecall(self, ...))
+                    if type(ret[1]) == 'table' then hook.playerList, hook.playerListAt = ret[1], os.clock() end
+                    return table.unpack(ret, 1, ret.n)
+                end
             end
         end
         return oldNamecall(self, ...)
@@ -1826,7 +1857,11 @@ for _, cat in ipairs(ESP_CATEGORIES) do
 end
 EspGrp:AddToggle('BL_EspSmart', { Text = 'Smart player ESP', Default = true,
     Tooltip = 'Players: full detail only when near, highlights only on the nearest few, friends green, hurt players orange.' })
-EspGrp:AddToggle('BL_EspClan', { Text = 'Show player clan', Default = true })
+EspGrp:AddToggle('BL_EspClan', { Text = 'Show player clan', Default = true,
+    Tooltip = 'Read from the answer the game itself gets for GetPlayerList (needs the namecall hook; no extra requests are sent).',
+    Callback = function(state) if state then installHook() end end })
+task.defer(function() if Toggles.BL_EspClan.Value then installHook() end end)
+EspGrp:AddToggle('BL_EspVillage', { Text = 'Show village and rank', Default = true })
 EspGrp:AddToggle('BL_EspLife', { Text = 'Show player life force', Default = true })
 EspGrp:AddSlider('BL_EspDetail', { Text = 'Full Detail Within (studs)', Default = 150, Min = 20, Max = 1000, Rounding = 0 })
 EspGrp:AddSlider('BL_EspMaxHighlights', { Text = 'Highlight Nearest Players', Default = 8, Min = 1, Max = 30, Rounding = 0 })
@@ -1897,6 +1932,7 @@ end
 --  UNVERIFIED in game: the names. "ESP Probe" lists every value near the nearest player so the real names can be read.
 -- ---------------------------------------------------------------
 local PLAYER_SCAN_CAP = 500      -- instances examined per root per scan
+local PLAYER_LIST_MAX_AGE = 120   -- seconds a GetPlayerList answer stays usable
 local PLAYER_RESCAN = 10         -- seconds between searches for fields that are still unresolved
 local playerFields = setmetatable({}, { __mode = 'k' })   -- Player -> { clan, life, lifemax, scannedAt }
 
@@ -2032,11 +2068,20 @@ local function collectMarkers(add)
             local near = (not smart) or item.distance <= Options.BL_EspDetail.Value
             local text = item.player.Name
             local clan, life, lifeMax
-            if near and (Toggles.BL_EspClan.Value or Toggles.BL_EspLife.Value) then
-                clan, life, lifeMax = playerClanAndLife(item.player)
+            local entry
+            if hook.playerList and os.clock() - (hook.playerListAt or -1e9) <= PLAYER_LIST_MAX_AGE then
+                entry = Pure.playerEntry(hook.playerList, item.player.UserId)
             end
+            if near and Toggles.BL_EspLife.Value then
+                local _
+                _, life, lifeMax = playerClanAndLife(item.player)
+            end
+            clan = entry and entry.clan
+            if not clan and near and Toggles.BL_EspClan.Value then clan = (playerClanAndLife(item.player)) end
             if clan and Toggles.BL_EspClan.Value then text = text .. ' [' .. clan .. ']' end
             if near then
+                local line = Toggles.BL_EspVillage.Value and Pure.villageLine(entry)
+                if line then text = text .. '\n' .. line end
                 text = text .. healthText(hum)
                 local lifeText = Toggles.BL_EspLife.Value and Pure.formatLife(life, lifeMax)
                 if lifeText then text = text .. '\n' .. lifeText end
