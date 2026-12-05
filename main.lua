@@ -23,7 +23,7 @@ local State    = load('core/state.lua')
 local RunService       = Services.RunService
 local UserInputService = Services.UserInputService
 
-local Window = Library:CreateWindow({ Title = 'Yazu 0.0131 ', Center = true, AutoShow = true })
+local Window = Library:CreateWindow({ Title = 'Yazu 0.01294 ', Center = true, AutoShow = true })
 
 UserInputService.MouseIcon = ''
 RunService.RenderStepped:Connect(function()
@@ -112,6 +112,18 @@ local function safeLoad(path)
     end
 end
 
+-- Like safeLoad, but a feature that must be there (the Bloodlines recorder) is tried up to three times: a failed download or a
+-- half-ready game is the usual reason it is missing on one run and present on the next.
+local function safeLoadRetry(path, tries)
+    for attempt = 1, tries do
+        local ok, err = pcall(function() load(path)(State, Tabs, Services, Library) end)
+        if ok then return true end
+        warn('[Yazu] ' .. path .. ' attempt ' .. attempt .. '/' .. tries .. ' failed: ' .. tostring(err))
+        task.wait(1.5)
+    end
+    return false
+end
+
 safeLoad('features/aimbot.lua')
 safeLoad('features/esp.lua')
 -- >>> misc toggle capture
@@ -142,7 +154,8 @@ if placeFeatures[placeId] then
 end
 
 if placeId == 10266164381 then
-    safeLoad('features/bloodlines_record.lua') -- Safety > Recorder: remotes, server answers, paths, values, animations, snapshots
+    safeLoadRetry('features/bloodlines_record.lua', 3) -- Safety > Recorder: remotes, server answers, paths, values, animations, snapshots
+    safeLoad('features/bloodlines_dump.lua')           -- Safety > Reports: Full Dump (scripts, modules, remotes, world map)
 end
 
 if isBasketball then
@@ -228,7 +241,17 @@ for _, idx in ipairs(MiscToggleIds) do
         end
     end
 end
+-- An old saved config holds BLRecord = false; the recorder starts itself, so a saved "off" is ignored while the autoload runs.
+local blRecordSetValue
+if placeId == 10266164381 and Toggles.BLRecord and type(Toggles.BLRecord.SetValue) == 'function' then
+    blRecordSetValue = Toggles.BLRecord.SetValue
+    Toggles.BLRecord.SetValue = function(self, value)
+        if not value then return end
+        return blRecordSetValue(self, value)
+    end
+end
 SaveManager:LoadAutoloadConfig()
+if blRecordSetValue then Toggles.BLRecord.SetValue = blRecordSetValue end
 for idx, original in pairs(gatedSetValue) do Toggles[idx].SetValue = original end
 task.delay(1.5, function()
     for _, idx in ipairs(MiscToggleIds) do
