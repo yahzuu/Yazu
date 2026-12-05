@@ -1548,7 +1548,7 @@ local CFG = {
     JOZU_PATTERNS = { 'Jozu', 'Juzo', 'Diamondback' },
     -- Factory quests "Help Warren" / "Help Admiral Jackson": TargetNPC "Scientist" / "Law" (QuestHandle, QuestTracker).
     FACTORY_PATTERNS = { 'Scientist', 'Law' },
-    BOUNTY_BOSS_DEFAULT = 'Ghost Princess, Ryuma, Borj', -- Borj: the user's spelling, unconfirmed against a dump
+    BOUNTY_BOSS_DEFAULT = 'Ghost Princess, Ryuma, Borj', -- all three names seen as models in workspace.BountyCharacters (recording gpo_1796429502)
     -- Skills with a direct callback on Backpack.SkillCallbacks.Skills.<STYLE> (Cyborg.lua). Every other skill is
     -- used through its bound key. hold = how long the game's charge key is held, fallbackKey = its default key.
     STYLE = 'Cyborg',
@@ -5710,6 +5710,14 @@ local function buildFarms(C)
         end
         return nil
     end
+    -- Where the user met them by hand (log c25e204e, humanoids lines 18:58 to 19:10): Ryuma (10900, 58, -7797) hp 8400, Ghost Princess
+    -- (10574, 73, -6429) hp 4800 and she roams about 100 studs (x 10554 to 10611, z -6433 to -6309), Borj (10858, 232, -6721) hp 8400 on a high
+    -- platform (the player stood at y 226.8, 3.1 over the floor). These are where they were seen, not spawn points taken from the game.
+    local BOUNTY_SPOTS = {
+        ['ryuma'] = { x = 10900, y = 58, z = -7797 },
+        ['ghost princess'] = { x = 10574, y = 73, z = -6429 },
+        ['borj'] = { x = 10858, y = 232, z = -6721 },
+    }
     -- where the real boss is: { model, hum, name, pos } or nil (with the reason logged at most every 30 s)
     local function resolveBounty(name, alive)
         for _, b in ipairs(C.liveBosses()) do -- a live boss of that name that is not the stub
@@ -5762,20 +5770,31 @@ local function buildFarms(C)
                         names[#names + 1] = { name = m.Name, stub = m, named = Pure.matchesAny(m.Name, named) }
                     end
                 end
+                for _, nm in ipairs(named) do -- the stubs leave BountyCharacters while you hunt (log c25e204e), the poster in the backpack is what is left
+                    if not seen[nm] and posterTool(nm) then
+                        seen[nm] = true
+                        names[#names + 1] = { name = nm, stub = nil, named = true }
+                    end
+                end
                 table.sort(names, function(a, b) if a.named ~= b.named then return a.named end return a.name < b.name end)
                 local fought, unresolved = false, {}
                 for _, n in ipairs(names) do
                     if not alive() then break end
-                    if tog('GABountyBoard', true) and C.takeBoardPoster then
+                    if tog('GABountyBoard', true) and C.takeBoardPoster and n.stub then
                         if not C.takeBoardPoster(n.stub, alive) then C.log('bounty: no poster for ' .. n.name) end
                         if not alive() then break end
                     end
                     local tgt = resolveBounty(n.name, alive)
+                    local spot = BOUNTY_SPOTS[n.name:lower()]
+                    if not tgt and spot and posterTool(n.name) then
+                        tgt = { model = nil, name = n.name, pos = spot, spotOnly = true }
+                        C.log(string.format('bounty: %s not streamed in, going to where you met it (%.0f, %.0f, %.0f)', n.name, spot.x, spot.y, spot.z))
+                    end
                     if tgt then
                         local here = C.root() and C.toPos(C.root().Position)
-                        if here and Pure.flatDist(here, tgt.pos) > 250 then
+                        if tgt.spotOnly or (here and Pure.flatDist(here, tgt.pos) > 250) then
                             setStatus('bounty: flying to ' .. n.name)
-                            C.log(string.format('bounty: %s is at (%.0f, %.0f, %.0f), %.0f studs away, travelling', n.name, tgt.pos.x, tgt.pos.y, tgt.pos.z, Pure.flatDist(here, tgt.pos)))
+                            C.log(string.format('bounty: %s at (%.0f, %.0f, %.0f), %.0f studs away, travelling', n.name, tgt.pos.x, tgt.pos.y, tgt.pos.z, here and Pure.flatDist(here, tgt.pos) or -1))
                             C.travelTo({ x = tgt.pos.x, y = tgt.pos.y + 6, z = tgt.pos.z }, alive, 400, 'Bounty: ' .. n.name)
                             local t0 = os.clock()
                             tgt = nil
