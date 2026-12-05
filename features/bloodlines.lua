@@ -14,6 +14,7 @@ end
 
 function Pure.nameMatches(name, filter)
     if filter == nil or filter == '' then return true end
+    if string.find(filter, '[,;\n]') then return Pure.nameInList(name, filter) end
     return string.find(string.lower(name), string.lower(filter), 1, true) ~= nil
 end
 
@@ -301,6 +302,66 @@ function Pure.safetyDecision(retreated, hpPct, enterPct, exitPct)
     end
     if hpPct >= exitPct then return 'return' end
     return 'hold'
+end
+
+-- Lower-cased, trimmed names from a comma / semicolon / newline list, as a set.
+function Pure.parseNameSet(text)
+    local set = {}
+    for name in string.gmatch(tostring(text or ''), '[^,;\n]+') do
+        local t = string.lower((string.gsub(name, '^%s*(.-)%s*$', '%1')))
+        if t ~= '' then set[t] = true end
+    end
+    return set
+end
+
+function Pure.nameHasAny(name, set)
+    local lower = string.lower(tostring(name or ''))
+    for word in pairs(set) do
+        if string.find(lower, word, 1, true) then return true end
+    end
+    return false
+end
+
+-- others: array of { name, alt, x, y, z }. Nearest one that is not in `ignore` (a set from parseNameSet), with its distance.
+-- No candidate -> nil, math.huge.
+function Pure.nearestOther(others, ox, oy, oz, ignore)
+    local best, bestD
+    for _, o in ipairs(others) do
+        local skip = ignore and ((o.name and ignore[string.lower(o.name)]) or (o.alt and ignore[string.lower(o.alt)]))
+        if not skip and Pure.isFinite(o.x) and Pure.isFinite(o.y) and Pure.isFinite(o.z) then
+            local dx, dy, dz = o.x - ox, o.y - oy, o.z - oz
+            local d = math.sqrt(dx * dx + dy * dy + dz * dz)
+            if not bestD or d < bestD then best, bestD = o, d end
+        end
+    end
+    if not best then return nil, math.huge end
+    return best, bestD
+end
+
+-- Hysteresis for player avoidance. Returns 'flee', 'return', 'hold' or 'none'.
+-- Leaving needs the player to be at least `exit` away AND `minAway` seconds spent away, so it cannot flicker.
+function Pure.avoidDecision(active, dist, enter, exit, awaySeconds, minAway)
+    if dist ~= dist then return active and 'hold' or 'none' end
+    if exit <= enter then exit = enter + 1 end
+    if not active then
+        if dist <= enter then return 'flee' end
+        return 'none'
+    end
+    if dist >= exit and awaySeconds >= minAway then return 'return' end
+    return 'hold'
+end
+
+function Pure.spotKey(x, y, z)
+    return string.format('%d,%d,%d', math.floor(x / 6), math.floor(y / 6), math.floor(z / 6))
+end
+
+-- spots: array of { x, y, z, visit }; visit is the clock of the last visit or nil. Nearest spot not visited within `respawn` seconds.
+function Pure.pickFruitSpot(spots, now, ox, oy, oz, respawn)
+    local ready = {}
+    for _, s in ipairs(spots) do
+        if s.visit == nil or now - s.visit >= respawn then ready[#ready + 1] = s end
+    end
+    return Pure.pickNearest(ready, ox, oy, oz)
 end
 
 -- servers: array of { id, playing, maxPlayers }. Ranked by population, lowest first (ties keep the order they were
@@ -1240,6 +1301,36 @@ task.defer(function()
     end
 end)
 
+-- Other players that have a loaded character. Used by player avoidance and by the movers that pick destinations.
+function rt.otherPlayers()
+    local out = {}
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then
+            local character = player.Character
+            local root = character and character:FindFirstChild('HumanoidRootPart')
+            if root then
+                local pos = root.Position
+                out[#out + 1] = { name = player.Name, alt = player.DisplayName, x = pos.X, y = pos.Y, z = pos.Z }
+            end
+        end
+    end
+    return out
+end
+
+function rt.nearestOtherTo(pos)
+    local ignoreOption = Options.BL_AvoidIgnore
+    local ignore = Pure.parseNameSet(ignoreOption and ignoreOption.Value or '')
+    return Pure.nearestOther(rt.otherPlayers(), pos.X, pos.Y, pos.Z, ignore)
+end
+
+-- True when avoidance is on and a (non-ignored) player is within `radius` of `pos`. Also returns who and how far.
+function rt.playerNear(pos, radius)
+    local toggle = Toggles.BL_AvoidPlayers
+    if not (toggle and toggle.Value) then return false end
+    local who, dist = rt.nearestOtherTo(pos)
+    return who ~= nil and dist <= radius, who and who.name, dist
+end
+
 -- ================================================================
 --  AUTO SAFETY
 --  Below the retreat HP the character is moved to a platform far from the fight; once HP is back at the
@@ -1255,6 +1346,14 @@ RetreatGrp:AddSlider('BL_SafeEnterHP', { Text = 'Retreat Below HP %', Default = 
 RetreatGrp:AddSlider('BL_SafeExitHP', { Text = 'Return At HP %', Default = 85, Min = 20, Max = 100, Rounding = 0 })
 RetreatGrp:AddDropdown('BL_SafeMode', { Text = 'Safe Spot', Default = 'Sky above you', Values = { 'Sky above you', 'Far away', 'Saved spot' } })
 RetreatGrp:AddSlider('BL_SafeDistance', { Text = 'Safe Spot Distance (studs)', Default = 3000, Min = 500, Max = 20000, Rounding = 0 })
+RetreatGrp:AddDivider()
+RetreatGrp:AddToggle('BL_AvoidPlayers', { Text = 'Avoid players (flee when one is near)', Default = true,
+    Tooltip = 'When another player gets within range, you go to the Safe Spot and every mover pauses. You come back once they are clear and the minimum time has passed. Fruit and quest trips also skip places with a player near.' })
+RetreatGrp:AddSlider('BL_AvoidRange', { Text = 'Avoid Range (studs)', Default = 150, Min = 30, Max = 600, Rounding = 0,
+    Tooltip = 'Uncalibrated. Players farther than the game streams to are not loaded and cannot be seen at all.' })
+RetreatGrp:AddSlider('BL_AvoidMinAway', { Text = 'Minimum Time Away (s)', Default = 8, Min = 2, Max = 90, Rounding = 0 })
+RetreatGrp:AddInput('BL_AvoidIgnore', { Default = '', Text = 'Never avoid (names)', Placeholder = 'friend1, friend2' })
+RetreatGrp:AddDivider()
 RetreatGrp:AddSlider('BL_SafeMaxAway', { Text = 'Max Time Away (s, 0 = until healed)', Default = 0, Min = 0, Max = 600, Rounding = 0 })
 
 do
@@ -1289,6 +1388,7 @@ do
     local function reset()
         clearPlatform()
         safety.active, safety.returning, safety.returnCF, safety.spot, safety.manual = false, false, nil, nil, false
+        safety.avoid, safety.avoidWho = false, nil
     end
 
     local function retreat()
@@ -1314,6 +1414,7 @@ do
     end
 
     connect(RunService.Heartbeat, function()
+        if safety.avoid then return end   -- a player-avoidance retreat is held by its own loop below
         if not Toggles.BL_AutoSafety.Value and not safety.active then return end
         local _, hum, root = getCharacter()
         if not hum then return end
@@ -1339,6 +1440,55 @@ do
             end
         end
     end)
+
+    -- Player avoidance: 4 checks a second. Distance is measured from where you would come back to while away.
+    do
+        local acc, lastText = 0, nil
+        connect(RunService.Heartbeat, function(dt)
+            acc = acc + dt
+            if acc < 0.25 then return end
+            acc = 0
+            local toggle = Toggles.BL_AvoidPlayers
+            if not toggle or not rt.status then return end
+            if safety.avoid and not toggle.Value then
+                task.spawn(comeBack)
+                return
+            end
+            if not toggle.Value then
+                rt.status.avoid = 'off'
+                return
+            end
+            local _, _, root = getCharacter()
+            if not root then return end
+            if safety.active and not safety.avoid then
+                rt.status.avoid = 'idle (low-HP retreat active)'
+                return
+            end
+            local origin = (safety.avoid and safety.returnCF) and safety.returnCF.Position or root.Position
+            local who, dist = rt.nearestOtherTo(origin)
+            local range = Options.BL_AvoidRange.Value
+            local away = safety.avoid and (os.clock() - (safety.since or os.clock())) or 0
+            local verdict = Pure.avoidDecision(safety.avoid == true, dist, range, range * 1.25 + 10, away, Options.BL_AvoidMinAway.Value)
+            if verdict == 'flee' then
+                retreat()
+                if safety.active then
+                    safety.avoid, safety.avoidWho = true, who and who.name
+                    Library:Notify('Avoid players: ' .. tostring(safety.avoidWho) .. ' is ' .. math.floor(dist) .. ' studs away; moved to the safe spot')
+                end
+            elseif verdict == 'return' and not safety.returning then
+                task.spawn(comeBack)
+            elseif safety.avoid and safety.spot and (root.Position - safety.spot).Magnitude > 40 and not safety.returning then
+                placeRoot('safety', CFrame.new(safety.spot + Vector3.new(0, 3, 0)))
+            end
+            local text
+            if safety.avoid then
+                text = string.format('hiding from %s (%s studs, %ds away)', tostring(safety.avoidWho), dist == math.huge and 'clear' or tostring(math.floor(dist)), math.floor(away))
+            else
+                text = (who and dist ~= math.huge) and string.format('watching: %s at %d studs', who.name, math.floor(dist)) or 'nobody near'
+            end
+            if text ~= lastText then lastText = text rt.status.avoid = text end
+        end)
+    end
 
     -- A new character has no meaningful return position.
     connect(LocalPlayer.CharacterAdded, function()
@@ -1479,7 +1629,12 @@ end
 -- ================================================================
 
 FarmGrp:AddLabel('Targets: Workspace models whose NPC value is Combat.')
-FarmGrp:AddInput('BL_TargetFilter', { Default = '', Text = 'Target name contains', Placeholder = 'empty = any Combat NPC' })
+FarmGrp:AddInput('BL_TargetFilter', { Default = '', Text = 'Only target names containing', Placeholder = 'empty = any Combat NPC; a, b = several',
+    Tooltip = 'A comma list works: "Manda, Barbarian". Empty = every Combat NPC.' })
+FarmGrp:AddInput('BL_PriorityNames', { Default = '', Text = 'My quest targets (kill these first)', Placeholder = 'Manda, Cratos, Bandit',
+    Tooltip = 'Names (or parts of names) of the Combat NPCs your quests ask for. Whenever one of them is loaded, it is picked before any other mob.' })
+FarmGrp:AddToggle('BL_PriorityOnly', { Text = 'Skip every other mob when none of mine is loaded', Default = true,
+    Tooltip = 'Only used when "My quest targets" is not empty. Off = fall back to the nearest Combat NPC.' })
 FarmGrp:AddSlider('BL_AttackInterval', { Text = 'Attack / Reposition Interval (s) - uncalibrated', Default = 0.4, Min = 0.1, Max = 2, Rounding = 2 })
 FarmGrp:AddSlider('BL_StandDistance', { Text = 'Stand Distance (studs) - uncalibrated', Default = 5, Min = 2, Max = 15, Rounding = 1 })
 FarmGrp:AddSlider('BL_StandHeight', { Text = 'Stand Height Offset', Default = 0, Min = -5, Max = 10, Rounding = 1 })
@@ -1657,12 +1812,26 @@ do
             for _, entry in ipairs(list) do
                 if not isKnocked(entry) then usable[#usable + 1] = entry end
             end
+            local mine = Options.BL_PriorityNames.Value
+            if kind == 'npc' and mine ~= '' then
+                local first = {}
+                for _, entry in ipairs(usable) do
+                    if Pure.nameInList(entry.name, mine) then first[#first + 1] = entry end
+                end
+                if #first > 0 then
+                    usable = first
+                elseif Toggles.BL_PriorityOnly.Value then
+                    usable = {}
+                    state.skipMsg = 'none of my quest targets is loaded; skipping other mobs'
+                end
+            end
             target = Pure.pickTarget(usable, Options.BL_TargetPriority.Value, origin.X, origin.Y, origin.Z, Options.BL_MaxTargetDistance.Value)
             state.pickedAt = now
         end
         state.target = target
         rt.status.farm = target and string.format('%s (%d / %d HP)', target.name, math.floor(target.hum.Health), math.floor(target.hum.MaxHealth))
-            or 'no target loaded'
+            or state.skipMsg or 'no target loaded'
+        state.skipMsg = nil
         if not target then
             if kind == 'npc' then return fallbackTravel(state, owner) end
             notifyOnce(state, 'Auto Target: no eligible player loaded')
@@ -3097,8 +3266,8 @@ end
 
 -- ---------------- Loot drops (includes quest rewards and other players' drops) ----------------
 UtilGrp:AddSlider('BL_LootInterval', { Text = 'Loot Interval (s)', Default = 1, Min = 0.3, Max = 5, Rounding = 1 })
-UtilGrp:AddInput('BL_LootIgnore', { Default = 'Sand Cloud', Text = 'Never pick up (names)', Placeholder = 'name, name',
-    Tooltip = 'Sand Cloud is a Gaara drop the study notes flag as one to skip (they do not say what it does).' })
+UtilGrp:AddInput('BL_LootIgnore', { Default = '', Text = 'Never pick up (names)', Placeholder = 'empty = take everything',
+    Tooltip = 'Empty = every drop is taken. The progression guide lists Sand Cloud (Gaara) as a rare drop that makes the Desert Master armor, so it is no longer skipped by default.' })
 UtilGrp:AddSlider('BL_LootRange', { Text = 'Loot Range (studs)', Default = 200, Min = 20, Max = 1500, Rounding = 0 })
 UtilGrp:AddToggle('BL_AutoLoot', { Text = 'Auto Loot Drops (verified pickup)', Default = false,
     Tooltip = 'Picks up loose items: objects with an ID value and an Active flag (the PickUp click handler). Untested in game.' })
@@ -3177,6 +3346,131 @@ end
 UtilGrp:AddSlider('BL_FruitInterval', { Text = 'Fruit Scan Interval (s)', Default = 3, Min = 1, Max = 30, Rounding = 0 })
 UtilGrp:AddToggle('BL_AutoFruits', { Text = 'Auto Fruits (NearbyFruitsPlease)', Default = false,
     Tooltip = 'Asks the server for nearby fruits, walks to each and tries click / prompt / pickup. Return shape UNVERIFIED; see the log.' })
+UtilGrp:AddToggle('BL_FruitRoam', { Text = 'Fruit farm: revisit remembered fruit spots', Default = true,
+    Tooltip = 'Every spot where a fruit was seen is remembered (and saved). When nothing is nearby, the nearest spot not visited for the respawn time is visited next. Fruit trees keep their place; the respawn time is a guess.' })
+UtilGrp:AddSlider('BL_FruitRespawn', { Text = 'Fruit Respawn Guess (s)', Default = 180, Min = 30, Max = 1200, Rounding = 0 })
+UtilGrp:AddInput('BL_FruitPriority', { Default = 'Life Up, Chakra', Text = 'Fruits to take first (name contains)',
+    Placeholder = 'Life Up, Chakra',
+    Tooltip = 'The guide names Life Up Fruit and Chakra Fruit; the in-game object names are UNVERIFIED, so check the collect log.' })
+
+UtilGrp:AddInput('BL_FruitNames', { Default = 'Apple, Orange, Banana, Mango, Pear, Fruit', Text = 'Fruit object names (world scan)',
+    Placeholder = 'Apple, Orange, ...',
+    Tooltip = 'NearbyFruitsPlease returned a plain true/false in your collect log, so fruits are found by scanning the world for objects whose name contains one of these words AND that can be clicked or have a prompt or an ID. The words come from the progression guide; the real object names are UNVERIFIED. Use Probe Fruits to see them.' })
+
+-- Objects in the world that look like pickable fruit. Yields every few thousand nodes so a large map does not freeze the client.
+local function scanFruitObjects(origin, radius)
+    local words = Pure.parseNameSet(Options.BL_FruitNames.Value)
+    local out, seen, nodes = {}, {}, 0
+    local okList, all = pcall(function() return workspace:GetDescendants() end)
+    if not okList then return out end
+    for _, node in ipairs(all) do
+        nodes = nodes + 1
+        if nodes % 4000 == 0 then task.wait() end
+        if (node:IsA('Model') or node:IsA('BasePart')) and Pure.nameHasAny(node.Name, words) and not node:FindFirstChildOfClass('Humanoid') then
+            local holder = node
+            if seen[holder] == nil then
+                seen[holder] = true
+                local actionable = holder:FindFirstChildWhichIsA('ClickDetector', true) or holder:FindFirstChildWhichIsA('ProximityPrompt', true)
+                    or holder:FindFirstChild(BUILD.LootIdName, true)
+                local part = adorneeOf(holder)
+                if actionable and part then
+                    local pos = part.Position
+                    if (pos - origin).Magnitude <= radius then
+                        out[#out + 1] = { inst = holder, part = part, x = pos.X, y = pos.Y, z = pos.Z }
+                    end
+                end
+            end
+        end
+    end
+    return out
+end
+
+UtilGrp:AddButton({ Text = 'Probe Fruits (write file)', Tooltip = 'Writes every object within 600 studs whose name matches the fruit words (clickable or not), with its class, path and what is inside, to YazuDumper/BL_FruitProbe_<time>.txt. Paste it back.',
+    Func = function()
+        task.spawn(function()
+            local _, _, root = getCharacter()
+            if not root then Library:Notify('No living character') return end
+            local words = Pure.parseNameSet(Options.BL_FruitNames.Value)
+            local lines, found = { 'fruit probe at ' .. tostring(root.Position) .. ' words=' .. Options.BL_FruitNames.Value }, 0
+            local okList, all = pcall(function() return workspace:GetDescendants() end)
+            if not okList then Library:Notify('Could not list the workspace') return end
+            local nodes = 0
+            for _, node in ipairs(all) do
+                nodes = nodes + 1
+                if nodes % 4000 == 0 then task.wait() end
+                if found < 200 and (node:IsA('Model') or node:IsA('BasePart') or node:IsA('ClickDetector') or node:IsA('ProximityPrompt')) and Pure.nameHasAny(node.Name, words) then
+                    local part = adorneeOf(node)
+                    local dist = part and (part.Position - root.Position).Magnitude
+                    if dist and dist <= 600 then
+                        found = found + 1
+                        local kids = {}
+                        for _, child in ipairs(node:GetChildren()) do
+                            if #kids < 12 then kids[#kids + 1] = child.ClassName .. ':' .. child.Name end
+                        end
+                        lines[#lines + 1] = string.format('%s [%s] %.0f studs at %s | children: %s', node:GetFullName(), node.ClassName, dist, tostring(part.Position), table.concat(kids, ', '))
+                    end
+                end
+            end
+            lines[#lines + 1] = 'matches: ' .. found
+            if type(writefile) ~= 'function' then
+                print(table.concat(lines, '\n'))
+                Library:Notify('Found ' .. found .. ' (writefile missing; printed to the console)')
+                return
+            end
+            pcall(function() if type(isfolder) ~= 'function' or not isfolder('YazuDumper') then makefolder('YazuDumper') end end)
+            local path = 'YazuDumper/BL_FruitProbe_' .. tostring(os.time()) .. '.txt'
+            local ok, err = pcall(writefile, path, table.concat(lines, '\n'))
+            Library:Notify(ok and ('Found ' .. found .. ' fruit-like objects; saved ' .. path) or ('Write error: ' .. tostring(err)), 8)
+        end)
+    end })
+
+local FRUIT_SPOT_FILE, FRUIT_SPOT_CAP = 'Yazu/bloodlines_fruit_spots.json', 300
+rt.fruitSpots = {}
+local fruitSpotsDirty, fruitSpotsSavedAt = false, 0
+
+local function rememberFruitSpot(x, y, z)
+    if not (Pure.isFinite(x) and Pure.isFinite(y) and Pure.isFinite(z)) then return nil end
+    local key = Pure.spotKey(x, y, z)
+    local spot = rt.fruitSpots[key]
+    if spot then return spot end
+    local count = 0
+    for _ in pairs(rt.fruitSpots) do count = count + 1 end
+    if count >= FRUIT_SPOT_CAP then return nil end
+    spot = { x = x, y = y, z = z }
+    rt.fruitSpots[key] = spot
+    fruitSpotsDirty = true
+    return spot
+end
+
+local function saveFruitSpots()
+    if type(writefile) ~= 'function' then return false end
+    local list = {}
+    for _, spot in pairs(rt.fruitSpots) do list[#list + 1] = { spot.x, spot.y, spot.z } end
+    local ok, json = pcall(function() return HttpService:JSONEncode(list) end)
+    if not ok then return false end
+    pcall(function() if type(isfolder) == 'function' and not isfolder('Yazu') then makefolder('Yazu') end end)
+    fruitSpotsDirty = false
+    return (pcall(writefile, FRUIT_SPOT_FILE, json))
+end
+
+do
+    if type(readfile) == 'function' and type(isfile) == 'function' then
+        local okFile, exists = pcall(isfile, FRUIT_SPOT_FILE)
+        if okFile and exists then
+            local okRead, body = pcall(readfile, FRUIT_SPOT_FILE)
+            local okJson, data = false, nil
+            if okRead then okJson, data = pcall(function() return HttpService:JSONDecode(body) end) end
+            if okJson and type(data) == 'table' then
+                for _, row in ipairs(data) do
+                    if type(row) == 'table' and type(row[1]) == 'number' and type(row[2]) == 'number' and type(row[3]) == 'number' then
+                        rememberFruitSpot(row[1], row[2], row[3])
+                    end
+                end
+                fruitSpotsDirty = false
+            end
+        end
+    end
+end
 
 local function shapeOf(value, depth)
     local t = typeof(value)
@@ -3232,24 +3526,66 @@ local function fruitPass(state)
         logCollect('fruits: return shape ' .. shape)
     end
     local list = parseFruits(result)
+    if type(result) ~= 'table' then
+        -- The server answered true/false only (seen in your collect log), so there are no positions to read: scan the world.
+        local _, _, scanRoot = getCharacter()
+        if scanRoot and os.clock() - (state.scanAt or -1e9) >= 6 then
+            state.scanAt = os.clock()
+            state.scanned = scanFruitObjects(scanRoot.Position, 900)
+            if #state.scanned ~= state.scanCount then
+                state.scanCount = #state.scanned
+                logCollect('fruits: world scan found ' .. #state.scanned .. ' pickable fruit-like objects')
+            end
+        end
+        list = state.scanned or {}
+    end
     local shown = {}
     for _, fruit in ipairs(list) do
-        if fruit.part then shown[#shown + 1] = fruit end
+        if fruit.part then
+            shown[#shown + 1] = fruit
+            rememberFruitSpot(fruit.x, fruit.y, fruit.z)
+        end
     end
     rt.fruits = shown
-    if #list == 0 then return end
     local now = os.clock()
     local _, _, root = getCharacter()
     if not root then return end
     local origin = root.Position
-    local pending = {}
+    local range = Options.BL_AvoidRange.Value
+    local pending, priority, crowded = {}, {}, 0
+    local words = Pure.parseNameSet(Options.BL_FruitPriority.Value)
     for _, fruit in ipairs(list) do
         if fruit.inst and fruit.inst.Parent and not (cooldownUntil[fruit.inst] and now < cooldownUntil[fruit.inst]) then
-            pending[#pending + 1] = fruit
+            if rt.playerNear(Vector3.new(fruit.x, fruit.y, fruit.z), range) then
+                crowded = crowded + 1
+            else
+                pending[#pending + 1] = fruit
+                if Pure.nameHasAny(fruit.inst.Name, words) then priority[#priority + 1] = fruit end
+            end
         end
     end
-    local pick = Pure.pickNearest(pending, origin.X, origin.Y, origin.Z)
-    if not pick then return end
+    local pick = Pure.pickNearest(#priority > 0 and priority or pending, origin.X, origin.Y, origin.Z)
+    if not pick then
+        if Toggles.BL_FruitRoam.Value then
+            local spots = {}
+            for _, spot in pairs(rt.fruitSpots) do
+                if not rt.playerNear(Vector3.new(spot.x, spot.y, spot.z), range) then spots[#spots + 1] = spot end
+            end
+            local spot = Pure.pickFruitSpot(spots, now, origin.X, origin.Y, origin.Z, Options.BL_FruitRespawn.Value)
+            if spot and rt.tryMove('fruit') then
+                spot.visit = now
+                rt.status.fruit = string.format('walking to a remembered spot (%d known)', #spots)
+                travelTo('fruit', CFrame.new(Vector3.new(spot.x, spot.y + 4, spot.z)))
+                rt.releaseMove('fruit')
+            else
+                rt.status.fruit = #spots > 0 and 'all remembered spots are waiting to respawn' or (crowded > 0 and 'fruit near a player; skipped' or 'no fruit known yet')
+            end
+        else
+            rt.status.fruit = crowded > 0 and 'fruit near a player; skipped' or 'nothing nearby'
+        end
+        if fruitSpotsDirty and now - fruitSpotsSavedAt > 30 then fruitSpotsSavedAt = now saveFruitSpots() end
+        return
+    end
     if not rt.tryMove('fruit') then return end
     local activate, note = makeActivator(pick.inst)
     local done, used, why = false, 0, note
@@ -3259,7 +3595,11 @@ local function fruitPass(state)
     rt.releaseMove('fruit')
     if done then collect.stats.ok = collect.stats.ok + 1 else collect.stats.fail = collect.stats.fail + 1 end
     cooldownUntil[pick.inst] = os.clock() + (done and 60 or Options.BL_HarvestFailCooldown.Value)
+    local spot = rememberFruitSpot(pick.x, pick.y, pick.z)
+    if spot then spot.visit = os.clock() end
+    rt.status.fruit = string.format('%s %s (%d ok, %d failed)', pick.inst.Name, done and 'taken' or 'failed', collect.stats.ok, collect.stats.fail)
     logCollect(string.format('fruit %s: %s after %d attempt(s) (%s)', pick.inst.Name, done and 'OK' or 'FAILED', used, tostring(why)))
+    if fruitSpotsDirty and now - fruitSpotsSavedAt > 30 then fruitSpotsSavedAt = now saveFruitSpots() end
 end
 
 do
@@ -3287,7 +3627,7 @@ do
             end
         end)
     end)
-    onCleanup(function() run = run + 1 end)
+    onCleanup(function() run = run + 1 if fruitSpotsDirty then saveFruitSpots() end end)
 end
 
 UtilGrp:AddButton({ Text = 'Save Collect Log', Func = saveCollectLog })
@@ -3330,7 +3670,7 @@ Toggles.BL_QuestAssist:OnChanged(assistChanged)
 
 local questLog = {}
 local progressLabel = AutoGrp:AddLabel('Progress: idle', true)
-rt.status = { quest = 'idle', farm = 'idle' }
+rt.status = { quest = 'idle', farm = 'idle', fruit = 'idle', avoid = 'idle', started = 0, finished = 0 }
 local function logQuest(text)
     rt.status.quest = text
     questLog[#questLog + 1] = string.format('%.3f %s', os.clock(), text)
@@ -3417,6 +3757,7 @@ local function questPass(state)
         if Pure.questFinished(status, BUILD.QuestFinishedPrefix) then
             pcall(function() return DataFunction:InvokeServer(BUILD.QuestProgressAction, state.current) end)
             logQuest(state.current .. ' finished (' .. tostring(status) .. ')')
+            rt.status.finished = rt.status.finished + 1
             state.rest[state.current] = now + BUILD.QuestRepeatAfter
         else
             logQuest(state.current .. ' is no longer Ongoing (' .. tostring(status) .. '); released')
@@ -3441,6 +3782,14 @@ local function questPass(state)
                 end
                 if entry.npc and rt.tryMove('quest') then
                     local cf = dialogNpcCFrame(entry.npc)
+                    local near, whoNear = false, nil
+                    if cf then near, whoNear = rt.playerNear(cf.Position, Options.BL_AvoidRange.Value) end
+                    if near then
+                        rt.releaseMove('quest')
+                        logQuest(string.format('%s: %s is near %s; trying again in 20 s', entry.quest, tostring(whoNear), entry.npc))
+                        state.rest[entry.quest] = now + 20
+                        return
+                    end
                     if cf then
                         travelTo('quest', cf + Vector3.new(0, 3, 0))
                     else
@@ -3454,6 +3803,7 @@ local function questPass(state)
                 local ok2, result = pcall(function() return DataFunction:InvokeServer(BUILD.QuestStartAction, entry.quest, BUILD.QuestStartArg) end)
                 logQuest(string.format('%s StartQuest -> ok=%s', entry.quest, tostring(ok2)))
                 state.starts[#state.starts + 1] = os.clock()
+                rt.status.started = rt.status.started + 1
                 state.current = entry.quest
                 return
             elseif ok and status == BUILD.QuestStatusOngoing then
@@ -3617,9 +3967,9 @@ end })
 --  AUTO PROGRESSION: one switch for the grind loop
 -- ================================================================
 
-local PROGRESSION_TOGGLES = { 'BL_AutoQuest', 'BL_AutoFarm', 'BL_AutoGrip', 'BL_AutoLoot', 'BL_AutoParry', 'BL_AutoSafety' }
+local PROGRESSION_TOGGLES = { 'BL_AutoQuest', 'BL_AutoFarm', 'BL_AutoGrip', 'BL_AutoLoot', 'BL_AutoFruits', 'BL_AutoParry', 'BL_AutoSafety' }
 AutoGrp:AddToggle('BL_AutoProgress', { Text = 'Auto Progression (grind loop)', Default = false,
-    Tooltip = 'Turns on Auto Quest, Auto Farm, Auto Grip, Auto Loot, Auto Parry and Auto Safety together; off turns them off.',
+    Tooltip = 'Turns on Auto Quest, Auto Farm, Auto Grip, Auto Loot, Auto Fruits, Auto Parry and Auto Safety together; off turns them off. Player avoidance has its own switch and stays as it is.',
     Callback = function(state)
         for _, idx in ipairs(PROGRESSION_TOGGLES) do
             local toggle = Toggles[idx]
@@ -3640,7 +3990,9 @@ do
         end
         local reason = rt.safety.active and 'paused by Auto Safety (low HP / danger)' or (rt.mover and ('moving: ' .. rt.mover) or 'free')
         local text = 'On: ' .. (#on > 0 and table.concat(on, ', ') or 'nothing') .. '\nQuest: ' .. tostring(rt.status.quest)
-            .. '\nFarm: ' .. tostring(rt.status.farm) .. '\nState: ' .. reason
+            .. '\nQuests this session: ' .. tostring(rt.status.started) .. ' started, ' .. tostring(rt.status.finished) .. ' finished'
+            .. '\nFarm: ' .. tostring(rt.status.farm) .. '\nFruit: ' .. tostring(rt.status.fruit)
+            .. '\nPlayers: ' .. tostring(rt.status.avoid) .. '\nState: ' .. reason
         pcall(function() progressLabel:SetText(text) end)
     end)
 end
