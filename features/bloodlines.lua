@@ -107,17 +107,74 @@ function Pure.safetyDecision(retreated, hpPct, enterPct, exitPct)
     return 'hold'
 end
 
--- servers: array of { id, playing, maxPlayers }. Lowest population that is not the current server and not full.
-function Pure.pickServer(servers, currentId, minPlayers)
-    local best
-    for _, s in ipairs(servers) do
+-- servers: array of { id, playing, maxPlayers }. Ranked by population, lowest first (ties keep the order they were
+-- fetched in). Never the current server, never a full one, never below `minPlayers`, never an id in `skipIds`.
+function Pure.rankServers(servers, currentId, minPlayers, limit, skipIds)
+    local pool = {}
+    for index, s in ipairs(servers) do
         local playing, cap = s.playing, s.maxPlayers
-        if type(s.id) == 'string' and s.id ~= currentId and Pure.isFinite(playing) and playing >= (minPlayers or 0)
+        if type(s.id) == 'string' and s.id ~= currentId and not (skipIds and skipIds[s.id])
+            and Pure.isFinite(playing) and playing >= (minPlayers or 0)
             and (not Pure.isFinite(cap) or playing < cap) then
-            if not best or playing < best.playing then best = s end
+            pool[#pool + 1] = { server = s, index = index }
         end
     end
-    return best
+    table.sort(pool, function(a, b)
+        if a.server.playing ~= b.server.playing then return a.server.playing < b.server.playing end
+        return a.index < b.index
+    end)
+    local ranked = {}
+    for i = 1, math.min(limit or #pool, #pool) do ranked[i] = pool[i].server end
+    return ranked
+end
+
+-- Lowest population that is not the current server and not full.
+function Pure.pickServer(servers, currentId, minPlayers)
+    return Pure.rankServers(servers, currentId, minPlayers, 1)[1]
+end
+
+-- set: { [id] = true }
+function Pure.isRisky(set, id)
+    return set[id] == true
+end
+
+-- Lower case, letters and digits only: "Life Force", "life_force" and "LifeForce" compare equal.
+function Pure.normName(name)
+    return (string.gsub(string.lower(tostring(name or '')), '[^%w]', ''))
+end
+
+-- What a value or attribute name could hold for the player ESP: 'clan', 'life', 'lifemax' or nil.
+-- The names are guesses (no dump entry exists for them); the ESP logs where each match was found.
+function Pure.fieldKind(name)
+    local n = Pure.normName(name)
+    if n == '' then return nil end
+    if string.find(n, 'lifeforce', 1, true) then
+        if string.find(n, 'max', 1, true) then return 'lifemax' end
+        return 'life'
+    end
+    if n == 'clan' or n == 'clanname' or n == 'playerclan' or n == 'myclan' then return 'clan' end
+    return nil
+end
+
+-- 85, 100 -> 'LF 85/100'; 85, nil -> 'LF 85'; anything not a finite number -> nil.
+function Pure.formatLife(current, max)
+    if not Pure.isFinite(current) then return nil end
+    if Pure.isFinite(max) and max > 0 then
+        return string.format('LF %d/%d', math.floor(current + 0.5), math.floor(max + 0.5))
+    end
+    return string.format('LF %d', math.floor(current + 0.5))
+end
+
+-- rank: 1 = nearest. Highlights go to the nearest `limit` only; the engine renders a limited number of them.
+function Pure.highlightAllowed(rank, limit)
+    return rank >= 1 and rank <= limit
+end
+
+-- Colour class for a player line: 'friend', 'hurt' (below hurtFrac of max health) or 'normal'.
+function Pure.playerClass(isFriend, hp, maxHp, hurtFrac)
+    if isFriend then return 'friend' end
+    if Pure.isFinite(hp) and Pure.isFinite(maxHp) and maxHp > 0 and hp / maxHp < hurtFrac then return 'hurt' end
+    return 'normal'
 end
 
 function Pure.stripNumericSuffix(name)
@@ -336,7 +393,7 @@ local BUILD = {
     StreamingMinRadius = 128,              -- StreamingEnabled true, min 128, target 1024 (dump session section)
 
     ServerListBase  = 'https://games.roblox.com/v1/games/',       -- UNVERIFIED, written from memory
-    ServerListQuery = '/servers/Public?sortOrder=Asc&limit=100',  -- UNVERIFIED, written from memory
+    ServerListQuery = '/servers/Public?sortOrder=Asc&excludeFullGames=true&limit=100',  -- UNVERIFIED, written from memory
     ReexecUrl       = 'https://raw.githubusercontent.com/yahzuu/Yazu/main/main.lua', -- repo base is main.lua line 6; the file name main.lua is assumed
 
     -- Positions copied from the dump. Combat and item entries are where the object was when dumped; they only
@@ -615,8 +672,14 @@ local function travelTo(owner, cf)
     return placeRoot(owner, cf)
 end
 
+-- Manual teleports (Teleport tab) are risky features: they only run while "Unlock risky features" is on.
 local function teleportTo(cf)
     if not cf then return false end
+    local gate = Toggles.BL_UnlockRisky
+    if not (gate and gate.Value == true) then
+        Library:Notify('Teleports are locked: turn on "Unlock risky features" first', 5)
+        return false
+    end
     return travelTo('manual', cf + Vector3.new(0, 3, 0))
 end
 
@@ -726,17 +789,46 @@ end
 --  UI GROUPS
 -- ================================================================
 
-local FarmGrp   = Tab:AddLeftGroupbox('Combat & Farm')
-local LocalGrp  = Tab:AddLeftGroupbox('Local Cheats')
-local VisualGrp = Tab:AddLeftGroupbox('Visual Cheats')
-local TargetGrp = Tab:AddLeftGroupbox('Auto Target & Grip')
+-- Layout. Left column = regular features (progression, combat aid, information). Right column = safety on top,
+-- then the unlock switch, then the risky features (movement and teleport exploits) behind it.
+local ProgBox   = Tab:AddLeftTabbox('Progression')
+local QuestGrp  = ProgBox:AddTab('Quests')
+local FarmGrp   = ProgBox:AddTab('Farm')
+local UtilGrp   = ProgBox:AddTab('Harvest')
+local TargetGrp = ProgBox:AddTab('Target')
 local ParryGrp  = Tab:AddLeftGroupbox('Auto Parry')
-local EspGrp    = Tab:AddRightGroupbox('ESP')
-local UtilGrp   = Tab:AddRightGroupbox('Harvest & Utility')
-local TpGrp     = Tab:AddRightGroupbox('Teleport Cheats')
-local AutoGrp   = Tab:AddRightGroupbox('Quests & Progression')
-local ServerGrp = Tab:AddRightGroupbox('Server')
-local SafeGrp   = Tab:AddRightGroupbox('Safety')
+local InfoBox   = Tab:AddLeftTabbox('Information')
+local EspGrp    = InfoBox:AddTab('ESP')
+local VisualGrp = InfoBox:AddTab('Visual')
+local ServerGrp = InfoBox:AddTab('Server')
+
+local SafeBox    = Tab:AddRightTabbox('Safety')
+local SafeGrp    = SafeBox:AddTab('Protect')
+local RetreatGrp = SafeBox:AddTab('Retreat')
+local DiagGrp    = SafeBox:AddTab('Reports')
+local RecGrp     = SafeBox:AddTab('Recorder')
+local GateGrp    = Tab:AddRightGroupbox('Risky Features')
+local RiskBox    = Tab:AddRightTabbox('Risky')
+local LocalGrp   = RiskBox:AddTab('Movement')
+local TpGrp      = RiskBox:AddTab('Teleport')
+local AutoGrp    = QuestGrp
+
+State.BloodlinesUI = { Recorder = RecGrp, Reports = DiagGrp }
+
+-- ================================================================
+--  RISK GATE
+--  Risky = features that move the character outside normal play (speed, fly, noclip, kill-brick removal) or
+--  teleport it on demand. They stay locked until "Unlock risky features" is switched on, the switch is never
+--  saved with a config, and switching it off turns every risky toggle off again. Progression features
+--  (quests, farm, harvest, loot, parry) are not gated; the retreat from Auto Safety pauses them when HP is low.
+-- ================================================================
+
+local RISKY_IDS = { 'BL_Speed', 'BL_Fly', 'BL_Noclip', 'BL_NoKillBricks' }
+State.BloodlinesRiskyIds = RISKY_IDS
+
+GateGrp:AddToggle('BL_UnlockRisky', { Text = 'Unlock risky features', Default = false,
+    Tooltip = 'Speed, Fly, No Clip, No Kill Bricks and the Teleport tab stay locked until this is on. Off again turns them all off. Never saved with a config.' })
+GateGrp:AddLabel('Locked: Speed, Fly, No Clip, No Kill Bricks, Teleport tab.', true)
 
 -- ================================================================
 --  SAFETY: BanMe gate, fall damage, instant log
@@ -818,13 +910,13 @@ end)
 --  accepts the position jump (BanMe reports are dropped by the hook while Block BanMe Reports is on).
 -- ================================================================
 
-SafeGrp:AddToggle('BL_AutoSafety', { Text = 'Auto Safety (retreat on low HP)', Default = false,
+RetreatGrp:AddToggle('BL_AutoSafety', { Text = 'Auto Safety (retreat on low HP)', Default = false,
     Tooltip = 'Teleports to a far platform below the retreat HP and back once healed. Pauses every other mover meanwhile.' })
-SafeGrp:AddSlider('BL_SafeEnterHP', { Text = 'Retreat Below HP %', Default = 35, Min = 5, Max = 90, Rounding = 0 })
-SafeGrp:AddSlider('BL_SafeExitHP', { Text = 'Return At HP %', Default = 85, Min = 20, Max = 100, Rounding = 0 })
-SafeGrp:AddDropdown('BL_SafeMode', { Text = 'Safe Spot', Default = 'Sky above you', Values = { 'Sky above you', 'Far away', 'Saved spot' } })
-SafeGrp:AddSlider('BL_SafeDistance', { Text = 'Safe Spot Distance (studs)', Default = 3000, Min = 500, Max = 20000, Rounding = 0 })
-SafeGrp:AddSlider('BL_SafeMaxAway', { Text = 'Max Time Away (s, 0 = until healed)', Default = 0, Min = 0, Max = 600, Rounding = 0 })
+RetreatGrp:AddSlider('BL_SafeEnterHP', { Text = 'Retreat Below HP %', Default = 35, Min = 5, Max = 90, Rounding = 0 })
+RetreatGrp:AddSlider('BL_SafeExitHP', { Text = 'Return At HP %', Default = 85, Min = 20, Max = 100, Rounding = 0 })
+RetreatGrp:AddDropdown('BL_SafeMode', { Text = 'Safe Spot', Default = 'Sky above you', Values = { 'Sky above you', 'Far away', 'Saved spot' } })
+RetreatGrp:AddSlider('BL_SafeDistance', { Text = 'Safe Spot Distance (studs)', Default = 3000, Min = 500, Max = 20000, Rounding = 0 })
+RetreatGrp:AddSlider('BL_SafeMaxAway', { Text = 'Max Time Away (s, 0 = until healed)', Default = 0, Min = 0, Max = 600, Rounding = 0 })
 
 do
     local safety = rt.safety
@@ -915,17 +1007,17 @@ do
         if safety.active then reset() end
     end)
 
-    SafeGrp:AddButton({ Text = 'Save Safe Spot Here', Func = function()
+    RetreatGrp:AddButton({ Text = 'Save Safe Spot Here', Func = function()
         local _, _, root = getCharacter()
         if not root then Library:Notify('No living character') return end
         savedSpot = root.Position
         Library:Notify('Safe spot saved (used when Safe Spot is "Saved spot")')
     end })
-    SafeGrp:AddButton({ Text = 'Retreat Now', Func = function()
+    RetreatGrp:AddButton({ Text = 'Retreat Now', Func = function()
         retreat()
         if safety.active then safety.manual = true end
     end })
-    SafeGrp:AddButton({ Text = 'Return Now', Func = function() task.spawn(comeBack) end })
+    RetreatGrp:AddButton({ Text = 'Return Now', Func = function() task.spawn(comeBack) end })
 
     onCleanup(function()
         if safety.active and safety.returnCF then placeRoot('safety', safety.returnCF) end
@@ -1732,6 +1824,12 @@ for _, cat in ipairs(ESP_CATEGORIES) do
     EspGrp:AddToggle(cat.toggle, { Text = cat.label, Default = false })
     EspGrp:AddLabel(cat.label .. ' Color'):AddColorPicker(cat.color, { Default = cat.default })
 end
+EspGrp:AddToggle('BL_EspSmart', { Text = 'Smart player ESP', Default = true,
+    Tooltip = 'Players: full detail only when near, highlights only on the nearest few, friends green, hurt players orange.' })
+EspGrp:AddToggle('BL_EspClan', { Text = 'Show player clan', Default = true })
+EspGrp:AddToggle('BL_EspLife', { Text = 'Show player life force', Default = true })
+EspGrp:AddSlider('BL_EspDetail', { Text = 'Full Detail Within (studs)', Default = 150, Min = 20, Max = 1000, Rounding = 0 })
+EspGrp:AddSlider('BL_EspMaxHighlights', { Text = 'Highlight Nearest Players', Default = 8, Min = 1, Max = 30, Rounding = 0 })
 EspGrp:AddToggle('BL_EspStatus', { Text = 'NPC Status (stun, block, skill)', Default = true })
 EspGrp:AddSlider('BL_EspDistance', { Text = 'Max Distance', Default = 1000, Min = 100, Max = 5000, Rounding = 0 })
 
@@ -1791,15 +1889,165 @@ local function healthText(hum)
     return string.format('  %d/%d', math.floor(hum.Health), math.floor(hum.MaxHealth))
 end
 
--- add(key, adornee, highlightTarget or nil, text, colorOptionName)
+-- ---------------------------------------------------------------
+--  Player clan and life force.
+--  No dump entry says where this game keeps them, so each player is searched for a value or attribute whose name
+--  matches Pure.fieldKind: the player, the character, and any ReplicatedStorage child named after the player.
+--  The first match per field is cached and its path logged once; an unresolved field shows nothing, not a zero.
+--  UNVERIFIED in game: the names. "ESP Probe" lists every value near the nearest player so the real names can be read.
+-- ---------------------------------------------------------------
+local PLAYER_SCAN_CAP = 500      -- instances examined per root per scan
+local PLAYER_RESCAN = 10         -- seconds between searches for fields that are still unresolved
+local playerFields = setmetatable({}, { __mode = 'k' })   -- Player -> { clan, life, lifemax, scannedAt }
+
+local function fieldRoots(player)
+    local roots = { player }
+    if player.Character then roots[#roots + 1] = player.Character end
+    for _, child in ipairs(ReplicatedStorage:GetChildren()) do
+        if string.find(child.Name, player.Name, 1, true) then roots[#roots + 1] = child end
+    end
+    return roots
+end
+
+local function scanFields(player, found)
+    for _, root in ipairs(fieldRoots(player)) do
+        local okAttrs, attrs = pcall(function() return root:GetAttributes() end)
+        if okAttrs and type(attrs) == 'table' then
+            for name in pairs(attrs) do
+                local kind = Pure.fieldKind(name)
+                if kind and not found[kind] then found[kind] = { inst = root, attr = name } end
+            end
+        end
+        local examined = 0
+        for _, d in ipairs(root:GetDescendants()) do
+            examined = examined + 1
+            if examined > PLAYER_SCAN_CAP then break end
+            if d:IsA('ValueBase') then
+                local kind = Pure.fieldKind(d.Name)
+                if kind and not found[kind] then found[kind] = { inst = d } end
+            end
+        end
+    end
+end
+
+local function readField(ref)
+    if not (ref and ref.inst and ref.inst.Parent) then return nil end
+    local ok, value = pcall(function()
+        if ref.attr then return ref.inst:GetAttribute(ref.attr) end
+        return ref.inst.Value
+    end)
+    if ok then return value end
+    return nil
+end
+
+-- Returns clan (string or nil), life (number or nil), lifeMax (number or nil).
+local function playerClanAndLife(player)
+    local entry = playerFields[player]
+    if not entry then entry = { scannedAt = -1000 } playerFields[player] = entry end
+    for _, kind in ipairs({ 'clan', 'life', 'lifemax' }) do
+        if entry[kind] and not entry[kind].inst.Parent then entry[kind] = nil end
+    end
+    local now = os.clock()
+    if (not entry.clan or not entry.life) and now - entry.scannedAt >= PLAYER_RESCAN then
+        entry.scannedAt = now
+        local found = {}
+        scanFields(player, found)
+        for kind, ref in pairs(found) do
+            if not entry[kind] then
+                entry[kind] = ref
+                print('[Bloodlines] ESP ' .. kind .. ' for ' .. player.Name .. ' found at ' .. ref.inst:GetFullName() .. (ref.attr and (' attribute ' .. ref.attr) or ''))
+            end
+        end
+    end
+    local clan = readField(entry.clan)
+    if clan ~= nil and type(clan) ~= 'string' then clan = tostring(clan) end
+    if clan == '' then clan = nil end
+    local life, lifeMax = readField(entry.life), readField(entry.lifemax)
+    if type(life) ~= 'number' then life = nil end
+    if type(lifeMax) ~= 'number' then lifeMax = nil end
+    return clan, life, lifeMax
+end
+
+-- Lists every attribute and value near the nearest other player, so the real clan and life force names can be read
+-- (or the recorder's snapshots checked) when the name guesses above miss.
+EspGrp:AddButton({ Text = 'ESP Probe (nearest player)', Func = function()
+    local _, _, myRoot = getCharacter()
+    local best, bestDistance
+    for _, player in ipairs(Players:GetPlayers()) do
+        local root = player ~= LocalPlayer and player.Character and player.Character:FindFirstChild('HumanoidRootPart')
+        if root and myRoot then
+            local distance = (root.Position - myRoot.Position).Magnitude
+            if not bestDistance or distance < bestDistance then best, bestDistance = player, distance end
+        end
+    end
+    if not best then Library:Notify('No other player loaded to probe') return end
+    local lines = { 'Player probe: ' .. best.Name .. ' at ' .. string.format('%.0f', bestDistance) .. ' studs, os.time ' .. tostring(os.time()) }
+    for _, root in ipairs(fieldRoots(best)) do
+        lines[#lines + 1] = '== ' .. root:GetFullName()
+        local okAttrs, attrs = pcall(function() return root:GetAttributes() end)
+        if okAttrs and type(attrs) == 'table' then
+            for name, value in pairs(attrs) do lines[#lines + 1] = '  attribute ' .. tostring(name) .. ' = ' .. tostring(value) end
+        end
+        local count = 0
+        for _, d in ipairs(root:GetDescendants()) do
+            if d:IsA('ValueBase') then
+                count = count + 1
+                if count > 200 then lines[#lines + 1] = '  ...more values not listed' break end
+                local okValue, value = pcall(function() return d.Value end)
+                lines[#lines + 1] = '  ' .. d.ClassName .. ' ' .. d:GetFullName() .. ' = ' .. tostring(okValue and value or '?')
+            end
+        end
+    end
+    for _, line in ipairs(lines) do print('[Bloodlines] ' .. line) end
+    if type(writefile) ~= 'function' or type(makefolder) ~= 'function' then
+        Library:Notify('Probe printed to the console (writefile missing)')
+        return
+    end
+    pcall(function() if type(isfolder) ~= 'function' or not isfolder('YazuDumper') then makefolder('YazuDumper') end end)
+    local path = 'YazuDumper/BL_PlayerProbe_' .. tostring(os.time()) .. '.txt'
+    local ok, err = pcall(writefile, path, table.concat(lines, '\n'))
+    Library:Notify(ok and ('Saved ' .. path .. ' (' .. #lines .. ' lines)') or ('Write error: ' .. tostring(err)), 8)
+end })
+
+local ESP_FRIEND = Color3.fromRGB(90, 255, 140)
+local ESP_HURT = Color3.fromRGB(255, 160, 40)
+
+-- add(key, adornee, highlightTarget or nil, text, colorOptionName or Color3, highlightOn)
 local function collectMarkers(add)
     if Toggles.BL_EspPlayers.Value then
+        local _, _, myRoot = getCharacter()
+        local smart = Toggles.BL_EspSmart.Value
+        local list = {}
         for _, player in ipairs(Players:GetPlayers()) do
             local char = player ~= LocalPlayer and player.Character
             local root = char and char:FindFirstChild('HumanoidRootPart')
             if root then
-                add(char, root, char, player.Name .. healthText(char:FindFirstChildOfClass('Humanoid')), 'BL_EspPlayersColor')
+                list[#list + 1] = { player = player, char = char, root = root,
+                    distance = myRoot and (root.Position - myRoot.Position).Magnitude or 0 }
             end
+        end
+        table.sort(list, function(a, b) return a.distance < b.distance end)
+        for rank, item in ipairs(list) do
+            local hum = item.char:FindFirstChildOfClass('Humanoid')
+            local near = (not smart) or item.distance <= Options.BL_EspDetail.Value
+            local text = item.player.Name
+            local clan, life, lifeMax
+            if near and (Toggles.BL_EspClan.Value or Toggles.BL_EspLife.Value) then
+                clan, life, lifeMax = playerClanAndLife(item.player)
+            end
+            if clan and Toggles.BL_EspClan.Value then text = text .. ' [' .. clan .. ']' end
+            if near then
+                text = text .. healthText(hum)
+                local lifeText = Toggles.BL_EspLife.Value and Pure.formatLife(life, lifeMax)
+                if lifeText then text = text .. '\n' .. lifeText end
+            end
+            local color = 'BL_EspPlayersColor'
+            if smart then
+                local class = Pure.playerClass(isFriend(item.player), hum and hum.Health, hum and hum.MaxHealth, 0.3)
+                if class == 'friend' then color = ESP_FRIEND elseif class == 'hurt' then color = ESP_HURT end
+            end
+            add(item.char, item.root, item.char, text, color,
+                (not smart) or Pure.highlightAllowed(rank, Options.BL_EspMaxHighlights.Value))
         end
     end
     if Toggles.BL_EspCombat.Value or Toggles.BL_EspDialog.Value then
@@ -1902,7 +2150,7 @@ do
         local seen = {}
         if myRoot then
             local maxDistance = Options.BL_EspDistance.Value
-            collectMarkers(function(key, adornee, target, text, colorName)
+            collectMarkers(function(key, adornee, target, text, colorName, highlightOn)
                 if not adornee.Parent then return end
                 local distance = (adornee.Position - myRoot.Position).Magnitude
                 if distance > maxDistance then return end
@@ -1910,8 +2158,11 @@ do
                 local e = entries[key]
                 if e and e.adornee ~= adornee then removeEntry(key) e = nil end
                 e = e or makeEntry(key, adornee, target)
-                local color = Options[colorName].Value
-                if e.highlight then e.highlight.FillColor, e.highlight.OutlineColor = color, color end
+                local color = typeof(colorName) == 'Color3' and colorName or Options[colorName].Value
+                if e.highlight then
+                    e.highlight.FillColor, e.highlight.OutlineColor = color, color
+                    e.highlight.Enabled = highlightOn ~= false
+                end
                 e.label.TextColor3 = color
                 e.label.Text = text .. '\n' .. math.floor(distance) .. 'm'
             end)
@@ -2517,27 +2768,47 @@ AutoGrp:AddToggle('BL_AutoProgress', { Text = 'Auto Progression (grind loop)', D
     end })
 
 -- ================================================================
---  SERVER HOP: lowest population
---  The server list URL is from memory, UNVERIFIED here; the page order is not trusted, the lowest count across the
---  fetched pages is picked.
+--  FIND SMALL SERVER
+--  Lists the public servers of this place, ranks them by population (lowest first), skips this server, full
+--  servers and servers below the minimum, then teleports to the best one. If the teleport is refused
+--  (TeleportInitFailed) the next candidate is tried, up to three. Never runs while the game says you are in danger.
+--  UNVERIFIED here, written from memory: the server-list URL and its query, including excludeFullGames;
+--  the response is checked for the fields it needs (data[].id, playing, maxPlayers) and refused otherwise.
 -- ================================================================
 
+ServerGrp:AddLabel('Find Small Server: hops to the emptiest other public server.', true)
 ServerGrp:AddSlider('BL_HopPages', { Text = 'Server Pages To Scan', Default = 2, Min = 1, Max = 10, Rounding = 0 })
-ServerGrp:AddSlider('BL_HopMinPlayers', { Text = 'Skip Servers Below Players', Default = 1, Min = 0, Max = 20, Rounding = 0 })
+ServerGrp:AddSlider('BL_HopMinPlayers', { Text = 'Skip Servers Below Players', Default = 1, Min = 0, Max = 20, Rounding = 0,
+    Tooltip = '0 also allows empty servers.' })
 ServerGrp:AddToggle('BL_HopReexec', { Text = 'Re-run script after hop', Default = true })
 ServerGrp:AddInput('BL_HopScript', { Default = "loadstring(game:HttpGet('" .. BUILD.ReexecUrl .. "'))()", Text = 'Script to re-run', Placeholder = 'queued with queue_on_teleport' })
+local serverStatus = ServerGrp:AddLabel('No search yet.', true)
+local function setServerStatus(text)
+    pcall(function() serverStatus:SetText(text) end)
+end
 
+-- Yields. Returns servers (possibly partial) and an error text or nil.
 local function fetchServers(pages)
     local HttpService = game:GetService('HttpService')
     local servers, cursor = {}, nil
     for _ = 1, pages do
         local url = BUILD.ServerListBase .. tostring(game.PlaceId) .. BUILD.ServerListQuery .. (cursor and ('&cursor=' .. cursor) or '')
-        local okGet, body = pcall(function() return game:HttpGet(url) end)
-        if not okGet then return servers, 'request failed: ' .. tostring(body) end
+        local body, getError
+        for attempt = 1, 3 do
+            local okGet, result = pcall(function() return game:HttpGet(url) end)
+            if okGet then body, getError = result, nil break end
+            getError = tostring(result)
+            -- rate limited: wait and retry; any other error is final
+            if not string.find(getError, '429', 1, true) then break end
+            task.wait(2 * attempt)
+        end
+        if not body then return servers, 'request failed: ' .. tostring(getError) end
         local okJson, data = pcall(function() return HttpService:JSONDecode(body) end)
         if not okJson or type(data) ~= 'table' or type(data.data) ~= 'table' then return servers, 'unexpected response' end
         for _, s in ipairs(data.data) do
-            servers[#servers + 1] = { id = s.id, playing = s.playing, maxPlayers = s.maxPlayers }
+            if type(s) == 'table' and type(s.id) == 'string' and type(s.playing) == 'number' then
+                servers[#servers + 1] = { id = s.id, playing = s.playing, maxPlayers = s.maxPlayers }
+            end
         end
         cursor = data.nextPageCursor
         if type(cursor) ~= 'string' then break end
@@ -2545,36 +2816,66 @@ local function fetchServers(pages)
     return servers
 end
 
-local function hopLowest()
-    local servers, err = fetchServers(Options.BL_HopPages.Value)
-    if #servers == 0 then
-        Library:Notify('Server hop: no server list (' .. tostring(err) .. ')', 8)
+local TeleportService = game:GetService('TeleportService')
+local hopState = { busy = false, failedAt = nil, failedText = nil }
+connect(TeleportService.TeleportInitFailed, function(player, _, message)
+    if player == LocalPlayer then hopState.failedAt, hopState.failedText = os.clock(), tostring(message) end
+end)
+
+local function findSmallServer()
+    if hopState.busy then Library:Notify('Server search already running') return end
+    if inDanger then
+        Library:Notify('In danger: not leaving the server')
+        setServerStatus('Blocked: the game reports you are in danger.')
         return
     end
-    local pick = Pure.pickServer(servers, game.JobId, Options.BL_HopMinPlayers.Value)
-    if not pick then
-        Library:Notify('Server hop: no other server matched in ' .. #servers .. ' scanned', 8)
+    hopState.busy = true
+    setServerStatus('Searching servers...')
+    local servers, err = fetchServers(Options.BL_HopPages.Value)
+    if #servers == 0 then
+        setServerStatus('No server list (' .. tostring(err) .. ').')
+        Library:Notify('Find Small Server: no server list (' .. tostring(err) .. ')', 8)
+        hopState.busy = false
+        return
+    end
+    local ranked = Pure.rankServers(servers, game.JobId, Options.BL_HopMinPlayers.Value, 3)
+    if #ranked == 0 then
+        setServerStatus('No other server matched in ' .. #servers .. ' scanned.')
+        Library:Notify('Find Small Server: no other server matched in ' .. #servers .. ' scanned', 8)
+        hopState.busy = false
         return
     end
     if Toggles.BL_HopReexec.Value and type(queue_on_teleport) == 'function' then
         pcall(queue_on_teleport, Options.BL_HopScript.Value)
     end
-    Library:Notify(string.format('Hopping to a server with %d/%s players', pick.playing, tostring(pick.maxPlayers)), 6)
-    local ok, teleportError = pcall(function()
-        game:GetService('TeleportService'):TeleportToPlaceInstance(game.PlaceId, pick.id, LocalPlayer)
-    end)
-    if not ok then Library:Notify('Teleport failed: ' .. tostring(teleportError), 8) end
+    for index, pick in ipairs(ranked) do
+        local text = string.format('Hopping to %d/%s players (%d servers scanned, try %d).', pick.playing, tostring(pick.maxPlayers), #servers, index)
+        setServerStatus(text)
+        Library:Notify(text, 6)
+        hopState.failedAt = nil
+        local started = os.clock()
+        local ok, teleportError = pcall(function() TeleportService:TeleportToPlaceInstance(game.PlaceId, pick.id, LocalPlayer) end)
+        if not ok then hopState.failedAt, hopState.failedText = os.clock(), tostring(teleportError) end
+        -- a successful teleport tears this script down; only a refusal lets the loop continue
+        while not hopState.failedAt and os.clock() - started < 15 do task.wait(0.25) end
+        if not hopState.failedAt then break end
+        setServerStatus('Refused: ' .. tostring(hopState.failedText) .. '. Trying the next one.')
+    end
+    setServerStatus(hopState.failedAt and 'All candidates were refused. Search again.' or 'Teleport is taking long; still waiting on the game.')
+    hopState.busy = false
 end
 
-ServerGrp:AddButton({ Text = 'Hop To Lowest Population', Func = function() task.spawn(hopLowest) end })
-ServerGrp:AddButton({ Text = 'Show Lowest Populations', Func = function()
+ServerGrp:AddButton({ Text = 'Find Small Server', Func = function() task.spawn(findSmallServer) end })
+ServerGrp:AddButton({ Text = 'Show Smallest Servers', Func = function()
     task.spawn(function()
         local servers, err = fetchServers(Options.BL_HopPages.Value)
         if #servers == 0 then Library:Notify('No server list (' .. tostring(err) .. ')', 8) return end
-        table.sort(servers, function(a, b) return (a.playing or 0) < (b.playing or 0) end)
+        local ranked = Pure.rankServers(servers, game.JobId, Options.BL_HopMinPlayers.Value, 5)
         local parts = {}
-        for i = 1, math.min(5, #servers) do parts[#parts + 1] = tostring(servers[i].playing) .. '/' .. tostring(servers[i].maxPlayers) end
-        Library:Notify('Lowest of ' .. #servers .. ' scanned: ' .. table.concat(parts, ', '), 10)
+        for _, s in ipairs(ranked) do parts[#parts + 1] = tostring(s.playing) .. '/' .. tostring(s.maxPlayers) end
+        local text = 'Smallest of ' .. #servers .. ' scanned: ' .. (#parts > 0 and table.concat(parts, ', ') or '(none match)')
+        setServerStatus(text)
+        Library:Notify(text, 10)
     end)
 end })
 
@@ -2751,7 +3052,7 @@ local function movementReport()
     return lines
 end
 
-SafeGrp:AddButton({ Text = 'Save Movement Report', Func = function()
+DiagGrp:AddButton({ Text = 'Save Movement Report', Func = function()
     local lines = movementReport()
     for _, line in ipairs(lines) do print('[Bloodlines] ' .. line) end
     if type(writefile) ~= 'function' or type(makefolder) ~= 'function' then
@@ -2764,7 +3065,7 @@ SafeGrp:AddButton({ Text = 'Save Movement Report', Func = function()
     local ok, err = pcall(writefile, path, table.concat(lines, '\n'))
     Library:Notify(ok and ('Saved ' .. path) or ('Write error: ' .. tostring(err)))
 end })
-SafeGrp:AddButton({ Text = 'Turn Off Movement Toggles', Func = function()
+DiagGrp:AddButton({ Text = 'Turn Off Movement Toggles', Func = function()
     local on = enabledMovementToggles()
     for _, idx in ipairs(on) do Toggles[idx]:SetValue(false) end
     Library:Notify(#on > 0 and ('Turned off: ' .. table.concat(on, ', ')) or 'No movement toggle was on')
@@ -2773,8 +3074,8 @@ end })
 -- Records position, velocity and humanoid state every frame, so a pull that lasts only a moment
 -- is still captured. Velocity-consistent drift looks like a physics force; a frame that jumps
 -- away from the previous frame's prediction is a snap (server correction or a direct CFrame write).
-SafeGrp:AddSlider('BL_RecordSeconds', { Text = 'Record Length (s)', Default = 15, Min = 5, Max = 60, Rounding = 0 })
-SafeGrp:AddSlider('BL_SnapThreshold', { Text = 'Snap Threshold (studs)', Default = 8, Min = 2, Max = 50, Rounding = 0 })
+DiagGrp:AddSlider('BL_RecordSeconds', { Text = 'Record Length (s)', Default = 15, Min = 5, Max = 60, Rounding = 0 })
+DiagGrp:AddSlider('BL_SnapThreshold', { Text = 'Snap Threshold (studs)', Default = 8, Min = 2, Max = 50, Rounding = 0 })
 
 local recorder = { conn = nil }
 local function finishRecording(samples, seconds, bansBefore, reasonsBefore)
@@ -2821,7 +3122,7 @@ local function finishRecording(samples, seconds, bansBefore, reasonsBefore)
     Library:Notify(ok and ('Saved ' .. path .. ' (' .. #analysis.snaps .. ' snaps)') or ('Write error: ' .. tostring(err)), 8)
 end
 
-SafeGrp:AddButton({ Text = 'Record Movement', Func = function()
+DiagGrp:AddButton({ Text = 'Record Movement', Func = function()
     if recorder.conn then Library:Notify('Already recording') return end
     local seconds = Options.BL_RecordSeconds.Value
     local samples, elapsed = {}, 0
@@ -2845,6 +3146,42 @@ end })
 onCleanup(function()
     if recorder.conn then recorder.conn:Disconnect() recorder.conn = nil end
 end)
+
+-- Wire the gate now that every risky toggle exists. A locked toggle ignores SetValue(true); closing the gate
+-- switches the risky toggles off. SaveManager restores saved values after load, so a stale saved "on" cannot start.
+do
+    local gate = Toggles.BL_UnlockRisky
+    for _, idx in ipairs(RISKY_IDS) do
+        local toggle = Toggles[idx]
+        if toggle and type(toggle.SetValue) == 'function' then
+            local original = toggle.SetValue
+            toggle.SetValue = function(self, value)
+                if value and not gate.Value then
+                    Library:Notify('Locked: turn on "Unlock risky features" first', 4)
+                    return
+                end
+                return original(self, value)
+            end
+            -- a toggle that is already on when the gate was not open (saved config) is forced off
+            if toggle.Value == true and not gate.Value then original(toggle, false) end
+        else
+            warn('[Yazu] risky toggle missing: ' .. tostring(idx))
+        end
+    end
+    gate:OnChanged(function()
+        if gate.Value then return end
+        for _, idx in ipairs(RISKY_IDS) do
+            local toggle = Toggles[idx]
+            if toggle and toggle.Value == true then toggle:SetValue(false) end
+        end
+    end)
+    onCleanup(function()
+        for _, idx in ipairs(RISKY_IDS) do
+            local toggle = Toggles[idx]
+            if toggle and toggle.Value == true then pcall(function() toggle:SetValue(false) end) end
+        end
+    end)
+end
 
 task.delay(3, function()
     local on = enabledMovementToggles()
