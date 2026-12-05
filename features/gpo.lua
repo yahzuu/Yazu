@@ -1401,7 +1401,7 @@ local function buildLayout(C)
     local go = Tab:AddRightTabbox('Go')
     ui.travel, ui.moveTools = go:AddTab('Travel'), go:AddTab('Move tools')
     local world = Tab:AddRightTabbox('World')
-    ui.ship, ui.servers, ui.perf = world:AddTab('Events'), world:AddTab('Servers'), world:AddTab('Perf')
+    ui.ship, ui.servers, ui.perf, ui.party = world:AddTab('Events'), world:AddTab('Servers'), world:AddTab('Perf'), world:AddTab('Party')
     ui.gates = Tab:AddRightGroupbox('Not wired')
 
     local Options = C.Options
@@ -4932,7 +4932,27 @@ local function buildFarms(C)
         'Reads Events.note ("<boss> has arrived at <island>!"), travels to that island (it must be in CompassGuider) and fights it. Boss model names are unconfirmed.')
     T(B, 'GABounty', 'Auto Bounty')
     B:AddToggle('GABountyBoard', { Text = 'Take the poster at the Impel Down board first', Default = true,
-        Tooltip = 'The bounty targets rotate on the Impel Down board (Borj, Ryuma, Ghost Princess). Flies there, fires BountyHunting.Remotes.Interact for the target, then goes to the fight.' })
+        Tooltip = 'The bounty targets rotate on the Impel Down board (Borj, Ryuma, Ghost Princess). Flies to the board of that boss (Thriller Bark for Borj, Ryuma, Ghost Princess; Impel Down otherwise), fires BountyHunting.Remotes.Interact for the target, then goes to the fight.' })
+    B:AddInput('GABountyBoard2', { Text = 'Thriller Bark board spot x,y,z (empty: recorded)', Default = '', Placeholder = 'stand next to the board, press the button',
+        Tooltip = 'Borj, Ryuma and Ghost Princess are taken at the Thriller Bark board. Empty uses (9404, 17, -7024) from your recording. Also kept in GPO_bounty_board2.txt.' })
+    B:AddButton({ Text = 'Save my position as the Thriller Bark board', Func = function()
+        local hrp = C.root()
+        if not hrp then return end
+        local text = string.format('%.1f,%.1f,%.1f', hrp.Position.X, hrp.Position.Y, hrp.Position.Z)
+        Options.GABountyBoard2:SetValue(text)
+        local okW = type(writefile) == 'function' and pcall(writefile, 'GPO_bounty_board2.txt', text)
+        C.notify(okW and 'Thriller Bark board saved (also to GPO_bounty_board2.txt).' or 'Thriller Bark board set for this session (no writefile here).')
+    end })
+    task.defer(function()
+        if type(readfile) == 'function' and type(isfile) == 'function' then
+            local okF, exists = pcall(isfile, 'GPO_bounty_board2.txt')
+            local okR, text = false, nil
+            if okF and exists then okR, text = pcall(readfile, 'GPO_bounty_board2.txt') end
+            if okR and type(text) == 'string' and text:match('%d') and tostring(Options.GABountyBoard2.Value or '') == '' then
+                pcall(function() Options.GABountyBoard2:SetValue(text:match('^%s*(.-)%s*$')) end)
+            end
+        end
+    end)
     B:AddInput('GABountyBosses', { Text = 'Bounty boss names', Default = CFG.BOUNTY_BOSS_DEFAULT, Placeholder = 'comma separated' })
 
     local function waitSpot()
@@ -5161,6 +5181,18 @@ local function buildFarms(C)
         end
         return nil
     end
+    -- nearest board part to `pos` among ALL workspace.Boards groups (Impel Down is not the only one: Thriller Park has another)
+    local function boardNear(pos)
+        local boards, best, bd = workspace:FindFirstChild('Boards'), nil, math.huge
+        for _, grp in ipairs(boards and boards:GetChildren() or {}) do
+            local part = grp:FindFirstChild('Board') or (grp:IsA('BasePart') and grp) or nil
+            if part and part:IsA('BasePart') then
+                local d = (part.Position - Vector3.new(pos.x, pos.y, pos.z)).Magnitude
+                if d < bd then best, bd = part, d end
+            end
+        end
+        return best, bd
+    end
     local function hasJuzoPoster()
         local LPx = C.LocalPlayer
         for _, holder in ipairs({ LPx:FindFirstChildOfClass('Backpack'), LPx.Character }) do
@@ -5222,8 +5254,8 @@ local function buildFarms(C)
         end
         return false
     end
-    local function takePosterOf(model, alive)
-        local board = findBoard()
+    local function takePosterOf(model, alive, boardPart)
+        local board = boardPart or findBoard()
         if not model then return false, 'the boss is not on the board (not spawned)' end
         if not board then return false, 'the Impel Down board is not streamed in yet' end
         local id = board:GetAttribute('ID')
@@ -5244,8 +5276,41 @@ local function buildFarms(C)
     end
     local function takeJuzoPoster(alive) return takePosterOf(bountyJuzo(), alive) end
     -- Auto Bounty: fly to the Impel Down board, take the poster of this boss, come back for the fight
+    local function board2Spot()
+        local x, y, z = tostring(Options.GABountyBoard2 and Options.GABountyBoard2.Value or ''):match('^%s*(-?[%d%.]+)%s*,%s*(-?[%d%.]+)%s*,%s*(-?[%d%.]+)%s*$')
+        x, y, z = tonumber(x), tonumber(y), tonumber(z)
+        if x and y and z then return { x = x, y = y, z = z } end
+        return nil
+    end
+    local function takeAtSpot(model, alive, spot, label)
+        setStatus('bounty: going to the ' .. label .. ' board for ' .. model.Name .. "'s poster")
+        if not C.travelTo({ x = spot.x, y = spot.y + 3, z = spot.z }, alive, 400, 'Bounty: ' .. label) or not alive() then return false end
+        local t0, part = os.clock(), nil
+        while alive() and os.clock() - t0 < 8 do
+            local hrp = C.root()
+            local pb, d = hrp and boardNear(C.toPos(hrp.Position))
+            if pb and d < 25 then part = pb break end
+            task.wait(0.5)
+        end
+        if not part then C.log('bounty: no board within 25 studs at the ' .. label .. ' spot') return false end
+        local ok, why = takePosterOf(model, alive, part)
+        C.log('bounty: ' .. label .. ' board, poster for ' .. model.Name .. ': ' .. tostring(why))
+        return ok
+    end
+    -- Recording gpo_1796429502 (stood at the Thriller Bark board): Interact fired with Board = Workspace.Boards["Thriller Bark"].Board for Borj,
+    -- Ryuma and Ghost Princess, and the server answered "Check your backpack for <name>'s Bounty Poster". The player stood at (9404, 17, -7024).
+    -- The Impel Down board is the one that lists Juzo (earlier recording); the other names in that hotbar (Soul King, Saw Shark, Flame Admiral Zeke)
+    -- are not tied to a board by any artifact, so they use the Impel Down board as before.
+    local THRILLER_BOSSES = { 'borj', 'ryuma', 'ghost princess' }
+    local THRILLER_FALLBACK = { x = 9404, y = 17, z = -7024 }
     C.takeBoardPoster = function(model, alive)
         if not model or model.Parent == nil or hasPosterNamed(model.Name) then return true end
+        local lname = model.Name:lower()
+        for _, n in ipairs(THRILLER_BOSSES) do
+            if lname:find(n, 1, true) then
+                return takeAtSpot(model, alive, board2Spot() or THRILLER_FALLBACK, 'Thriller Bark')
+            end
+        end
         local home = homePoint()
         setStatus('bounty: going to the Impel Down board for ' .. model.Name .. "'s poster")
         if not C.travelTo({ x = home.x, y = home.y + 3, z = home.z }, alive, 400, 'Bounty: board') or not alive() then return false end
@@ -8537,6 +8602,96 @@ end
 --  BUILDER telemetry: what the script is doing and what the game answers, in the log, until the kick.
 --  Passive only: it reads and connects to signals, it fires nothing.
 -- ================================================================
+-- ================================================================
+--  PARTY (recording gpo_1796429502, the player's own remotes)
+--    invite: ReplicatedStorage.Events.PartySystem:FireServer({ action = "invite", ply = <Player> })   (also "kick" with ply, "leave" without)
+--    accept: Players.<me>.PlayerGui.PartyInvite.Crew:FireServer(true)   (false declines)
+--  What the invite looks like on the receiving side was NOT recorded (the recording shows only the sender and the accept), so the accept
+--  loop looks for a PartyInvite gui that is shown, logs the text it finds once, and only then fires Crew(true).
+-- ================================================================
+local function buildParty(C)
+    local Options, g = C.Options, C.ui.party
+    local Players = game:GetService('Players')
+    local RS = game:GetService('ReplicatedStorage')
+    local function names()
+        local out = {}
+        for raw in tostring(Options.GAPartyNames.Value or ''):gmatch('[^,]+') do
+            local nm = raw:match('^%s*(.-)%s*$')
+            if nm ~= '' then out[#out + 1] = nm end
+        end
+        return out
+    end
+    local function partyRemote() local ev = RS:FindFirstChild('Events') return ev and ev:FindFirstChild('PartySystem') end
+    local function inviteAll()
+        local rem = partyRemote()
+        if not rem then C.log('party: ReplicatedStorage.Events.PartySystem not found') return 0 end
+        local n = 0
+        for _, nm in ipairs(names()) do
+            local pl = Players:FindFirstChild(nm)
+            if pl and pl ~= C.LocalPlayer then
+                local ok = C.callRemote('fire', rem, { action = 'invite', ply = pl })
+                C.log(string.format('party: invited %s (ok=%s)', nm, tostring(ok)))
+                n = n + 1
+                task.wait(0.6)
+            end
+        end
+        return n
+    end
+    local function inviteGui()
+        local pg = C.LocalPlayer:FindFirstChildOfClass('PlayerGui')
+        local gui = pg and pg:FindFirstChild('PartyInvite')
+        if not gui then return nil end
+        local shown = true
+        if gui:IsA('ScreenGui') then shown = gui.Enabled end
+        local texts = {}
+        for _, d in ipairs(gui:GetDescendants()) do
+            if d:IsA('TextLabel') and d.Visible and d.Text ~= '' then texts[#texts + 1] = d.Text end
+        end
+        return gui, shown and #texts > 0, table.concat(texts, ' | ')
+    end
+    g:AddLabel('Party (Anchor invites, the others accept)')
+    g:AddInput('GAPartyNames', { Text = 'Account names', Default = '', Placeholder = 'Name1, Name2',
+        Tooltip = 'Anchor: who to invite. Others: whose invite to accept (empty accepts any invite).' })
+    g:AddButton({ Text = 'Invite these players now', Func = function() task.spawn(function()
+        local n = inviteAll()
+        C.notify(n > 0 and ('Invited ' .. n .. ' player(s).') or 'Nobody in the name list is in this server.')
+    end) end })
+    g:AddButton({ Text = 'Leave the party', Func = function()
+        local rem = partyRemote()
+        if rem then C.callRemote('fire', rem, { action = 'leave' }) C.log('party: left') end
+    end })
+    g:AddToggle('GAPartyInviteLoop', { Text = 'Keep inviting every 30 s (Anchor)', Default = false,
+        Tooltip = 'Fires the same invite as the button for names that are in the server. Use only on the Anchor account.' })
+    g:AddToggle('GAPartyAccept', { Text = 'Accept party invites (Lures, Killer)', Default = false,
+        Tooltip = 'When a PartyInvite window is shown, fires PartyInvite.Crew(true). The invite window was not recorded, so the first time the text it saw is written to the log: check it matches.' })
+    task.spawn(function()
+        local lastInvite, lastText = 0, nil
+        while not C.unloaded do
+            task.wait(1.5)
+            local T = C.Toggles
+            if T.GAPartyInviteLoop and T.GAPartyInviteLoop.Value and os.clock() - lastInvite > 30 then
+                lastInvite = os.clock()
+                pcall(inviteAll)
+            end
+            if T.GAPartyAccept and T.GAPartyAccept.Value then
+                local ok, gui, shown, text = pcall(inviteGui)
+                if ok and gui and shown then
+                    local list, match = names(), false
+                    if #list == 0 then match = true
+                    else for _, nm in ipairs(list) do if text:lower():find(nm:lower(), 1, true) then match = true end end end
+                    if text ~= lastText then C.log('party: invite window shows: ' .. text) lastText = text end
+                    local cr = gui:FindFirstChild('Crew')
+                    if match and cr then
+                        local fired = C.callRemote('fire', cr, true)
+                        C.log('party: fired PartyInvite.Crew(true), ok=' .. tostring(fired))
+                        task.wait(3)
+                    end
+                end
+            end
+        end
+    end)
+end
+
 local function buildTelemetry(C)
     local Toggles, Options = C.Toggles, C.Options
     local Players, RunService = C.Players, C.RunService
@@ -8801,7 +8956,7 @@ return function(State, Tabs, Services, Library)
     if not ok then warn('[GPO] engine failed, nothing else can run: ' .. tostring(err)) return end
     for _, part in ipairs({
         { 'layout', buildLayout }, { 'farms', buildFarms }, { 'tools', buildTools },
-        { 'visuals', buildVisuals }, { 'movement', buildMovement }, { 'raid', buildRaid }, { 'webhook', buildWebhook }, { 'telemetry', buildTelemetry },
+        { 'visuals', buildVisuals }, { 'movement', buildMovement }, { 'raid', buildRaid }, { 'webhook', buildWebhook }, { 'party', buildParty }, { 'telemetry', buildTelemetry },
     }) do
         local okPart, errPart = pcall(part[2], C)
         if not okPart then warn('[GPO] ' .. part[1] .. ' failed: ' .. tostring(errPart)) end
