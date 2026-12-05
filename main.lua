@@ -199,6 +199,8 @@ if placeId == 10266164381 then
     for idx in pairs(Toggles) do
         if idx == 'BL_UnlockRisky' or idx:sub(1, 3) == 'BLR' then BloodlinesNoSaveIds[#BloodlinesNoSaveIds + 1] = idx end
     end
+    -- the ESP player labels are always on; never saved, and a saved "off" is ignored while the autoload runs
+    for _, idx in ipairs(State.BloodlinesEspAlways or {}) do BloodlinesNoSaveIds[#BloodlinesNoSaveIds + 1] = idx end
 end
 
 -- ── 6. UI Settings tab ────────────────────────────────────────
@@ -250,7 +252,22 @@ if placeId == 10266164381 and Toggles.BLRecord and type(Toggles.BLRecord.SetValu
         return blRecordSetValue(self, value)
     end
 end
+local espGated = {}
+if placeId == 10266164381 then
+    for _, idx in ipairs(State.BloodlinesEspAlways or {}) do
+        local toggle = Toggles[idx]
+        if toggle and type(toggle.SetValue) == 'function' then
+            local original = toggle.SetValue
+            espGated[idx] = original
+            toggle.SetValue = function(self, value)
+                if not value then return end
+                return original(self, value)
+            end
+        end
+    end
+end
 SaveManager:LoadAutoloadConfig()
+for idx, original in pairs(espGated) do Toggles[idx].SetValue = original end
 if blRecordSetValue then Toggles.BLRecord.SetValue = blRecordSetValue end
 for idx, original in pairs(gatedSetValue) do Toggles[idx].SetValue = original end
 task.delay(1.5, function()
