@@ -801,18 +801,29 @@ return function(State, Tabs, Services, Library)
         animWatched, animCount, inConns, valueWatched, valueCount, valueRoots = {}, 0, {}, {}, 0, {}
         snapAccum, snapTick, trackAccum = 0, 0, 0
         lastTrack = nil
-        if Toggles.BLROut.Value then
-            if installOutHook() then slot.active = function(call, returned) if rec.on and Toggles.BLROut.Value then recordOut(call, returned) end end
-            else notify('hookmetamethod missing: outgoing remotes not recorded.') end
+        -- Every step is isolated: one failing watcher must not leave the recording half-started, and the failure is written
+        -- into the file so the next run says which part is broken.
+        local function step(name, fn)
+            local okStep, err = pcall(fn)
+            if not okStep then
+                write('error', { step = name, err = tostring(err) })
+                notify(name .. ' failed: ' .. tostring(err))
+            end
         end
-        watchAllRemotes()
-        watchWorld()
-        watchGui()
-        watchPrompts()
-        watchInput()
-        refreshAnimWatch()
-        dumpTree()
-        snapshot(true)
+        step('outHook', function()
+            if Toggles.BLROut.Value then
+                if installOutHook() then slot.active = function(call, returned) if rec.on and Toggles.BLROut.Value then recordOut(call, returned) end end
+                else notify('hookmetamethod missing: outgoing remotes not recorded.') end
+            end
+        end)
+        step('remotes', watchAllRemotes)
+        step('world', watchWorld)
+        step('gui', watchGui)
+        step('prompts', watchPrompts)
+        step('input', watchInput)
+        step('animations', refreshAnimWatch)
+        step('tree', dumpTree)
+        step('snapshot', function() snapshot(true) end)
         notify('recording to workspace/' .. rec.file)
         return true
     end
@@ -868,9 +879,26 @@ return function(State, Tabs, Services, Library)
     end })
     local info = G:AddLabel('not recording', true)
     -- Always recording: the toggle defaults to on, and Linoria does not call the callback for a default, so start here.
-    task.defer(function()
+    -- A saved config can switch the toggle off again after this script loaded (autoload runs last, and a config written before
+    -- BLR* ids were ignored holds BLRecord = false). For the first minute a stopped recorder is restarted; after that the toggle
+    -- is yours.
+    local function ensureRecording()
         if Toggles.BLRecord.Value and not rec.on and not rec.limit then
-            if not start() then Toggles.BLRecord:SetValue(false) end
+            if not start() then
+                rec.startFailed = (rec.startFailed or 0) + 1
+                Toggles.BLRecord:SetValue(false)
+            end
+        end
+    end
+    task.defer(ensureRecording)
+    task.spawn(function()
+        local untilT = os.clock() + 60
+        while os.clock() < untilT and (rec.startFailed or 0) < 3 do
+            task.wait(2)
+            if not rec.on and not rec.limit then
+                if not Toggles.BLRecord.Value then Toggles.BLRecord:SetValue(true) end   -- callback starts it
+                ensureRecording()
+            end
         end
     end)
 
