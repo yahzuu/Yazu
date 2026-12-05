@@ -7368,8 +7368,8 @@ local function buildMovement(C)
                 C.log(string.format('  %s: closed %s ok=%s%s | after: %s', why, rf.Name, tostring(ok), ok and '' or (' ' .. tostring(err)), flightFlags()))
                 return ok
             end
-            local function hold(name, seconds, onTick, modeName)
-                local point = { x = origin.x, y = floorY + 11, z = origin.z }
+            local function hold(name, seconds, onTick, modeName, height, maxNotes)
+                local point = { x = origin.x, y = floorY + (height or 11), z = origin.z }
                 Options.GPOMoveMode:SetValue(modeName or 'Cyborg Flight')
                 Toggles.GPOFireSkill:SetValue(false)
                 Guard.cap, Guard.capUntil, Guard.scale = nil, 0, 1
@@ -7377,9 +7377,24 @@ local function buildMovement(C)
                 local ac0 = (C.character() and C.character():GetAttribute('AntiCheatTriggers')) or 0
                 C.glideRaw(point, alive, 14)
                 local t0, samples, aborted = os.clock(), {}, false
+                local sPre = stamNow()
+                C.log(string.format('cyborg trial "%s" start: %s', name, flightFlags()))
+                if (modeName or 'Cyborg Flight') == 'Cyborg Flight' then
+                    -- log 0a963104: the game refuses a new flight while the last client loop still holds Cooldowns.Flight (up to 25 s), so the
+                    -- trial clock only starts when the flight is really on
+                    local w0 = os.clock()
+                    while alive() and not GPOMove.flightActive() and os.clock() - w0 < 40 do
+                        local hrp = C.root()
+                        if not hrp then break end
+                        local dt = C.RunService.Heartbeat:Wait()
+                        C.placeAt(GPOSafe.step(C.toPos(hrp.Position), point, 40, dt), nil)
+                    end
+                    C.log(string.format('  flight %s after %.1f s of waiting: %s', GPOMove.flightActive() and 'is on' or 'did NOT start', os.clock() - w0, flightFlags()))
+                    if not GPOMove.flightActive() then results[#results + 1] = { name = name .. ' (flight never started)', notes = 0 } return nil end
+                end
+                t0 = os.clock()
                 local s0 = stamNow()
                 local nextSample = 0
-                C.log(string.format('cyborg trial "%s" start: %s', name, flightFlags()))
                 while alive() and os.clock() - t0 < seconds do
                     local hrp = C.root()
                     if not hrp then break end
@@ -7391,15 +7406,14 @@ local function buildMovement(C)
                         nextSample = nextSample + 0.5
                         samples[#samples + 1] = string.format('%.1f:%s', el, tostring(stamNow() and math.floor(stamNow()) or '?'))
                     end
-                    if Guard.alerts - a0 >= 2 then aborted = true break end
+                    if Guard.alerts - a0 >= (maxNotes or 2) then aborted = true break end
                 end
                 local s1 = stamNow()
                 local el = math.max(os.clock() - t0, 0.1)
                 local ac1 = (C.character() and C.character():GetAttribute('AntiCheatTriggers')) or 0
                 local rate = (s0 and s1) and (s1 - s0) / el or nil
-                C.log(string.format('cyborg trial "%s": stamina %s -> %s over %.1f s (%s/s), notes %d, AntiCheatTriggers %s -> %s | end: %s%s',
-                    name, tostring(s0 and math.floor(s0)), tostring(s1 and math.floor(s1)), el, rate and string.format('%+.1f', rate) or '?',
-                    Guard.alerts - a0, tostring(ac0), tostring(ac1), flightFlags(), aborted and ' (ABORTED)' or ''))
+                C.log(string.format('cyborg trial "%s": stamina %s (before the flight %s) -> %s over %.1f s, notes %d, AntiCheatTriggers %s -> %s | end: %s%s',
+                    name, tostring(s0 and math.floor(s0)), tostring(sPre and math.floor(sPre)), tostring(s1 and math.floor(s1)), el, Guard.alerts - a0, tostring(ac0), tostring(ac1), flightFlags(), aborted and ' (ABORTED)' or ''))
                 C.log('  samples ' .. table.concat(samples, ' '))
                 results[#results + 1] = { name = name, rate = rate, notes = Guard.alerts - a0 }
                 return rate
@@ -7425,7 +7439,7 @@ local function buildMovement(C)
             if alive() then
                 local done = false
                 hold('2 game flight, server flight closed at 2 s (client loop keeps flying)', 10, function(el)
-                    if not done and el >= 2 and GPOMove.flightActive() then done = true closeServerFlight('trial 2') end
+                    if not done and el >= 2 and GPOMove.flightActive() then done = true closeServerFlight('trial 2') Options.GPOMoveMode:SetValue('Velocity') end
                 end)
                 land()
             end
@@ -7442,6 +7456,32 @@ local function buildMovement(C)
                 end)
                 land()
             end
+            -- 4 and 5: the question that matters. Close the server flight (flyMode and the regen block go away, log 0a963104: stamina refills in
+            -- about 3 s) and keep flying on our own BodyVelocity (Body velocity mover). 4 at 11 studs, 5 at 24 studs where the server's Flight
+            -- Strike check (more than 15 studs over the floor) applies; 6 is the same height with the game flight left on, for comparison.
+            if alive() then
+                local done = false
+                hold('4 server flight closed at 1.5 s, own BodyVelocity keeps flying at 11 studs', 10, function(el)
+                    if not done and el >= 1.5 then
+                        done = true
+                        closeServerFlight('trial 4')
+                        Options.GPOMoveMode:SetValue('Body velocity')
+                    end
+                end)
+                land()
+            end
+            if alive() then hold('6 game flight left on, 24 studs (aborts at the first note)', 8, nil, nil, 24, 1) land() end
+            if alive() then
+                local done = false
+                hold('5 server flight closed, own BodyVelocity at 24 studs (aborts at the first note)', 8, function(el)
+                    if not done and el >= 1.5 then
+                        done = true
+                        closeServerFlight('trial 5')
+                        Options.GPOMoveMode:SetValue('Body velocity')
+                    end
+                end, nil, 24, 1)
+                land()
+            end
             Options.GPOMoveMode:SetValue(saved.mode)
             Toggles.GPOFireSkill:SetValue(saved.fire)
             if Toggles.GPOAdaptiveCap then Toggles.GPOAdaptiveCap:SetValue(saved.cap ~= false) end
@@ -7454,7 +7494,7 @@ local function buildMovement(C)
         end)
     end
     G:AddButton({ Text = 'Run Cyborg flight stamina trials', Func = runCyborgTrials,
-        Tooltip = 'Hovers 11 studs over the floor: no flight, game flight, game flight with the server flight closed, game flight with SuppressPassiveStaminaRegen removed on the client. Logs stamina every 0.5 s, flyMode and server notes. Results are in the log as "cyborg trial".' })
+        Tooltip = 'Hovers 11 studs over the floor (and 24 studs in the last two trials, which abort at the first server note): no flight, game flight, server flight closed, SuppressPassiveStaminaRegen removed on the client, own BodyVelocity after the server flight is closed. Logs stamina every 0.5 s, flyMode and server notes. Results are in the log as "cyborg trial".' })
     G:AddButton({ Text = 'Run hover trial (holds heights 12-40)', Func = runHoverTrial,
         Tooltip = 'Holds a point in the air for 10 s per mover and height, counts server notes, aborts at 2 notes, then applies the mover with the highest clean height and sets the hover cap to it. Stand in open space.' })
 
