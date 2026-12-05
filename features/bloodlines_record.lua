@@ -350,7 +350,43 @@ return function(State, Tabs, Services, Library)
             local ok, s = pcall(getcallingscript)
             if ok and typeof(s) == 'Instance' then src = path(s) end
         end
-        return { self = self, method = method, list = list, argc = args.n, src = src, ours = ours == true }
+        local trace
+        if ours == true and Toggles.BLRSpy and Toggles.BLRSpy.Value and type(debug) == 'table' and type(debug.traceback) == 'function' then
+            local okTrace, text = pcall(debug.traceback, '', 2)
+            if okTrace and type(text) == 'string' then trace = string.sub(text, 1, 600) end
+        end
+        return { self = self, method = method, list = list, argc = args.n, src = src, ours = ours == true, trace = trace }
+    end
+
+    -- Spy mode: everything an executor script does, unthrottled and in order. Remote calls arrive through the namecall hook
+    -- (marked ours because checkcaller() is true for any executor thread); the executor's fire* helpers are wrapped while the
+    -- mode is on, so a script that clicks, touches or triggers prompts is visible too.
+    local spySeq = 0
+    local spyWrapped = {}
+    local SPY_FUNCTIONS = { 'fireclickdetector', 'fireproximityprompt', 'firetouchinterest', 'firesignal', 'replicatesignal' }
+    local function spyRow(data)
+        spySeq = spySeq + 1
+        data.n = spySeq
+        writeBulk('spy', data)
+    end
+    local function installSpyFunctions()
+        for _, name in ipairs(SPY_FUNCTIONS) do
+            local original = genv[name]
+            if type(original) == 'function' and not spyWrapped[name] then
+                spyWrapped[name] = original
+                genv[name] = function(...)
+                    local args = table.pack(...)
+                    local list = {}
+                    for i = 1, math.min(args.n, 6) do list[i] = args[i] end
+                    pcall(spyRow, { kind = 'fn', fn = name, args = clean(list), argc = args.n })
+                    return original(...)
+                end
+            end
+        end
+    end
+    local function removeSpyFunctions()
+        for name, original in pairs(spyWrapped) do genv[name] = original end
+        spyWrapped = {}
     end
 
     local function scriptTogglesOn()
@@ -365,6 +401,16 @@ return function(State, Tabs, Services, Library)
     local lastTrack = nil
     local function recordOut(call, returned)
         local self = call.self
+        if call.ours and Toggles.BLRSpy and Toggles.BLRSpy.Value then
+            local r
+            if returned then
+                r = {}
+                for i = 1, math.min(returned.n, 8) do r[i] = returned[i] end
+            end
+            spyRow({ kind = 'remote', remote = path(self), class = self.ClassName, method = call.method, args = clean(call.list), argc = call.argc,
+                src = call.src, trace = call.trace, ret = r and clean(r) or nil, retc = returned and returned.n or nil })
+            return
+        end
         if call.ours and not Toggles.BLROurs.Value then return end
         if call.list[1] == 'BanMe' and not counts.__banAlert then
             -- the first anti-cheat report of the session: keep what this script was doing and where the character was
@@ -865,6 +911,18 @@ return function(State, Tabs, Services, Library)
     G:AddToggle('BLRTrack', { Text = 'My motion (4 per second)', Default = true })
     G:AddToggle('BLROurs', { Text = 'Also this script\'s own remote calls', Default = false,
         Tooltip = 'Off: only the game\'s own calls. On: calls made by this script are written too, marked ours = true.' })
+    G:AddToggle('BLRSpy', { Text = 'Spy: log everything another script does', Default = false,
+        Tooltip = 'Turn this on, switch every automation of this script OFF, then run the other script. Every remote it fires or invokes (with the server\'s answer), and every fireclickdetector / fireproximityprompt / firetouchinterest / firesignal call, is written in order as "spy" rows. Nothing is throttled. Not saved in configs.' })
+    Toggles.BLRSpy:OnChanged(function()
+        if Toggles.BLRSpy.Value then
+            installSpyFunctions()
+            if not rec.on then notify('Spy is on, but the recorder is not running: start it so the rows are written.') end
+            if not slot.installed then notify('Spy: the remote hook is not installed, only fire* helpers will be seen.') end
+            notify('Spy on. Switch this script\'s automations off, then run the other script.')
+        else
+            removeSpyFunctions()
+        end
+    end)
     G:AddSlider('BLRSnapEvery', { Text = 'Snapshot every (s)', Default = 5, Min = 2, Max = 30, Rounding = 0 })
     G:AddInput('BLRNote', { Text = 'Note', Default = '', Placeholder = 'what you are about to do' })
     G:AddButton({ Text = 'Mark moment', Func = function()
@@ -939,6 +997,7 @@ return function(State, Tabs, Services, Library)
     end)
 
     Library:OnUnload(function()
+        removeSpyFunctions()
         stop()
         pcall(function() conn:Disconnect() end)
     end)
