@@ -141,6 +141,10 @@ if placeFeatures[placeId] then
     safeLoad(placeFeatures[placeId])
 end
 
+if placeId == 10266164381 then
+    safeLoad('features/bloodlines_record.lua') -- Safety > Recorder: remotes, server answers, paths, values, animations, snapshots
+end
+
 if isBasketball then
     safeLoad('features/basketball.lua')
 end
@@ -176,6 +180,13 @@ end
 if isAOT then
     safeLoad('features/aot.lua')
 end
+-- A saved config must never switch the Bloodlines recorder or the risky-feature unlock on by itself.
+local BloodlinesNoSaveIds = {}
+if placeId == 10266164381 then
+    for idx in pairs(Toggles) do
+        if idx == 'BL_UnlockRisky' or idx:sub(1, 3) == 'BLR' then BloodlinesNoSaveIds[#BloodlinesNoSaveIds + 1] = idx end
+    end
+end
 
 -- ── 6. UI Settings tab ────────────────────────────────────────
 local UIGrp = Tabs['UI Settings']:AddRightGroupbox('Menu')
@@ -196,6 +207,7 @@ SaveManager:IgnoreThemeSettings()
 SaveManager:SetIgnoreIndexes({ 'MenuKeybind' })
 SaveManager:SetIgnoreIndexes(MiscToggleIds)
 SaveManager:SetIgnoreIndexes(GpoNoSaveIds)
+SaveManager:SetIgnoreIndexes(BloodlinesNoSaveIds)
 ThemeManager:SetFolder('Yazu')
 SaveManager:SetFolder('Yazu/configs')
 SaveManager:BuildConfigSection(Tabs['UI Settings'])
