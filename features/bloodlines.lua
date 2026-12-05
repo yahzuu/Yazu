@@ -95,6 +95,50 @@ function Pure.relativeStand(mode, tx, ty, tz, lx, lz, ox, oz, distance, height, 
     return tx + dx * distance, ty + height, tz + dz * distance
 end
 
+-- One frame of constant-speed motion toward a goal. Returns x, y, z, arrived. Non-finite input leaves the point where it is.
+function Pure.stepToward(cx, cy, cz, gx, gy, gz, maxStep)
+    if not (Pure.isFinite(cx) and Pure.isFinite(cy) and Pure.isFinite(cz)
+        and Pure.isFinite(gx) and Pure.isFinite(gy) and Pure.isFinite(gz) and Pure.isFinite(maxStep)) then
+        return cx, cy, cz, false
+    end
+    local dx, dy, dz = gx - cx, gy - cy, gz - cz
+    local d = math.sqrt(dx * dx + dy * dy + dz * dz)
+    if d <= maxStep or d < 1e-6 then return gx, gy, gz, true end
+    local k = maxStep / d
+    return cx + dx * k, cy + dy * k, cz + dz * k, false
+end
+
+-- Source excerpts around lines that match any plain-text pattern (case-insensitive). Overlapping blocks merge.
+-- Returns a list of { first = n, last = n, text = '...' }, at most maxBlocks.
+function Pure.contextLines(source, patterns, radius, maxBlocks)
+    local lines = {}
+    for line in (tostring(source) .. '\n'):gmatch('(.-)\r?\n') do lines[#lines + 1] = line end
+    local blocks = {}
+    for i, line in ipairs(lines) do
+        local lower = line:lower()
+        local hit = false
+        for _, pat in ipairs(patterns) do
+            if lower:find(pat:lower(), 1, true) then hit = true break end
+        end
+        if hit then
+            local first, last = math.max(1, i - radius), math.min(#lines, i + radius)
+            local prev = blocks[#blocks]
+            if prev and first <= prev.last + 1 then
+                prev.last = last
+            else
+                if #blocks >= maxBlocks then break end
+                blocks[#blocks + 1] = { first = first, last = last }
+            end
+        end
+    end
+    for _, b in ipairs(blocks) do
+        local out = {}
+        for n = b.first, b.last do out[#out + 1] = n .. ': ' .. lines[n] end
+        b.text = table.concat(out, '\n')
+    end
+    return blocks
+end
+
 -- Hysteresis for the low-health retreat. Returns 'retreat', 'return', 'hold' or 'none'.
 function Pure.safetyDecision(retreated, hpPct, enterPct, exitPct)
     if not Pure.isFinite(hpPct) then return 'hold' end
@@ -143,26 +187,15 @@ function Pure.normName(name)
     return (string.gsub(string.lower(tostring(name or '')), '[^%w]', ''))
 end
 
--- What a value or attribute name could hold for the player ESP: 'clan', 'life', 'lifemax' or nil.
--- The names are guesses (no dump entry exists for them); the ESP logs where each match was found.
-function Pure.fieldKind(name)
-    local n = Pure.normName(name)
-    if n == '' then return nil end
-    if string.find(n, 'lifeforce', 1, true) then
-        if string.find(n, 'max', 1, true) then return 'lifemax' end
-        return 'life'
+-- attrs: a function name -> value (the character's GetAttribute). names: array of bloodline attribute names.
+-- Returns the one that is true, 'A/B' when several are, or nil when none is.
+function Pure.bloodlineOf(getAttribute, names)
+    local found = {}
+    for _, name in ipairs(names) do
+        if getAttribute(name) == true then found[#found + 1] = name end
     end
-    if n == 'clan' or n == 'clanname' or n == 'playerclan' or n == 'myclan' then return 'clan' end
-    return nil
-end
-
--- 85, 100 -> 'LF 85/100'; 85, nil -> 'LF 85'; anything not a finite number -> nil.
-function Pure.formatLife(current, max)
-    if not Pure.isFinite(current) then return nil end
-    if Pure.isFinite(max) and max > 0 then
-        return string.format('LF %d/%d', math.floor(current + 0.5), math.floor(max + 0.5))
-    end
-    return string.format('LF %d', math.floor(current + 0.5))
+    if #found == 0 then return nil end
+    return table.concat(found, '/')
 end
 
 -- rank: 1 = nearest. Highlights go to the nearest `limit` only; the engine renders a limited number of them.
@@ -192,6 +225,20 @@ function Pure.villageLine(entry)
     if not entry then return nil end
     if entry.village and entry.rank then return entry.village .. ' - ' .. entry.rank end
     return entry.village or entry.rank
+end
+
+-- Quest statuses the game answers with: "Start", "Ongoing", "FinishedGood", ...; anything starting with prefix is finished.
+function Pure.questFinished(status, prefix)
+    return type(status) == 'string' and string.sub(status, 1, #prefix) == prefix
+end
+
+-- starts: array of os.clock stamps; keeps only those within the last `window` seconds and reports whether another start is allowed.
+function Pure.startAllowed(starts, now, window, maxStarts)
+    local kept = {}
+    for _, t in ipairs(starts) do if now - t < window then kept[#kept + 1] = t end end
+    for i = #starts, 1, -1 do starts[i] = nil end
+    for i, t in ipairs(kept) do starts[i] = t end
+    return #starts < maxStarts
 end
 
 function Pure.stripNumericSuffix(name)
@@ -392,6 +439,15 @@ local BUILD = {
 
     -- Quests: DataFunction:InvokeServer("GetQuestProgress", name[, "DontComplete"]) L6827 / L8810 returns (status, extra);
     -- status "Start" leads to InvokeServer("StartQuest", name, 2) at L6831-6832. Other statuses are UNKNOWN (logged at run time).
+    -- SEEN in recordings bl_1796469555 (PlaceVersion 1672): the game asks GetQuestProgress(name, "DontComplete") first, about 4 s later
+    -- GetQuestProgress(name), and for a startable quest StartQuest(name, 2) right after; one quest at a time. Answers seen:
+    -- "Start" (can be started), "Ongoing", "FinishedGood" (extra "Initial"). Quests seen: Flower Bouquet, Combat Training, Parkour Training.
+    QuestProbeArg       = 'DontComplete',
+    QuestStatusOngoing  = 'Ongoing',
+    QuestFinishedPrefix = 'Finished',
+    QuestPaceSeconds    = 4,      -- the game's own gap between the probe and the start (4.2 s in the recording)
+    QuestRepeatAfter    = 120,    -- seconds before a finished quest may be looked at again (uncalibrated)
+    QuestMaxStartsPerHour = 12,   -- uncalibrated safety cap
     QuestProgressAction = 'GetQuestProgress',
     QuestStartAction    = 'StartQuest',
     QuestStartArg       = 2,
@@ -409,6 +465,11 @@ local BUILD = {
     -- table keyed by the UserId as a string, each entry { ID, RealName (Roblox name), GameName, Clan, ClanLeader, Village, Rank, Title,
     -- Ironline }; Clan is "" for players without one. Rank is missing for some entries. The script only reads the game's own answer.
     PlayerListAction = 'GetPlayerList',
+
+    -- Bloodline of a player: one boolean attribute on the CHARACTER, true for exactly one of these names. SEEN in recordings
+    -- bl_1796469555 / bl_1796470318 (PlaceVersion 1672): 40 players over 333 snapshots, never more than one of them true at once, and your own
+    -- bloodline (Uzumaki) among them. Only these eight were seen; a bloodline not in the list shows as "?" until its name is added.
+    Bloodlines = { 'Haruno', 'Uzumaki', 'Zetsu', 'Senju', 'Chinoike', 'Lee', 'Gaara', 'Otsutsuki' },
 
     FruitsFunction = 'NearbyFruitsPlease', -- DataFunction:InvokeServer, L18525; return shape UNKNOWN (logged at run time)
     FallKillAction = 'killme',             -- DataEvent:FireServer("KillMe"), single call site L7467 inside the fall damage branch
@@ -1175,8 +1236,13 @@ FarmGrp:AddInput('BL_TargetFilter', { Default = '', Text = 'Target name contains
 FarmGrp:AddSlider('BL_AttackInterval', { Text = 'Attack / Reposition Interval (s) - uncalibrated', Default = 0.4, Min = 0.1, Max = 2, Rounding = 2 })
 FarmGrp:AddSlider('BL_StandDistance', { Text = 'Stand Distance (studs) - uncalibrated', Default = 5, Min = 2, Max = 15, Rounding = 1 })
 FarmGrp:AddSlider('BL_StandHeight', { Text = 'Stand Height Offset', Default = 0, Min = -5, Max = 10, Rounding = 1 })
-FarmGrp:AddDropdown('BL_StandMode', { Text = 'Stand Position', Default = 'Behind', Values = { 'Behind', 'Front', 'Left', 'Right', 'Orbit' },
-    Tooltip = 'Relative to the way the target faces. Behind is the way past a held block, if the block is directional (UNVERIFIED).' })
+FarmGrp:AddDropdown('BL_StandMode', { Text = 'Stand Position', Default = 'Behind', Values = { 'Behind', 'Front', 'Left', 'Right', 'Orbit', 'Hover' },
+    Tooltip = 'Relative to the way the target faces. Behind is the way past a held block, if the block is directional (UNVERIFIED). Hover floats above and behind the target, facing it. Long hovers look like the Freefall pattern seen before a ban (inference only).' })
+FarmGrp:AddToggle('BL_SmoothFollow', { Text = 'Smooth Follow (every frame, no stop-motion)', Default = true,
+    Tooltip = 'Moves a little every frame toward the stand spot and keeps facing the target. Off = old behaviour: one teleport per interval.' })
+FarmGrp:AddSlider('BL_FollowSpeed', { Text = 'Follow Speed (studs/s) - uncalibrated', Default = 60, Min = 10, Max = 200, Rounding = 0 })
+FarmGrp:AddSlider('BL_HoverHeight', { Text = 'Hover Height (studs)', Default = 5, Min = 1, Max = 20, Rounding = 1 })
+FarmGrp:AddSlider('BL_HoverOffset', { Text = 'Hover Horizontal Offset (studs)', Default = 2, Min = 0, Max = 10, Rounding = 1 })
 FarmGrp:AddSlider('BL_OrbitSpeed', { Text = 'Orbit Speed (deg/s)', Default = 180, Min = 30, Max = 720, Rounding = 0 })
 FarmGrp:AddDropdown('BL_TargetPriority', { Text = 'Target Priority', Default = 'Nearest', Values = { 'Nearest', 'Lowest Health' } })
 FarmGrp:AddSlider('BL_MaxTargetDistance', { Text = 'Max Target Distance (0 = any)', Default = 0, Min = 0, Max = 3000, Rounding = 0 })
@@ -1250,6 +1316,40 @@ do
         return 1
     end
 
+    local FOLLOW_JUMP_DISTANCE = 40   -- farther than this the follower would take seconds; jump once instead
+
+    -- Stand spot for the current mode. Hover = Behind, raised by the hover height and pulled in to the hover offset.
+    local function standGoal(orbit, tp, look, origin)
+        local mode = Options.BL_StandMode.Value
+        if mode == 'Hover' then
+            return Pure.relativeStand('Behind', tp.X, tp.Y, tp.Z, look.X, look.Z, origin.X, origin.Z,
+                Options.BL_HoverOffset.Value, Options.BL_HoverHeight.Value, orbit)
+        end
+        return Pure.relativeStand(mode, tp.X, tp.Y, tp.Z, look.X, look.Z, origin.X, origin.Z,
+            Options.BL_StandDistance.Value, Options.BL_StandHeight.Value, orbit)
+    end
+
+    -- One frame of smooth follow. Returns false when nothing was moved.
+    local function followFrame(state, owner, dt)
+        if not state.following or rt.mover ~= owner then return false end
+        if rt.safety.active then return false end
+        local target = state.target
+        if not (target and target.model.Parent and target.root.Parent) then return false end
+        local _, _, root = getCharacter()
+        if not root then return false end
+        dt = math.min(dt, 0.1)
+        state.orbit = state.orbit + math.rad(Options.BL_OrbitSpeed.Value) * dt
+        local pos, tp = root.Position, target.root.Position
+        local sx, sy, sz = standGoal(state.orbit, tp, target.root.CFrame.LookVector, pos)
+        local nx, ny, nz = Pure.stepToward(pos.X, pos.Y, pos.Z, sx, sy, sz, Options.BL_FollowSpeed.Value * dt)
+        if not (Pure.isFinite(nx) and Pure.isFinite(ny) and Pure.isFinite(nz)) then return false end
+        local here = Vector3.new(nx, ny, nz)
+        root.CFrame = CFrame.new(here, Vector3.new(tp.X, ny, tp.Z))
+        zeroVelocity(root)
+        rt.moverAt = os.clock()
+        return true
+    end
+
     local function combatTick(kind, state, owner)
         local char, hum, root = getCharacter()
         if not char then return 0.5 end
@@ -1281,11 +1381,21 @@ do
             return interval
         end
 
-        state.orbit = state.orbit + math.rad(Options.BL_OrbitSpeed.Value) * interval
+        local smooth = Toggles.BL_SmoothFollow.Value
         local tp = target.root.Position
+        if smooth then
+            -- The Heartbeat follower does the moving. Only a far target needs a one-off jump (streaming-aware).
+            state.following = true
+            if (tp - origin).Magnitude > FOLLOW_JUMP_DISTANCE then
+                if not travelTo(owner, CFrame.new(tp + Vector3.new(0, 3, 0))) then return interval, true end
+            end
+            if swingAllowed() then sendMelee() end
+            return interval, true
+        end
+        state.following = false
+        state.orbit = state.orbit + math.rad(Options.BL_OrbitSpeed.Value) * interval
         local look = target.root.CFrame.LookVector
-        local sx, sy, sz = Pure.relativeStand(Options.BL_StandMode.Value, tp.X, tp.Y, tp.Z, look.X, look.Z, origin.X, origin.Z,
-            Options.BL_StandDistance.Value, Options.BL_StandHeight.Value, state.orbit)
+        local sx, sy, sz = standGoal(state.orbit, tp, look, origin)
         local dest = Vector3.new(sx, sy, sz)
         if not travelTo(owner, CFrame.new(dest, Vector3.new(tp.X, dest.Y, tp.Z))) then return interval end
         if swingAllowed() then sendMelee() end
@@ -1303,12 +1413,19 @@ do
         end
         local owner = 'combat-' .. kind
         local state = { orbit = 0, pickedAt = 0, warned = {}, visited = {} }
+        local follower = RunService.Heartbeat:Connect(function(dt)
+            if combatRun[kind] ~= mine then return end
+            pcall(followFrame, state, owner, dt)
+        end)
         task.spawn(function()
             while combatRun[kind] == mine and toggle.Value do
                 local wait = 0.2
                 if rt.tryMove(owner) then
-                    local ok, result = pcall(combatTick, kind, state, owner)
-                    rt.releaseMove(owner)
+                    local ok, result, hold = pcall(combatTick, kind, state, owner)
+                    if not (ok and hold) then
+                        state.following = false
+                        rt.releaseMove(owner)
+                    end
                     if ok then
                         wait = result or Options.BL_AttackInterval.Value
                     else
@@ -1318,6 +1435,8 @@ do
                 end
                 task.wait(wait)
             end
+            state.following = false
+            follower:Disconnect()
             rt.releaseMove(owner)
         end)
     end
@@ -1483,8 +1602,9 @@ ParryGrp:AddSlider('BL_ParryMaxLen', { Text = 'Max Animation Length (s)', Defaul
 ParryGrp:AddSlider('BL_ParryRange', { Text = 'Trigger Range (studs)', Default = 18, Min = 5, Max = 60, Rounding = 0 })
 ParryGrp:AddToggle('BL_ParryFacing', { Text = 'Only when the enemy faces me', Default = true })
 ParryGrp:AddSlider('BL_ParryDelay', { Text = 'Delay After Trigger (s) - uncalibrated', Default = 0, Min = 0, Max = 1, Rounding = 2 })
-ParryGrp:AddSlider('BL_ParryHold', { Text = 'Hold Block (s) - uncalibrated', Default = 0.45, Min = 0.1, Max = 1.5, Rounding = 2 })
-ParryGrp:AddToggle('BL_ParryHoldAnim', { Text = 'Hold until the animation ends (max 1.5 s)', Default = false })
+ParryGrp:AddSlider('BL_ParryHold', { Text = 'Hold Block (s) - uncalibrated', Default = 0.45, Min = 0.1, Max = 3.5, Rounding = 2 })
+ParryGrp:AddToggle('BL_ParryHoldAnim', { Text = 'Hold until the animation ends (max 3.5 s)', Default = true,
+    Tooltip = 'Recording: Manda\'s hits land 1.2 to 2.9 s after its attack animation starts, so a 0.45 s block is over before they arrive.' })
 ParryGrp:AddToggle('BL_ParryPlayers', { Text = 'Also parry other players', Default = false })
 ParryGrp:AddToggle('BL_ParryLearn', { Text = 'Learn attack animations from hits I take', Default = true })
 ParryGrp:AddInput('BL_ParryInclude', { Default = '', Text = 'Always parry animation ids', Placeholder = '123456, 789012' })
@@ -1492,6 +1612,14 @@ ParryGrp:AddInput('BL_ParryExclude', { Default = '', Text = 'Never parry animati
 ParryGrp:AddToggle('BL_ParryOnMelee', { Text = 'Trigger: enemy MeleeCooldown on (never fired in the log)', Default = false })
 ParryGrp:AddToggle('BL_ParryOnSkill', { Text = 'Trigger: enemy CurrentSkill set', Default = true })
 ParryGrp:AddToggle('BL_ParryLog', { Text = 'Log animations, hits and my blocks', Default = false })
+
+-- Recordings (bl_1796469555, bl_1796470318, PlaceVersion 1672): every Block call sets the character attribute PBCooldown for about
+-- 0.6 s (0.53 to 0.62 s in 20 calls); a hit inside that window answers PerfectGuarded, a later one BlockedAttack. Block answers
+-- {true}; once, shortly after Knocked, it answered {} and the call 0.5 s later was accepted.
+local PARRY_MAX_HOLD = 3.5
+local PARRY_REFUSED_BACKOFF = 0.5
+parry.stats = { perfect = 0, blocked = 0, broken = 0, refused = 0 }
+parry.noBlockUntil = 0
 
 do
     local function logParry(text)
@@ -1512,7 +1640,7 @@ do
     -- Extends the hold if a block is already up, otherwise raises one.
     local function requestBlock(duration)
         parry.holdUntil = math.max(parry.holdUntil, os.clock() + duration)
-        if parry.blocking or not DataFunction or not getCharacter() then return end
+        if parry.blocking or not DataFunction or not getCharacter() or os.clock() < parry.noBlockUntil then return end
         parry.blocking = true
         task.spawn(function()
             local ok, result = pcall(function() return DataFunction:InvokeServer(BUILD.BlockAction, BUILD.BlockArg) end)
@@ -1520,6 +1648,8 @@ do
             if not (ok and result == true) then
                 parry.blocking = false
                 parry.holdUntil = 0
+                parry.stats.refused = parry.stats.refused + 1
+                parry.noBlockUntil = os.clock() + PARRY_REFUSED_BACKOFF
                 return
             end
             while os.clock() < parry.holdUntil do task.wait(0.03) end
@@ -1560,7 +1690,7 @@ do
         end
         local delay = Options.BL_ParryDelay.Value
         local hold = Options.BL_ParryHold.Value
-        if Toggles.BL_ParryHoldAnim.Value and length then hold = math.max(hold, math.min(length - delay, 1.5)) end
+        if Toggles.BL_ParryHoldAnim.Value and length then hold = math.max(hold, math.min(length + 0.15 - delay, PARRY_MAX_HOLD)) end
         logParry(string.format('PARRY %s %s (%dm) delay=%.2f hold=%.2f', model.Name, why, math.floor(distance), delay, hold))
         if delay <= 0 then
             requestBlock(hold)
@@ -1702,6 +1832,29 @@ do
     end)
     Toggles.BL_ParryLog:OnChanged(refreshWatch)
     Toggles.BL_ParryPlayers:OnChanged(refreshWatch)
+
+    -- ---------------- the server's own verdicts on my block ----------------
+    -- PerfectGuarded / BlockedAttack / ArmorBroken arrive on DataEvent with no arguments (recordings). ArmorBroken means the guard
+    -- is gone: the hold is cut so EndBlock goes out at once.
+    if DataEvent then
+        connect(DataEvent.OnClientEvent, function(kind)
+            if kind == 'PerfectGuarded' then
+                parry.stats.perfect = parry.stats.perfect + 1
+                logParry('GUARD perfect')
+            elseif kind == 'BlockedAttack' then
+                parry.stats.blocked = parry.stats.blocked + 1
+                logParry('GUARD blocked')
+            elseif kind == 'ArmorBroken' then
+                parry.stats.broken = parry.stats.broken + 1
+                parry.holdUntil = 0
+                logParry('GUARD broken: releasing the block')
+            end
+        end)
+    end
+    ParryGrp:AddButton({ Text = 'Show Parry Stats', Func = function()
+        local s = parry.stats
+        Library:Notify(string.format('Perfect guards %d, blocked hits %d, guard breaks %d, Block refused %d', s.perfect, s.blocked, s.broken, s.refused), 8)
+    end })
 
     -- ---------------- hits I take: log them and learn which animation caused them ----------------
     local function onDamaged(amount)
@@ -1862,7 +2015,8 @@ EspGrp:AddToggle('BL_EspClan', { Text = 'Show player clan', Default = true,
     Callback = function(state) if state then installHook() end end })
 task.defer(function() if Toggles.BL_EspClan.Value then installHook() end end)
 EspGrp:AddToggle('BL_EspVillage', { Text = 'Show village and rank', Default = true })
-EspGrp:AddToggle('BL_EspLife', { Text = 'Show player life force', Default = true })
+EspGrp:AddToggle('BL_EspBloodline', { Text = 'Show player bloodline', Default = true,
+    Tooltip = 'Read from the boolean attribute on the player character that is true (eight names seen in recordings). "?" = none of them is set yet.' })
 EspGrp:AddSlider('BL_EspDetail', { Text = 'Full Detail Within (studs)', Default = 150, Min = 20, Max = 1000, Rounding = 0 })
 EspGrp:AddSlider('BL_EspMaxHighlights', { Text = 'Highlight Nearest Players', Default = 8, Min = 1, Max = 30, Rounding = 0 })
 EspGrp:AddToggle('BL_EspStatus', { Text = 'NPC Status (stun, block, skill)', Default = true })
@@ -1925,16 +2079,12 @@ local function healthText(hum)
 end
 
 -- ---------------------------------------------------------------
---  Player clan and life force.
---  No dump entry says where this game keeps them, so each player is searched for a value or attribute whose name
---  matches Pure.fieldKind: the player, the character, and any ReplicatedStorage child named after the player.
---  The first match per field is cached and its path logged once; an unresolved field shows nothing, not a zero.
---  UNVERIFIED in game: the names. "ESP Probe" lists every value near the nearest player so the real names can be read.
+--  Player clan and bloodline. Both come from things the recordings showed: the clan from the game's own GetPlayerList answer
+--  (hook.playerList, keyed by UserId), the bloodline from the character attribute that is true (BUILD.Bloodlines). Nothing is
+--  guessed: a missing answer or attribute shows no clan, or "?" for the bloodline. Life force is not shown: other players'
+--  life force is not in any recording. "ESP Probe" lists every value and attribute near the nearest player.
 -- ---------------------------------------------------------------
-local PLAYER_SCAN_CAP = 500      -- instances examined per root per scan
 local PLAYER_LIST_MAX_AGE = 120   -- seconds a GetPlayerList answer stays usable
-local PLAYER_RESCAN = 10         -- seconds between searches for fields that are still unresolved
-local playerFields = setmetatable({}, { __mode = 'k' })   -- Player -> { clan, life, lifemax, scannedAt }
 
 local function fieldRoots(player)
     local roots = { player }
@@ -1943,65 +2093,6 @@ local function fieldRoots(player)
         if string.find(child.Name, player.Name, 1, true) then roots[#roots + 1] = child end
     end
     return roots
-end
-
-local function scanFields(player, found)
-    for _, root in ipairs(fieldRoots(player)) do
-        local okAttrs, attrs = pcall(function() return root:GetAttributes() end)
-        if okAttrs and type(attrs) == 'table' then
-            for name in pairs(attrs) do
-                local kind = Pure.fieldKind(name)
-                if kind and not found[kind] then found[kind] = { inst = root, attr = name } end
-            end
-        end
-        local examined = 0
-        for _, d in ipairs(root:GetDescendants()) do
-            examined = examined + 1
-            if examined > PLAYER_SCAN_CAP then break end
-            if d:IsA('ValueBase') then
-                local kind = Pure.fieldKind(d.Name)
-                if kind and not found[kind] then found[kind] = { inst = d } end
-            end
-        end
-    end
-end
-
-local function readField(ref)
-    if not (ref and ref.inst and ref.inst.Parent) then return nil end
-    local ok, value = pcall(function()
-        if ref.attr then return ref.inst:GetAttribute(ref.attr) end
-        return ref.inst.Value
-    end)
-    if ok then return value end
-    return nil
-end
-
--- Returns clan (string or nil), life (number or nil), lifeMax (number or nil).
-local function playerClanAndLife(player)
-    local entry = playerFields[player]
-    if not entry then entry = { scannedAt = -1000 } playerFields[player] = entry end
-    for _, kind in ipairs({ 'clan', 'life', 'lifemax' }) do
-        if entry[kind] and not entry[kind].inst.Parent then entry[kind] = nil end
-    end
-    local now = os.clock()
-    if (not entry.clan or not entry.life) and now - entry.scannedAt >= PLAYER_RESCAN then
-        entry.scannedAt = now
-        local found = {}
-        scanFields(player, found)
-        for kind, ref in pairs(found) do
-            if not entry[kind] then
-                entry[kind] = ref
-                print('[Bloodlines] ESP ' .. kind .. ' for ' .. player.Name .. ' found at ' .. ref.inst:GetFullName() .. (ref.attr and (' attribute ' .. ref.attr) or ''))
-            end
-        end
-    end
-    local clan = readField(entry.clan)
-    if clan ~= nil and type(clan) ~= 'string' then clan = tostring(clan) end
-    if clan == '' then clan = nil end
-    local life, lifeMax = readField(entry.life), readField(entry.lifemax)
-    if type(life) ~= 'number' then life = nil end
-    if type(lifeMax) ~= 'number' then lifeMax = nil end
-    return clan, life, lifeMax
 end
 
 -- Lists every attribute and value near the nearest other player, so the real clan and life force names can be read
@@ -2067,24 +2158,29 @@ local function collectMarkers(add)
             local hum = item.char:FindFirstChildOfClass('Humanoid')
             local near = (not smart) or item.distance <= Options.BL_EspDetail.Value
             local text = item.player.Name
-            local clan, life, lifeMax
             local entry
             if hook.playerList and os.clock() - (hook.playerListAt or -1e9) <= PLAYER_LIST_MAX_AGE then
                 entry = Pure.playerEntry(hook.playerList, item.player.UserId)
             end
-            if near and Toggles.BL_EspLife.Value then
-                local _
-                _, life, lifeMax = playerClanAndLife(item.player)
+            if Toggles.BL_EspClan.Value and DataFunction and (not hook.playerListAt or os.clock() - hook.playerListAt > 60)
+                and os.clock() - (hook.playerListAsked or -1e9) > 45 then
+                -- the game asks for this list itself every 10 to 45 s; if no answer has been seen for a minute, ask once the same way
+                hook.playerListAsked = os.clock()
+                task.spawn(function()
+                    if installHook() then pcall(function() return DataFunction:InvokeServer(BUILD.PlayerListAction) end) end
+                end)
             end
-            clan = entry and entry.clan
-            if not clan and near and Toggles.BL_EspClan.Value then clan = (playerClanAndLife(item.player)) end
+            local clan = entry and entry.clan
+            local bloodline
+            if Toggles.BL_EspBloodline.Value then
+                bloodline = Pure.bloodlineOf(function(name) return item.char:GetAttribute(name) end, BUILD.Bloodlines) or '?'
+            end
             if clan and Toggles.BL_EspClan.Value then text = text .. ' [' .. clan .. ']' end
+            if bloodline then text = text .. ' (' .. bloodline .. ')' end
             if near then
                 local line = Toggles.BL_EspVillage.Value and Pure.villageLine(entry)
                 if line then text = text .. '\n' .. line end
                 text = text .. healthText(hum)
-                local lifeText = Toggles.BL_EspLife.Value and Pure.formatLife(life, lifeMax)
-                if lifeText then text = text .. '\n' .. lifeText end
             end
             local color = 'BL_EspPlayersColor'
             if smart then
@@ -2668,34 +2764,89 @@ local function dialogNpcCFrame(name)
     return nil
 end
 
+-- One quest at a time, in the order of the list, paced like the game's own dialogue:
+--   nothing running  -> probe the listed quests in order (at most 3 per pass); the first "Start" one is travelled to (if an NPC is
+--                       given), waited on for QuestPaceSeconds, then GetQuestProgress + StartQuest, and becomes the current quest
+--   a quest running  -> only that one is probed; "Ongoing" waits, a "Finished..." answer is completed the way the game does and
+--                       the quest rests for QuestRepeatAfter seconds before it can be looked at again
+-- UNVERIFIED in game: that probing an unrelated quest from far away is accepted; that StartQuest needs no NPC dialogue first.
+local function probeQuest(name)
+    local ok, status, extra = pcall(function() return DataFunction:InvokeServer(BUILD.QuestProgressAction, name, BUILD.QuestProbeArg) end)
+    logQuest(string.format('%s probe -> ok=%s status=%s extra=%s', name, tostring(ok), tostring(status), tostring(extra)))
+    return ok, status
+end
+
 local function questPass(state)
     local list = Pure.parseQuestList(Options.BL_QuestNames.Value)
     if #list == 0 then
         if not state.warned then
             state.warned = true
-            Library:Notify('Auto Quest: no quest names set; type some or press Discover Quest Names')
+            Library:Notify('Auto Quest: no quest names set; type the quest names you want')
         end
         return
     end
+    state.rest = state.rest or {}
+    state.starts = state.starts or {}
+    local now = os.clock()
+
+    if state.current then
+        local ok, status = probeQuest(state.current)
+        if not ok then return end
+        if status == BUILD.QuestStatusOngoing then return end
+        if Pure.questFinished(status, BUILD.QuestFinishedPrefix) then
+            pcall(function() return DataFunction:InvokeServer(BUILD.QuestProgressAction, state.current) end)
+            logQuest(state.current .. ' finished (' .. tostring(status) .. ')')
+            state.rest[state.current] = now + BUILD.QuestRepeatAfter
+        else
+            logQuest(state.current .. ' is no longer Ongoing (' .. tostring(status) .. '); released')
+        end
+        state.current = nil
+        return
+    end
+
+    local probes = 0
     for _, entry in ipairs(list) do
-        if not Toggles.BL_AutoQuest.Value then return end
-        if entry.npc and rt.tryMove('quest') then
-            local cf = dialogNpcCFrame(entry.npc)
-            if cf then
-                travelTo('quest', cf + Vector3.new(0, 3, 0))
-                task.wait(0.8)
-            else
-                logQuest('no position known for NPC ' .. entry.npc)
+        if not Toggles.BL_AutoQuest.Value or probes >= 3 then return end
+        if (state.rest[entry.quest] or 0) <= now then
+            probes = probes + 1
+            local ok, status = probeQuest(entry.quest)
+            if ok and status == BUILD.QuestStatusStart then
+                if not Pure.startAllowed(state.starts, os.clock(), 3600, BUILD.QuestMaxStartsPerHour) then
+                    if not state.capped then
+                        state.capped = true
+                        Library:Notify('Auto Quest: start limit reached for this hour')
+                    end
+                    return
+                end
+                if entry.npc and rt.tryMove('quest') then
+                    local cf = dialogNpcCFrame(entry.npc)
+                    if cf then
+                        travelTo('quest', cf + Vector3.new(0, 3, 0))
+                    else
+                        logQuest('no position known for NPC ' .. entry.npc)
+                    end
+                    rt.releaseMove('quest')
+                end
+                task.wait(BUILD.QuestPaceSeconds)
+                if not Toggles.BL_AutoQuest.Value then return end
+                pcall(function() return DataFunction:InvokeServer(BUILD.QuestProgressAction, entry.quest) end)
+                local ok2, result = pcall(function() return DataFunction:InvokeServer(BUILD.QuestStartAction, entry.quest, BUILD.QuestStartArg) end)
+                logQuest(string.format('%s StartQuest -> ok=%s', entry.quest, tostring(ok2)))
+                state.starts[#state.starts + 1] = os.clock()
+                state.current = entry.quest
+                return
+            elseif ok and status == BUILD.QuestStatusOngoing then
+                state.current = entry.quest
+                logQuest(entry.quest .. ' already Ongoing; following it')
+                return
+            elseif ok and Pure.questFinished(status, BUILD.QuestFinishedPrefix) then
+                state.rest[entry.quest] = now + BUILD.QuestRepeatAfter
+            elseif ok then
+                logQuest(entry.quest .. ' answered ' .. tostring(status) .. '; resting 5 min')
+                state.rest[entry.quest] = now + 300
             end
-            rt.releaseMove('quest')
+            task.wait(BUILD.QuestPaceSeconds / 4)
         end
-        local ok, status, extra = pcall(function() return DataFunction:InvokeServer(BUILD.QuestProgressAction, entry.quest) end)
-        logQuest(string.format('%s -> ok=%s status=%s extra=%s', entry.quest, tostring(ok), tostring(status), tostring(extra)))
-        if ok and status == BUILD.QuestStatusStart then
-            local ok2, result = pcall(function() return DataFunction:InvokeServer(BUILD.QuestStartAction, entry.quest, BUILD.QuestStartArg) end)
-            logQuest(string.format('%s StartQuest -> ok=%s result=%s', entry.quest, tostring(ok2), tostring(result)))
-        end
-        task.wait(0.4)
     end
 end
 
@@ -2776,10 +2927,12 @@ local function discoverQuests()
         local ok, data = pcall(require, module)
         if ok and type(data) == 'table' then walk(data, module.Name, 0, {}) end
     end
-    if Options.BL_QuestNames.Value == '' and #order > 0 then Options.BL_QuestNames:SetValue(table.concat(order, ', ')) end
+    -- candidates are only listed (log file and notification); copying them into Quest names is left to you,
+    -- because Auto Quest follows that list and the candidates include names that are not quests.
     lines[#lines + 1] = 'candidates: ' .. table.concat(order, ', ')
+    print('[Bloodlines] quest candidates: ' .. table.concat(order, ', '))
     if type(writefile) ~= 'function' or type(makefolder) ~= 'function' then
-        Library:Notify('Found ' .. #order .. ' candidate names (writefile missing; see the field)')
+        Library:Notify('Found ' .. #order .. ' candidate names (writefile missing; they are only in the console)')
         return
     end
     local path = ensureFolder() .. '/BL_Quests_' .. tostring(os.time()) .. '.txt'
@@ -3110,6 +3263,47 @@ DiagGrp:AddButton({ Text = 'Save Movement Report', Func = function()
     local ok, err = pcall(writefile, path, table.concat(lines, '\n'))
     Library:Notify(ok and ('Saved ' .. path) or ('Write error: ' .. tostring(err)))
 end })
+-- Finds what the game's own client scripts do around BanMe / Offense so the 2E condition can be read, not guessed.
+DiagGrp:AddButton({ Text = 'Dump Anti-Cheat Code', Tooltip = 'Needs decompile(). Writes the code around BanMe / Offense to YazuDumper/BL_AntiCheat_<time>.txt. Paste that file back.',
+    Func = function()
+        if type(decompile) ~= 'function' then Library:Notify('This executor has no decompile()') return end
+        local roots = { LocalPlayer:FindFirstChildOfClass('PlayerGui'), LocalPlayer:FindFirstChild('PlayerScripts'), LocalPlayer.Character }
+        local out, scanned, found = {}, 0, 0
+        local SCRIPT_CAP, BLOCK_CAP, BYTES_CAP = 400, 12, 400000
+        local bytes = 0
+        for _, root in pairs(roots) do
+            for _, inst in ipairs(root:GetDescendants()) do
+                if scanned >= SCRIPT_CAP or bytes >= BYTES_CAP then break end
+                if inst:IsA('LocalScript') or inst:IsA('ModuleScript') then
+                    scanned = scanned + 1
+                    local ok, source = pcall(decompile, inst)
+                    if ok and type(source) == 'string' then
+                        local blocks = Pure.contextLines(source, { 'BanMe', 'Offense' }, 30, BLOCK_CAP)
+                        if #blocks > 0 then
+                            found = found + 1
+                            out[#out + 1] = '===== ' .. inst:GetFullName() .. ' (' .. inst.ClassName .. ') ====='
+                            for _, b in ipairs(blocks) do
+                                out[#out + 1] = '--- lines ' .. b.first .. '-' .. b.last
+                                out[#out + 1] = b.text
+                                bytes = bytes + #b.text
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        out[#out + 1] = ('scanned %d scripts, %d with matches'):format(scanned, found)
+        if found == 0 then Library:Notify('No BanMe / Offense text found in ' .. scanned .. ' scripts') end
+        if type(writefile) ~= 'function' or type(makefolder) ~= 'function' then
+            print(table.concat(out, '\n'))
+            Library:Notify('Printed to the console (writefile missing)')
+            return
+        end
+        pcall(function() if type(isfolder) ~= 'function' or not isfolder('YazuDumper') then makefolder('YazuDumper') end end)
+        local path = 'YazuDumper/BL_AntiCheat_' .. tostring(os.time()) .. '.txt'
+        local ok, err = pcall(writefile, path, table.concat(out, '\n'))
+        Library:Notify(ok and ('Saved ' .. path) or ('Write error: ' .. tostring(err)))
+    end })
 DiagGrp:AddButton({ Text = 'Turn Off Movement Toggles', Func = function()
     local on = enabledMovementToggles()
     for _, idx in ipairs(on) do Toggles[idx]:SetValue(false) end
