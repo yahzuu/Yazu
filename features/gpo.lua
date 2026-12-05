@@ -7376,9 +7376,13 @@ local function buildMovement(C)
                 local a0 = Guard.alerts
                 local ac0 = (C.character() and C.character():GetAttribute('AntiCheatTriggers')) or 0
                 -- log 104958d8: "Strike: +Y Axis too fast: 20 | 17 | Not Grounded" fired during the lift to 36 studs: upward speed has to stay under 17,\n                -- so the first lift only goes to 11 studs and every later climb is capped at 10 studs/s below\n                C.glideRaw({ x = point.x, y = math.min(point.y, floorY + 11), z = point.z }, alive, 14)
+                -- log 74b7533f: the 10 studs/s steps were under 1 stud per frame, and the flight mover ignores goals closer than 1 stud, so the
+                -- character stayed at 9 studs and trials 7 to 9 never reached 36 or 48. In flight a 1.5 stud step makes it fly up at its own
+                -- capped 16 studs/s; with the other movers the step is 10 studs/s.
                 local function climbLimited(cur, dt)
-                    local tgt = { x = point.x, y = math.min(point.y, cur.y + 10 * dt), z = point.z }
-                    return GPOSafe.step(cur, tgt, 40, dt)
+                    if cur.y >= point.y - 0.3 then return { x = point.x, y = point.y, z = point.z } end
+                    local stepUp = GPOMove.flightActive() and 1.5 or (10 * dt)
+                    return { x = point.x, y = math.min(point.y, cur.y + stepUp), z = point.z }
                 end
                 local t0, samples, aborted = os.clock(), {}, false
                 local sPre = stamNow()
