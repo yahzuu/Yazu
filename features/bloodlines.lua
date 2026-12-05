@@ -1661,6 +1661,8 @@ do
             state.pickedAt = now
         end
         state.target = target
+        rt.status.farm = target and string.format('%s (%d / %d HP)', target.name, math.floor(target.hum.Health), math.floor(target.hum.MaxHealth))
+            or 'no target loaded'
         if not target then
             if kind == 'npc' then return fallbackTravel(state, owner) end
             notifyOnce(state, 'Auto Target: no eligible player loaded')
@@ -3298,7 +3300,10 @@ Toggles.BL_AutoQuest:OnChanged(assistChanged)
 Toggles.BL_QuestAssist:OnChanged(assistChanged)
 
 local questLog = {}
+local progressLabel = AutoGrp:AddLabel('Progress: idle', true)
+rt.status = { quest = 'idle', farm = 'idle' }
 local function logQuest(text)
+    rt.status.quest = text
     questLog[#questLog + 1] = string.format('%.3f %s', os.clock(), text)
     if #questLog > 2000 then table.remove(questLog, 1) end
 end
@@ -3592,6 +3597,24 @@ AutoGrp:AddToggle('BL_AutoProgress', { Text = 'Auto Progression (grind loop)', D
             if toggle and toggle.Value ~= state then toggle:SetValue(state) end
         end
     end })
+
+-- Shows what the progression loop is doing, so "it does nothing" can be told apart from "it is waiting for X".
+do
+    local acc = 0
+    connect(RunService.Heartbeat, function(dt)
+        acc = acc + dt
+        if acc < 1 then return end
+        acc = 0
+        local on = {}
+        for _, idx in ipairs(PROGRESSION_TOGGLES) do
+            if Toggles[idx] and Toggles[idx].Value then on[#on + 1] = (string.gsub(idx, '^BL_', '')) end
+        end
+        local reason = rt.safety.active and 'paused by Auto Safety (low HP / danger)' or (rt.mover and ('moving: ' .. rt.mover) or 'free')
+        local text = 'On: ' .. (#on > 0 and table.concat(on, ', ') or 'nothing') .. '\nQuest: ' .. tostring(rt.status.quest)
+            .. '\nFarm: ' .. tostring(rt.status.farm) .. '\nState: ' .. reason
+        pcall(function() progressLabel:SetText(text) end)
+    end)
+end
 
 -- ================================================================
 --  FIND SMALL SERVER
