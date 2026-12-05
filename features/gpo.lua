@@ -7375,7 +7375,11 @@ local function buildMovement(C)
                 Guard.cap, Guard.capUntil, Guard.scale = nil, 0, 1
                 local a0 = Guard.alerts
                 local ac0 = (C.character() and C.character():GetAttribute('AntiCheatTriggers')) or 0
-                C.glideRaw(point, alive, 14)
+                -- log 104958d8: "Strike: +Y Axis too fast: 20 | 17 | Not Grounded" fired during the lift to 36 studs: upward speed has to stay under 17,\n                -- so the first lift only goes to 11 studs and every later climb is capped at 10 studs/s below\n                C.glideRaw({ x = point.x, y = math.min(point.y, floorY + 11), z = point.z }, alive, 14)
+                local function climbLimited(cur, dt)
+                    local tgt = { x = point.x, y = math.min(point.y, cur.y + 10 * dt), z = point.z }
+                    return GPOSafe.step(cur, tgt, 40, dt)
+                end
                 local t0, samples, aborted = os.clock(), {}, false
                 local sPre = stamNow()
                 C.log(string.format('cyborg trial "%s" start: %s', name, flightFlags()))
@@ -7387,7 +7391,7 @@ local function buildMovement(C)
                         local hrp = C.root()
                         if not hrp then break end
                         local dt = C.RunService.Heartbeat:Wait()
-                        C.placeAt(GPOSafe.step(C.toPos(hrp.Position), point, 40, dt), nil)
+                        C.placeAt(climbLimited(C.toPos(hrp.Position), dt), nil)
                     end
                     C.log(string.format('  flight %s after %.1f s of waiting: %s', GPOMove.flightActive() and 'is on' or 'did NOT start', os.clock() - w0, flightFlags()))
                     if not GPOMove.flightActive() then results[#results + 1] = { name = name .. ' (flight never started)', notes = 0 } return nil end
@@ -7399,7 +7403,7 @@ local function buildMovement(C)
                     local hrp = C.root()
                     if not hrp then break end
                     local dt = C.RunService.Heartbeat:Wait()
-                    if not C.placeAt(GPOSafe.step(C.toPos(hrp.Position), point, 40, dt), nil) then break end
+                    if not C.placeAt(climbLimited(C.toPos(hrp.Position), dt), nil) then break end
                     local el = os.clock() - t0
                     if onTick then pcall(onTick, el) end
                     if el >= nextSample then
