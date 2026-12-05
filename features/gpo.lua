@@ -7323,29 +7323,28 @@ local function buildMovement(C)
     -- 0.5 s and counts server notes. NOTHING here is known to work: the log lines "cyborg trial" are the result.
     local cybBusy = false
     local function stamNow() local v = GPOMove.stamina() return v end
-    local function snapshotInstances()
-        local set = {}
-        local char = C.character()
-        for _, root in ipairs({ char, game:GetService('ReplicatedStorage') }) do
-            if root then
-                local ok, list = pcall(function() return root:GetDescendants() end)
-                for _, d in ipairs(ok and list or {}) do set[d] = true end
-            end
+    -- Log 10fc... 71442114 and the recording gpo_1796433687: the flight costs 55 stamina once (395 -> 340) and then nothing per second (flat for
+    -- 80 s), but the server adds a BoolValue "SuppressPassiveStaminaRegen" and the attribute flyMode = "Cyborg" to the character, so nothing
+    -- regenerates and skills answer "Cant use this skill while flying with Cyborg". The server flight object is the RemoteFunction
+    -- ReplicatedStorage["<player>|ServerScriptService.Skills.Skills.SkillContainer.Cyborg.Cyborg Flight"] (attribute skillRemote), which the game's
+    -- client closes at the end of a flight with :InvokeServer(). Calling Skill("Cyborg Flight") again answers "Cant use 2 flight skills!" and costs
+    -- another 55 stamina, so the trials no longer do that.
+    local function findFlightRemote()
+        local RSx = game:GetService('ReplicatedStorage')
+        for _, d in ipairs(RSx:GetChildren()) do
+            if d:IsA('RemoteFunction') and d.Name:find('Cyborg Flight', 1, true) and d.Name:find(C.LocalPlayer.Name, 1, true) then return d end
         end
-        return set
+        for _, d in ipairs(RSx:GetChildren()) do
+            if d:IsA('RemoteFunction') and d.Name:find('Cyborg Flight', 1, true) then return d end
+        end
+        return nil
     end
-    local function newFlightObjects(before)
-        local out = {}
-        local char = C.character()
-        for _, root in ipairs({ char, game:GetService('ReplicatedStorage') }) do
-            if root then
-                local ok, list = pcall(function() return root:GetDescendants() end)
-                for _, d in ipairs(ok and list or {}) do
-                    if not before[d] and (d:IsA('RemoteFunction') or d:IsA('BindableFunction') or d:IsA('ObjectValue') or d:IsA('RemoteEvent')) then out[#out + 1] = d end
-                end
-            end
-        end
-        return out
+    local function flightFlags()
+        local ch = C.character()
+        if not ch then return 'no character' end
+        return string.format('flyMode=%s suppressRegen=%s geppoBV=%s platformStand=%s', tostring(ch:GetAttribute('flyMode')),
+            tostring(ch:FindFirstChild('SuppressPassiveStaminaRegen') ~= nil), tostring(GPOMove.flightActive()),
+            tostring(C.humanoid() and C.humanoid().PlatformStand))
     end
     local function runCyborgTrials()
         if cybBusy or hoverBusy or trialBusy then return C.notify('A trial is already running.') end
@@ -7362,10 +7361,17 @@ local function buildMovement(C)
             C.notify('Cyborg trials started: stand in open space. Panic stop cancels; a trial aborts at 2 server notes.')
             if Toggles.GPOAdaptiveCap then Toggles.GPOAdaptiveCap:SetValue(false) end
             local results = {}
-            local function hold(name, modeName, fire, seconds, onTick)
+            local function closeServerFlight(why)
+                local rf = findFlightRemote()
+                if not rf then C.log('  ' .. why .. ': no Cyborg Flight RemoteFunction in ReplicatedStorage') return false end
+                local ok, err = pcall(function() return rf:InvokeServer() end)
+                C.log(string.format('  %s: closed %s ok=%s%s | after: %s', why, rf.Name, tostring(ok), ok and '' or (' ' .. tostring(err)), flightFlags()))
+                return ok
+            end
+            local function hold(name, seconds, onTick, modeName)
                 local point = { x = origin.x, y = floorY + 11, z = origin.z }
-                Options.GPOMoveMode:SetValue(modeName)
-                Toggles.GPOFireSkill:SetValue(fire)
+                Options.GPOMoveMode:SetValue(modeName or 'Cyborg Flight')
+                Toggles.GPOFireSkill:SetValue(false)
                 Guard.cap, Guard.capUntil, Guard.scale = nil, 0, 1
                 local a0 = Guard.alerts
                 local ac0 = (C.character() and C.character():GetAttribute('AntiCheatTriggers')) or 0
@@ -7373,6 +7379,7 @@ local function buildMovement(C)
                 local t0, samples, aborted = os.clock(), {}, false
                 local s0 = stamNow()
                 local nextSample = 0
+                C.log(string.format('cyborg trial "%s" start: %s', name, flightFlags()))
                 while alive() and os.clock() - t0 < seconds do
                     local hrp = C.root()
                     if not hrp then break end
@@ -7390,82 +7397,64 @@ local function buildMovement(C)
                 local el = math.max(os.clock() - t0, 0.1)
                 local ac1 = (C.character() and C.character():GetAttribute('AntiCheatTriggers')) or 0
                 local rate = (s0 and s1) and (s1 - s0) / el or nil
-                C.log(string.format('cyborg trial "%s": stamina %s -> %s over %.1f s (%s/s), notes %d, AntiCheatTriggers %s -> %s, geppo BodyVelocity %s%s',
+                C.log(string.format('cyborg trial "%s": stamina %s -> %s over %.1f s (%s/s), notes %d, AntiCheatTriggers %s -> %s | end: %s%s',
                     name, tostring(s0 and math.floor(s0)), tostring(s1 and math.floor(s1)), el, rate and string.format('%+.1f', rate) or '?',
-                    Guard.alerts - a0, tostring(ac0), tostring(ac1), tostring(GPOMove.flightActive()), aborted and ' (ABORTED)' or ''))
+                    Guard.alerts - a0, tostring(ac0), tostring(ac1), flightFlags(), aborted and ' (ABORTED)' or ''))
                 C.log('  samples ' .. table.concat(samples, ' '))
                 results[#results + 1] = { name = name, rate = rate, notes = Guard.alerts - a0 }
                 return rate
             end
-            local function rest(sec)
+            -- end any flight and land before the next trial: close the server object, switch to the Velocity mover and wait for the BodyVelocity to go
+            local function land()
+                closeServerFlight('landing')
                 Options.GPOMoveMode:SetValue('Velocity')
                 local t0 = os.clock()
-                while alive() and os.clock() - t0 < sec do task.wait(0.5) end
+                while alive() and os.clock() - t0 < 12 do
+                    local ch = C.character()
+                    local grounded = ch and (C.humanoid() and C.humanoid().FloorMaterial ~= Enum.Material.Air)
+                    if not GPOMove.flightActive() and grounded then break end
+                    task.wait(0.5)
+                end
+                C.log('  landed: ' .. flightFlags())
+                local t1 = os.clock()
+                while alive() and os.clock() - t1 < 6 do task.wait(0.5) end -- the flight cooldown and stamina settle
             end
-            -- 0: reference, no flight at all (the Velocity mover holds the point; stamina regen is whatever the game gives)
-            hold('0 no flight (Velocity hover, reference)', 'Velocity', false, 8)
-            rest(4)
-            -- 1: the game's own flight, as the Cyborg Flight mover uses it
-            if alive() then hold('1 game flight (baseline drain)', 'Cyborg Flight', false, 10) rest(8) end
-            -- 2: the game's flight, then close the server flight object after 2 s while the client loop keeps going
-            if alive() then
-                local before, closed = nil, false
-                hold('2 game flight, server object closed at 2 s', 'Cyborg Flight', false, 10, function(el)
-                    if not before and el < 0.3 then before = snapshotInstances() end
-                    if el >= 2 and not closed and GPOMove.flightActive() and before then
-                        closed = true
-                        local objs = newFlightObjects(before)
-                        for _, o in ipairs(objs) do
-                            C.log(string.format('  new after flight start: %s %s attrs waitUntilFinished=%s', o.ClassName, o:GetFullName(), tostring(o:GetAttribute('waitUntilFinished'))))
-                        end
-                        for _, o in ipairs(objs) do
-                            if o:IsA('RemoteFunction') then
-                                task.spawn(function() local ok, err = pcall(function() return o:InvokeServer() end) C.log('  closed the server flight object: ok=' .. tostring(ok) .. (ok and '' or (' ' .. tostring(err)))) end)
-                                break
-                            end
-                        end
-                        if #objs == 0 then C.log('  no new RemoteFunction appeared after the flight started: nothing to close') end
-                    end
-                end)
-                rest(8)
-            end
-            -- 3: the server flight is opened and closed at once, we fly with our own geppo-like BodyVelocity (Body velocity mover)
+            if alive() then hold('0 no flight reference (Velocity hover)', 8, nil, 'Velocity') end
+            land()
+            if alive() then hold('1 game flight, nothing else', 10, nil) land() end
             if alive() then
                 local done = false
-                hold('3 server flight opened and closed at once, own BodyVelocity', 'Body velocity', true, 10, function(el)
-                    if not done and el >= 2.5 then
+                hold('2 game flight, server flight closed at 2 s (client loop keeps flying)', 10, function(el)
+                    if not done and el >= 2 and GPOMove.flightActive() then done = true closeServerFlight('trial 2') end
+                end)
+                land()
+            end
+            if alive() then
+                local done = false
+                hold('3 game flight, SuppressPassiveStaminaRegen destroyed on the client at 2 s', 10, function(el)
+                    if not done and el >= 2 and GPOMove.flightActive() then
                         done = true
-                        task.spawn(function()
-                            local ev = game:GetService('ReplicatedStorage'):FindFirstChild('Events')
-                            local sk = ev and ev:FindFirstChild('Skill')
-                            if not sk then C.log('  Events.Skill not found') return end
-                            local ok, obj = pcall(function() return sk:InvokeServer('Cyborg Flight') end)
-                            C.log(string.format('  Skill("Cyborg Flight") -> ok=%s %s', tostring(ok), typeof(obj) == 'Instance' and (obj.ClassName .. ' ' .. obj:GetFullName()) or tostring(obj)))
-                            if ok and typeof(obj) == 'Instance' and obj:IsA('RemoteFunction') then
-                                local ok2, err2 = pcall(function() return obj:InvokeServer() end)
-                                C.log('  closed it again: ok=' .. tostring(ok2) .. (ok2 and '' or (' ' .. tostring(err2))))
-                            end
-                        end)
+                        local ch = C.character()
+                        local bv = ch and ch:FindFirstChild('SuppressPassiveStaminaRegen')
+                        C.log('  trial 3: ' .. (bv and 'destroying the BoolValue on the client' or 'no SuppressPassiveStaminaRegen present'))
+                        if bv then pcall(function() bv:Destroy() end) end
                     end
                 end)
-                rest(8)
+                land()
             end
             Options.GPOMoveMode:SetValue(saved.mode)
             Toggles.GPOFireSkill:SetValue(saved.fire)
             if Toggles.GPOAdaptiveCap then Toggles.GPOAdaptiveCap:SetValue(saved.cap ~= false) end
             Guard.cap, Guard.capUntil = nil, 0
             cybBusy = false
-            local base
-            for _, r in ipairs(results) do if r.name:sub(1, 1) == '0' then base = r.rate end end
             for _, r in ipairs(results) do
-                C.log(string.format('cyborg trial summary: %-62s %s/s, notes %d%s', r.name, r.rate and string.format('%+.1f', r.rate) or '?', r.notes,
-                    (base and r.rate and r.name:sub(1, 1) ~= '0' and r.rate > 0) and '   <- stamina went UP while flying' or ''))
+                C.log(string.format('cyborg trial summary: %-76s %s/s, notes %d', r.name, r.rate and string.format('%+.1f', r.rate) or '?', r.notes))
             end
             C.notify('Cyborg trials done. Send me the log: lines starting with "cyborg trial".')
         end)
     end
     G:AddButton({ Text = 'Run Cyborg flight stamina trials', Func = runCyborgTrials,
-        Tooltip = 'Hovers 11 studs over the floor in 4 variants (no flight, game flight, game flight with the server object closed, own BodyVelocity with the server flight closed), logs stamina every 0.5 s and server notes. Results are in the log as "cyborg trial".' })
+        Tooltip = 'Hovers 11 studs over the floor: no flight, game flight, game flight with the server flight closed, game flight with SuppressPassiveStaminaRegen removed on the client. Logs stamina every 0.5 s, flyMode and server notes. Results are in the log as "cyborg trial".' })
     G:AddButton({ Text = 'Run hover trial (holds heights 12-40)', Func = runHoverTrial,
         Tooltip = 'Holds a point in the air for 10 s per mover and height, counts server notes, aborts at 2 notes, then applies the mover with the highest clean height and sets the hover cap to it. Stand in open space.' })
 
