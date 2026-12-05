@@ -31,7 +31,7 @@ end
 function Pure.resourceText(label, current, maximum)
     if not (type(current) == 'number' and Pure.isFinite(current)) then return nil end
     if type(maximum) == 'number' and Pure.isFinite(maximum) and maximum > 0 then
-        return string.format('%s %d/%d', label, math.floor(current + 0.5), math.floor(maximum + 0.5))
+        return string.format('%s %d / %d', label, math.floor(current + 0.5), math.floor(maximum + 0.5))
     end
     return string.format('%s %d', label, math.floor(current + 0.5))
 end
@@ -2502,6 +2502,11 @@ for _, cat in ipairs(ESP_CATEGORIES) do
     EspGrp:AddToggle(cat.toggle, { Text = cat.label, Default = false })
     EspGrp:AddLabel(cat.label .. ' Color'):AddColorPicker(cat.color, { Default = cat.default })
 end
+local function spacer(group, title)
+    pcall(function() group:AddDivider() end)
+    if title then group:AddLabel(title) end
+end
+spacer(EspGrp, 'Player labels')
 EspGrp:AddToggle('BL_EspSmart', { Text = 'Smart player ESP', Default = true,
     Tooltip = 'Players: full detail only when near, highlights only on the nearest few, friends green, hurt players orange.' })
 EspGrp:AddToggle('BL_EspClan', { Text = 'Show player clan', Default = true,
@@ -2515,8 +2520,10 @@ EspGrp:AddToggle('BL_EspBlood', { Text = 'Show blood', Default = true,
     Tooltip = 'Players\' Backpack.blood value (0 on the probed player). UNVERIFIED: that this is the blood bar the notes describe.' })
 EspGrp:AddToggle('BL_EspBloodline', { Text = 'Show player bloodline', Default = true,
     Tooltip = 'Read from the boolean attribute on the player character that is true (eight names seen in recordings). "?" = none of them is set yet.' })
+spacer(EspGrp, 'Detail and distance')
 EspGrp:AddSlider('BL_EspDetail', { Text = 'Full Detail Within (studs)', Default = 150, Min = 20, Max = 1000, Rounding = 0 })
 EspGrp:AddSlider('BL_EspMaxHighlights', { Text = 'Highlight Nearest Players', Default = 8, Min = 1, Max = 30, Rounding = 0 })
+spacer(EspGrp, 'NPC labels')
 EspGrp:AddToggle('BL_EspStatus', { Text = 'NPC Status (stun, block, skill)', Default = true })
 EspGrp:AddSlider('BL_EspDistance', { Text = 'Max Distance', Default = 1000, Min = 100, Max = 5000, Rounding = 0 })
 
@@ -2571,9 +2578,10 @@ local function npcStatusText(model)
     return '\n[' .. table.concat(parts, ', ') .. ']'
 end
 
-local function healthText(hum)
-    if not hum then return '' end
-    return string.format('  %d/%d', math.floor(hum.Health), math.floor(hum.MaxHealth))
+-- One line each: 'HP 900/1000'. Callers put it on its own line.
+local function healthLine(hum)
+    if not hum then return nil end
+    return string.format('HP %d / %d', math.floor(hum.Health), math.floor(hum.MaxHealth))
 end
 
 -- ---------------------------------------------------------------
@@ -2673,26 +2681,28 @@ local function collectMarkers(add)
             if Toggles.BL_EspBloodline.Value then
                 bloodline = Pure.bloodlineFromAttrs(item.char:GetAttributes(), BUILD.Bloodlines, BUILD.NonBloodlineFlags) or '?'
             end
-            if clan and Toggles.BL_EspClan.Value then text = text .. ' [' .. clan .. ']' end
-            if bloodline then text = text .. ' (' .. bloodline .. ')' end
+            -- one fact per line: name and clan / bloodline / village / health / chakra and blood
+            if clan and Toggles.BL_EspClan.Value then text = text .. '  [' .. clan .. ']' end
+            if bloodline then text = text .. '\nBloodline: ' .. bloodline end
             if near then
                 local line = Toggles.BL_EspVillage.Value and Pure.villageLine(entry)
                 if line then text = text .. '\n' .. line end
-                text = text .. healthText(hum)
+                local hpText = healthLine(hum)
+                if hpText then text = text .. '\n' .. hpText end
                 local pack = item.player:FindFirstChild('Backpack')
                 local function packNumber(name)
                     local value = pack and pack:FindFirstChild(name)
                     if value and value:IsA('ValueBase') and type(value.Value) == 'number' then return value.Value end
                     return nil
                 end
+                local resources = {}
                 if Toggles.BL_EspChakraBar.Value then
-                    local chakraText = Pure.resourceText('Chakra', packNumber('chakra'), packNumber('maxChakra'))
-                    if chakraText then text = text .. ' | ' .. chakraText end
+                    resources[#resources + 1] = Pure.resourceText('Chakra', packNumber('chakra'), packNumber('maxChakra'))
                 end
                 if Toggles.BL_EspBlood.Value then
-                    local bloodText = Pure.resourceText('Blood', packNumber('blood'), nil)
-                    if bloodText then text = text .. ' | ' .. bloodText end
+                    resources[#resources + 1] = Pure.resourceText('Blood', packNumber('blood'), nil)
                 end
+                if #resources > 0 then text = text .. '\n' .. table.concat(resources, '    ') end
             end
             local color = 'BL_EspPlayersColor'
             if smart then
@@ -2709,7 +2719,9 @@ local function collectMarkers(add)
             if not ((combat and Toggles.BL_EspCombat.Value) or (kind == BUILD.NPCDialog and Toggles.BL_EspDialog.Value)) then return end
             local root = model:FindFirstChild('HumanoidRootPart')
             if not root then return end
-            local text = model.Name .. healthText(model:FindFirstChildOfClass('Humanoid'))
+            local text = model.Name
+            local npcHp = healthLine(model:FindFirstChildOfClass('Humanoid'))
+            if npcHp then text = text .. '\n' .. npcHp end
             if combat and Toggles.BL_EspStatus.Value then text = text .. npcStatusText(model) end
             add(model, root, combat and model or nil, text, combat and 'BL_EspCombatColor' or 'BL_EspDialogColor')
         end)
@@ -2781,13 +2793,15 @@ do
         local billboard = Instance.new('BillboardGui')
         billboard.Adornee = adornee
         billboard.AlwaysOnTop = true
-        billboard.Size = UDim2.new(0, 220, 0, 56)
+        billboard.Size = UDim2.new(0, 260, 0, 60)
         billboard.StudsOffset = Vector3.new(0, 3, 0)
         billboard.Parent = folder
         local label = Instance.new('TextLabel')
         label.BackgroundTransparency = 1
         label.Size = UDim2.new(1, 0, 1, 0)
-        label.TextSize = 14
+        label.TextSize = 15
+        label.LineHeight = 1.2
+        label.TextWrapped = false
         label.TextStrokeTransparency = 0.5
         label.Parent = billboard
         entries[key] = { highlight = highlight, billboard = billboard, label = label, adornee = adornee }
@@ -2817,7 +2831,12 @@ do
                     e.highlight.Enabled = highlightOn ~= false
                 end
                 e.label.TextColor3 = color
-                e.label.Text = text .. '\n' .. math.floor(distance) .. 'm'
+                local full = text .. '\n' .. math.floor(distance) .. ' studs'
+                e.label.Text = full
+                -- taller labels grow around their centre, so give them room and lift them by the same amount
+                local lines = select(2, string.gsub(full, '\n', '\n')) + 1
+                e.billboard.Size = UDim2.new(0, 260, 0, lines * 19 + 8)
+                e.billboard.StudsOffset = Vector3.new(0, 2.5 + lines * 0.55, 0)
             end)
         end
         for key in pairs(entries) do
