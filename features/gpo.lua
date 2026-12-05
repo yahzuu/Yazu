@@ -7482,6 +7482,32 @@ local function buildMovement(C)
                 end, nil, 24, 1)
                 land()
             end
+            -- 7 to 9 (log de204461: 24 studs drew no note with the flight on or off, and 33 to 34 studs drew notes in older logs, so 24 says nothing):
+            -- 36 and 48 studs with the game flight on, then 36 studs with the server flight closed, each aborting at the first note. The closed run
+            -- only happens when 36 with the flight on was clean, because a note there would already show the flight state is no shield.
+            if alive() then
+                local before = #results
+                hold('7 game flight left on, 36 studs (aborts at the first note)', 8, nil, nil, 36, 1)
+                local clean36 = results[#results] and results[#results].notes == 0 and #results > before and not results[#results].name:find('never started', 1, true)
+                land()
+                if clean36 and alive() then
+                    hold('8 game flight left on, 48 studs (aborts at the first note)', 8, nil, nil, 48, 1)
+                    land()
+                end
+                if clean36 and alive() then
+                    local done = false
+                    hold('9 server flight closed, own mover at 36 studs (aborts at the first note)', 8, function(el)
+                        if not done and el >= 1.5 then
+                            done = true
+                            closeServerFlight('trial 9')
+                            Options.GPOMoveMode:SetValue('Velocity')
+                        end
+                    end, nil, 36, 1)
+                    land()
+                elseif not clean36 then
+                    C.log('cyborg trial: a note at 36 studs with the game flight on, so the flight state is no shield there; trial 9 skipped')
+                end
+            end
             Options.GPOMoveMode:SetValue(saved.mode)
             Toggles.GPOFireSkill:SetValue(saved.fire)
             if Toggles.GPOAdaptiveCap then Toggles.GPOAdaptiveCap:SetValue(saved.cap ~= false) end
