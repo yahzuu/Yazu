@@ -644,6 +644,13 @@ return function(State, Tabs, Services, Library)
         snap.me.playerValues = valuesUnder(LocalPlayer, CFG.VALUE_CAP)
         snap.me.charValues = char and valuesUnder(char, CFG.VALUE_CAP) or nil
         snap.me.folders = folderNamesFor(LocalPlayer)
+        -- which of this script's own toggles are on: a ban or kick can then be tied to what was running
+        local on = {}
+        for id, t in pairs(Toggles) do
+            if type(t) == 'table' and t.Value == true and string.sub(id, 1, 3) ~= 'BLR' then on[#on + 1] = id end
+        end
+        table.sort(on)
+        snap.me.scriptToggles = on
         if full then
             for _, folder in ipairs(ReplicatedStorage:GetChildren()) do
                 if string.find(folder.Name, LocalPlayer.Name, 1, true) then
