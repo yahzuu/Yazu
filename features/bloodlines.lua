@@ -307,6 +307,78 @@ function Pure.worldPick(cands, victim, profiles, tol, window, reach)
     return nil, 'none'
 end
 
+-- The Block call sets PBCooldown for about 0.62 s (recordings); a hit that lands inside it is a perfect guard, a later one a regular
+-- block. `age` = seconds from the block start to the impact. No block start seen = 'unknown' (never guessed).
+function Pure.worldClassifyBlock(age, window)
+    if type(age) ~= 'number' or not Pure.isFinite(age) or age < 0 then return 'unknown' end
+    if age <= window then return 'perfect' end
+    return 'regular'
+end
+
+function Pure.knowledgeNew()
+    return { byAnim = {}, kinds = {}, windows = {}, blockStarts = 0, impacts = 0 }
+end
+
+function Pure.knowledgeTally(k, id, kind, age)
+    k.kinds[kind] = (k.kinds[kind] or 0) + 1
+    k.impacts = k.impacts + 1
+    if not id then return end
+    local a = k.byAnim[id]
+    if not a then a = { n = 0, ages = {}, kinds = {} } k.byAnim[id] = a end
+    a.n = a.n + 1
+    a.kinds[kind] = (a.kinds[kind] or 0) + 1
+    if type(age) == 'number' and Pure.isFinite(age) and age >= 0 then
+        a.ages[#a.ages + 1] = age
+        while #a.ages > 30 do table.remove(a.ages, 1) end
+    end
+end
+
+function Pure.knowledgeWindow(k, duration)
+    if type(duration) ~= 'number' or not Pure.isFinite(duration) or duration <= 0 or duration > 10 then return false end
+    k.windows[#k.windows + 1] = duration
+    while #k.windows > 200 do table.remove(k.windows, 1) end
+    return true
+end
+
+Pure.KIND_ORDER = { 'unblocked', 'regular', 'perfect', 'break', 'unknown' }
+function Pure.knowledgeSummary(k, window)
+    local out = {}
+    local function add(s) out[#out + 1] = s end
+    add('Parry knowledge (kinds are INFERRED from PBCooldown timing and broadcast events, not read from the server)')
+    add(string.format('perfect window used: %.2fs; block starts seen: %d; impacts logged: %d', window, k.blockStarts, k.impacts))
+    local parts = {}
+    for _, kind in ipairs(Pure.KIND_ORDER) do parts[#parts + 1] = kind .. '=' .. tostring(k.kinds[kind] or 0) end
+    add('totals: ' .. table.concat(parts, ' '))
+    if #k.windows > 0 then
+        local sorted = {}
+        for i, v in ipairs(k.windows) do sorted[i] = v end
+        table.sort(sorted)
+        add(string.format('PBCooldown length over %d blocks: min %.3f median %.3f max %.3f', #sorted, sorted[1], Pure.median(sorted), sorted[#sorted]))
+    else
+        add('PBCooldown length: no completed blocks seen')
+    end
+    local ids = {}
+    for id in pairs(k.byAnim) do ids[#ids + 1] = id end
+    table.sort(ids, function(x, y)
+        if k.byAnim[x].n ~= k.byAnim[y].n then return k.byAnim[x].n > k.byAnim[y].n end
+        return x < y
+    end)
+    for _, id in ipairs(ids) do
+        local a = k.byAnim[id]
+        local kp = {}
+        for _, kind in ipairs(Pure.KIND_ORDER) do if a.kinds[kind] then kp[#kp + 1] = kind .. '=' .. a.kinds[kind] end end
+        local timing = 'no timing'
+        if #a.ages > 0 then
+            local sorted = {}
+            for i, v in ipairs(a.ages) do sorted[i] = v end
+            table.sort(sorted)
+            timing = string.format('impact %.2fs after start (min %.2f max %.2f)', Pure.median(sorted), sorted[1], sorted[#sorted])
+        end
+        add(string.format('anim %s: %d impacts, %s, %s', id, a.n, table.concat(kp, ' '), timing))
+    end
+    return table.concat(out, '\n')
+end
+
 -- Accepts a decoded profile from the saved file; returns a clean profile or nil.
 function Pure.parrySanitize(data, minLead, maxLead)
     if type(data) ~= 'table' or type(data.s) ~= 'table' then return nil end
@@ -1803,6 +1875,10 @@ FarmGrp:AddSlider('BL_HoverHeight', { Text = 'Hover Height Above Target (studs)'
     Tooltip = 'What you asked for. The game bans (2E) when nothing is within 9 studs below you for 5 s, so the follower measures the ground under the hover spot every frame and lowers it until the ground is within 7.5 studs. Directly above a mob counts as ground.' })
 FarmGrp:AddToggle('BL_HoverAim', { Text = 'Hover: aim at the target (pitch down too)', Default = true,
     Tooltip = 'Faces the target\'s body, not just its direction on the ground. Off = turns left/right only.' })
+FarmGrp:AddToggle('BL_IdleHigh', { Text = 'Float high when not attacking', Default = true,
+    Tooltip = 'While Auto Farm / Auto Target is on and there is no target to hit (between mobs, waiting, nothing loaded), you are lifted this high above the ground. You come down to the stand spot only when a target is picked, and swings are only sent from inside the attack reach. Turning Auto Farm off lowers you to the ground first. The game\'s airborne check (Offense 2E) is dropped on the way out by Block BanMe Reports, which this switches on; whether the server also checks height is UNVERIFIED.' })
+FarmGrp:AddSlider('BL_IdleHeight', { Text = 'Idle float height above ground (studs)', Default = 120, Min = 20, Max = 400, Rounding = 0 })
+FarmGrp:AddSlider('BL_IdleEngageRange', { Text = 'Swing only within (studs) while floating', Default = 30, Min = 8, Max = 80, Rounding = 0 })
 FarmGrp:AddSlider('BL_HoverOffset', { Text = 'Hover Horizontal Offset (studs)', Default = 2, Min = 0, Max = 10, Rounding = 1 })
 FarmGrp:AddSlider('BL_OrbitSpeed', { Text = 'Orbit Speed (deg/s)', Default = 180, Min = 30, Max = 720, Rounding = 0 })
 FarmGrp:AddDropdown('BL_TargetPriority', { Text = 'Target Priority', Default = 'Nearest', Values = { 'Nearest', 'Lowest Health' } })
@@ -1844,6 +1920,7 @@ TargetGrp:AddSlider('BL_GripPlayerHP', { Text = 'Player Counts As Knocked Below 
 
 do
     local combatRun = { npc = 0, player = 0 }
+    rt.combatStates = rt.combatStates or {}
     local attackRun, gripRun = 0, 0
 
     local function swingAllowed()
@@ -1937,6 +2014,13 @@ do
         return true
     end
 
+    -- While floating high, a swing is only sent once the descent has brought me within reach of the target.
+    local function inSwingReach(tp)
+        if not Toggles.BL_IdleHigh.Value then return true end
+        local _, _, root = getCharacter()
+        return root ~= nil and (tp - root.Position).Magnitude <= Options.BL_IdleEngageRange.Value
+    end
+
     local finishTarget   -- assigned after the grip functions
 
     local function combatTick(kind, state, owner)
@@ -1999,10 +2083,10 @@ do
         if smooth then
             -- The Heartbeat follower does the moving. Only a far target needs a one-off jump (streaming-aware).
             state.following = true
-            if (tp - origin).Magnitude > FOLLOW_JUMP_DISTANCE then
+            if math.sqrt((tp.X - origin.X) ^ 2 + (tp.Z - origin.Z) ^ 2) > FOLLOW_JUMP_DISTANCE then
                 if not travelTo(owner, CFrame.new(tp + Vector3.new(0, 3, 0))) then return interval, true end
             end
-            if swingAllowed() then sendMelee() end
+            if swingAllowed() and inSwingReach(tp) then sendMelee() end
             return interval, true
         end
         state.following = false
@@ -2011,7 +2095,7 @@ do
         local sx, sy, sz = standGoal(state.orbit, tp, look, origin)
         local dest = Vector3.new(sx, sy, sz)
         if not travelTo(owner, CFrame.new(dest, Vector3.new(tp.X, dest.Y, tp.Z))) then return interval end
-        if swingAllowed() then sendMelee() end
+        if swingAllowed() and inSwingReach(tp) then sendMelee() end
         return interval
     end
 
@@ -2026,6 +2110,7 @@ do
         end
         local owner = 'combat-' .. kind
         local state = { orbit = 0, pickedAt = 0, warned = {}, visited = {} }
+        rt.combatStates[kind] = state
         local follower = RunService.Heartbeat:Connect(function(dt)
             if combatRun[kind] ~= mine then return end
             pcall(followFrame, state, owner, dt)
@@ -2049,6 +2134,7 @@ do
                 task.wait(wait)
             end
             state.following = false
+            state.target = nil
             follower:Disconnect()
             rt.releaseMove(owner)
         end)
@@ -2062,6 +2148,81 @@ do
         if Toggles.BL_AutoTarget.Value and Toggles.BL_AutoFarm.Value then Toggles.BL_AutoFarm:SetValue(false) end
         startCombat('player', Toggles.BL_AutoTarget)
     end)
+
+    -- ---------------- float high while not attacking ----------------
+    -- Idle = a combat feature is on and no state has a living target. Lifts straight up (x and z untouched) at the follow speed;
+    -- the combat follower takes over the moment a target exists. Switching the combat features or this toggle off lands me first,
+    -- because a drop from this height would be fall damage.
+    do
+        local lift = { high = false, groundY = nil, probeAt = 0 }
+        rt.lift = lift
+        local function groundBelow(root)
+            local ok, hit = pcall(function()
+                local params = RaycastParams.new()
+                params.FilterType = Enum.RaycastFilterType.Exclude
+                params.FilterDescendantsInstances = { LocalPlayer.Character }
+                return workspace:Raycast(root.Position, Vector3.new(0, -3000, 0), params)
+            end)
+            if ok and hit and hit.Position and Pure.isFinite(hit.Position.Y) then return hit.Position.Y end
+            return nil
+        end
+        local function engaged()
+            for _, st in pairs(rt.combatStates) do
+                local t = st.target
+                if t and t.model.Parent and t.hum.Health > 0 then return true end
+            end
+            return false
+        end
+        local function combatOn() return Toggles.BL_AutoFarm.Value or Toggles.BL_AutoTarget.Value end
+        lift.states = rt.combatStates
+        getgenv().__YazuLift = lift
+        function lift.step(dt)
+            local _, _, root = getCharacter()
+            if not root then lift.high, lift.groundY = false, nil return end
+            local wanted = Toggles.BL_IdleHigh.Value and combatOn()
+            if not wanted then
+                if lift.high then
+                    -- land: straight down to just above the ground, then stop owning the height
+                    local g = groundBelow(root)
+                    if g then root.CFrame = root.CFrame + Vector3.new(0, g + 3 - root.Position.Y, 0) zeroVelocity(root) end
+                    lift.high, lift.groundY = false, nil
+                end
+                return
+            end
+            if engaged() then lift.high = false lift.groundY = nil return end
+            if rt.safety.active then return end
+            if rt.mover and string.sub(tostring(rt.mover), 1, 7) ~= 'combat-' then return end
+            local now = os.clock()
+            if not lift.groundY or now - lift.probeAt > 0.5 then
+                local g = groundBelow(root)
+                if g then lift.groundY = g end
+                lift.probeAt = now
+            end
+            if not lift.groundY then return end
+            local goalY = lift.groundY + Options.BL_IdleHeight.Value
+            local dy = goalY - root.Position.Y
+            if math.abs(dy) < 0.5 then lift.high = true return end
+            local step = math.min(math.abs(dy), Options.BL_FollowSpeed.Value * math.min(dt, 0.1)) * (dy > 0 and 1 or -1)
+            root.CFrame = root.CFrame + Vector3.new(0, step, 0)
+            zeroVelocity(root)
+            lift.high = true
+        end
+        connect(RunService.Heartbeat, function(dt) pcall(lift.step, dt) end)
+        onCleanup(function()
+            local _, _, root = getCharacter()
+            if root and lift.high then
+                local g = groundBelow(root)
+                if g then root.CFrame = root.CFrame + Vector3.new(0, g + 3 - root.Position.Y, 0) end
+            end
+            lift.high = false
+        end)
+        Toggles.BL_IdleHigh:OnChanged(function()
+            if Toggles.BL_IdleHigh.Value and Toggles.BL_BlockBan and not Toggles.BL_BlockBan.Value then
+                Toggles.BL_BlockBan:SetValue(true)
+                Library:Notify('Float high: Block BanMe Reports switched on so the airborne check (2E) is dropped')
+            end
+        end)
+    end
 
     Toggles.BL_AutoAttack:OnChanged(function()
         attackRun = attackRun + 1
@@ -2270,10 +2431,19 @@ ParryGrp:AddToggle('BL_ParryFace', { Text = 'Face the attacker when blocking', D
     Tooltip = 'The study notes say blocks only work when you face the attacker. Turns your character toward the enemy (no movement) as the block goes up.' })
 ParryGrp:AddToggle('BL_ParryOnMelee', { Text = 'Trigger: enemy MeleeCooldown on (never fired in the log)', Default = false })
 ParryGrp:AddToggle('BL_ParryOnSkill', { Text = 'Trigger: enemy CurrentSkill set', Default = true })
-ParryGrp:AddToggle('BL_ParryLog', { Text = 'Log animations, hits and my blocks', Default = false })
+ParryGrp:AddToggle('BL_ParryLog', { Text = 'Log animations, hits and my blocks', Default = true })
 ParryGrp:AddToggle('BL_ParryWorld', { Text = 'Learn timings from everyone nearby', Default = true,
     Tooltip = 'Watches the animations of other players and NPCs around you and the hits that land on other players, and adds their timing to the same model as your own hits. Skips a hit when several fighters are close together. Untested in game.' })
-ParryGrp:AddSlider('BL_ParryWorldRange', { Text = 'Server learning range (studs)', Default = 200, Min = 50, Max = 500, Rounding = 0 })
+ParryGrp:AddSlider('BL_ParryWorldRange', { Text = 'Server learning range (studs, 0 = everyone loaded)', Default = 0, Min = 0, Max = 3000, Rounding = 0,
+    Tooltip = 'The server only streams characters near you (StreamingEnabled), so "everyone" means everyone your client currently has loaded, nearest first, up to 150.' })
+ParryGrp:AddSlider('BL_ParryWorldReach', { Text = 'Attacker to victim reach (studs)', Default = 30, Min = 8, Max = 80, Rounding = 0,
+    Tooltip = 'How far an attacker may be from the victim when a hit is credited to its animation. Smaller = fewer wrong guesses.' })
+ParryGrp:AddToggle('BL_ParryKnowledge', { Text = 'Log everyone\'s blocks, perfect blocks and hits', Default = true,
+    Tooltip = 'Records block starts (PBCooldown), perfect/regular/broken guards and unblocked hits for every watched character, per animation. Saved to YazuDumper/BL_ParryKnowledge_latest.txt every 2 minutes. Perfect vs regular is inferred from timing.' })
+ParryGrp:AddToggle('BL_FireDash', { Text = 'Dash to put myself out when on fire', Default = true,
+    Tooltip = 'When ReplicatedStorage.Ailments[me].Fire exists, presses the game\'s own dash (Q, holding W if you are standing still); the game then sends RemoveFireAilment itself. Untested in game.' })
+ParryGrp:AddDropdown('BL_FireDashMode', { Text = 'Fire put-out method', Default = 'Real dash, then remove ailment',
+    Values = { 'Real dash, then remove ailment', 'Remove-ailment remote only' } })
 
 -- Recordings (bl_1796469555, bl_1796470318, PlaceVersion 1672): every Block call sets the character attribute PBCooldown for about
 -- 0.6 s (0.53 to 0.62 s in 20 calls); a hit inside that window answers PerfectGuarded, a later one BlockedAttack. Block answers
@@ -2732,11 +2902,41 @@ do
     -- attributed to the animation that fits (Pure.worldPick). The timing goes into the same model as my own hits. Limits: only
     -- unblocked hits drop health, so blocks of others are not seen; the guess is skipped when several fighters are close together;
     -- NPC victims and victims within 15 studs of me are skipped because those hits are mostly mine. UNVERIFIED in game.
-    local WORLD_CAP, WORLD_WINDOW, WORLD_REACH, WORLD_LEARN_AT = 40, PARRY_ATTRIBUTE_WINDOW, 22, 3
-    local world = { watched = {}, recent = {}, hist = {}, counts = {}, hits = 0, victims = {}, ids = {}, attributed = 0, skipped = 0, n = 0 }
+    local WORLD_CAP, WORLD_WINDOW, WORLD_LEARN_AT = 150, PARRY_ATTRIBUTE_WINDOW, 3
+    local PERFECT_WINDOW = 0.62   -- longest PBCooldown seen in 20 recorded Block calls (0.53 to 0.62 s)
+    local IMPACT_DEDUPE = 0.35
+    local world = { watched = {}, recent = {}, hist = {}, counts = {}, hits = 0, victims = {}, ids = {}, attributed = 0, skipped = 0, n = 0,
+        k = Pure.knowledgeNew(), klog = {}, blockAt = setmetatable({}, { __mode = 'k' }), lastImpact = setmetatable({}, { __mode = 'k' }),
+        dirty = false, events = 0 }
     parry.world = world
 
     local function worldEnabled() return Toggles.BL_ParryWorld ~= nil and Toggles.BL_ParryWorld.Value == true end
+    local function knowledgeEnabled() return Toggles.BL_ParryKnowledge ~= nil and Toggles.BL_ParryKnowledge.Value == true end
+
+    local function klog(text)
+        if not knowledgeEnabled() then return end
+        local list = world.klog
+        list[#list + 1] = string.format('%.3f %s', os.clock(), text)
+        if #list > 3000 then table.remove(list, 1) end
+        world.dirty = true
+    end
+
+    local function trackBlockAttribute(model)
+        return model:GetAttributeChangedSignal('PBCooldown'):Connect(function()
+            local now = os.clock()
+            if model:GetAttribute('PBCooldown') then
+                world.blockAt[model] = now
+                world.k.blockStarts = world.k.blockStarts + 1
+                klog(string.format('block start: %s', model.Name))
+            else
+                local started = world.blockAt[model]
+                if started then
+                    Pure.knowledgeWindow(world.k, now - started)
+                    klog(string.format('PBCooldown ended: %s after %.3fs', model.Name, now - started))
+                end
+            end
+        end)
+    end
 
     local function worldUnwatch(model)
         local entry = world.watched[model]
@@ -2745,6 +2945,7 @@ do
         world.watched[model] = nil
         world.n = world.n - 1
         world.hist[model] = nil
+        world.blockAt[model] = nil
     end
 
     local function worldOnAnim(model, track)
@@ -2759,21 +2960,15 @@ do
         recent[#recent + 1] = { t = now, id = id, who = model.Name, model = model, length = info.length, looped = info.looped,
             rank = Pure.priorityRank(info.priority), attack = isAttack }
         while #recent > 0 and (now - recent[1].t > WORLD_WINDOW or #recent > 300) do table.remove(recent, 1) end
+        if isAttack then
+            klog(string.format('anim: %s plays id=%s len=%.2f prio=%s', model.Name, id, info.length or -1, tostring(info.priority)))
+        elseif track.Name and string.find(string.lower(track.Name), 'block', 1, true) then
+            klog(string.format('block anim: %s plays %s (id=%s)', model.Name, track.Name, id))
+        end
     end
 
-    local function worldOnHurt(model, amount)
-        if not worldEnabled() or not isPlayerCharacter(model) then return end
-        local now = os.clock()
-        local vroot = model:FindFirstChild('HumanoidRootPart')
-        local _, _, myRoot = getCharacter()
-        if not vroot then return end
-        if myRoot and (vroot.Position - myRoot.Position).Magnitude < 15 then world.skipped = world.skipped + 1 return end
-        local history = world.hist[model] or {}
-        world.hist[model] = history
-        local tick = Pure.isDamageTick(history, now, amount, 0.8)
-        history[#history + 1] = { t = now, amount = amount }
-        while #history > 8 do table.remove(history, 1) end
-        if tick then return end
+    -- Which watched attack animation fits an impact on `model` now? Returns pick or nil, reason.
+    local function worldAttacker(model, vroot, now)
         local cfg = parryConfig()
         local cands = {}
         for i = #world.recent, 1, -1 do
@@ -2785,12 +2980,10 @@ do
                 cands[#cands + 1] = { id = r.id, age = age, who = r.who, attack = r.attack, dist = (aroot.Position - vroot.Position).Magnitude, entry = r }
             end
         end
-        local pick, why = Pure.worldPick(cands, model.Name, parry.model, 0.35, WORLD_WINDOW, WORLD_REACH)
-        if not pick then
-            world.skipped = world.skipped + 1
-            logParry(string.format('world: %s lost %.1f hp, not attributed (%s)', model.Name, amount, tostring(why)))
-            return
-        end
+        return Pure.worldPick(cands, model.Name, parry.model, 0.35, WORLD_WINDOW, Options.BL_ParryWorldReach.Value)
+    end
+
+    local function worldTeach(model, pick)
         local profile = parry.model[pick.id]
         if not profile then
             profile = Pure.parryProfile(0.3)
@@ -2800,13 +2993,73 @@ do
         world.hits = world.hits + 1
         world.victims[model.Name] = true
         world.counts[pick.id] = (world.counts[pick.id] or 0) + 1
-        if not world.ids[pick.id] then world.ids[pick.id] = true end
+        world.ids[pick.id] = true
         logParry(string.format('world: %s hit %.2fs after %s anim id=%s (%d samples)', model.Name, pick.age, pick.who, pick.id, #profile.s))
         if world.counts[pick.id] >= WORLD_LEARN_AT and not parry.learned[pick.id] then
             parry.learned[pick.id] = true
             logParry('LEARNED ' .. pick.id .. ' (seen on other players)')
         end
         parry.markDirty()
+    end
+
+    -- kind: 'auto' (blocked or not decided from the victim's PBCooldown), 'block' (a block effect was broadcast), 'break'.
+    -- Whichever of the HP drop and the broadcast event arrives first records the impact; the other is dropped (IMPACT_DEDUPE).
+    local function worldImpact(model, kind, source)
+        if not worldEnabled() or not model or not model.Parent then return end
+        local now = os.clock()
+        local last = world.lastImpact[model]
+        if last and now - last < IMPACT_DEDUPE then return end
+        world.lastImpact[model] = now
+        local started = world.blockAt[model]
+        local blockAge = started and (now - started) or nil
+        if kind == 'auto' then
+            kind = (blockAge and blockAge < 1.5) and Pure.worldClassifyBlock(blockAge, PERFECT_WINDOW) or 'unblocked'
+        elseif kind == 'block' then
+            kind = Pure.worldClassifyBlock(blockAge, PERFECT_WINDOW)
+            if kind ~= 'unknown' and blockAge >= 1.5 then kind = 'unknown' end
+        end
+        local vroot = model:FindFirstChild('HumanoidRootPart')
+        local pick, why
+        if vroot then pick, why = worldAttacker(model, vroot, now) end
+        Pure.knowledgeTally(world.k, pick and pick.id, kind, pick and pick.age)
+        klog(string.format('impact: %s on %s [%s] block_age=%s attacker=%s id=%s age=%s%s', kind, model.Name, source,
+            blockAge and string.format('%.3f', blockAge) or 'none', pick and pick.who or 'none', pick and pick.id or '-',
+            pick and string.format('%.3f', pick.age) or '-', pick and '' or (' (' .. tostring(why) .. ')')))
+        if not pick then world.skipped = world.skipped + 1 return end
+        local _, _, myRoot = getCharacter()
+        if isPlayerCharacter(model) and not (myRoot and vroot and (vroot.Position - myRoot.Position).Magnitude < 15) then
+            worldTeach(model, pick)
+        end
+    end
+
+    local function worldOnHurt(model, amount)
+        if not worldEnabled() then return end
+        local now = os.clock()
+        local history = world.hist[model] or {}
+        world.hist[model] = history
+        local tick = Pure.isDamageTick(history, now, amount, 0.8)
+        history[#history + 1] = { t = now, amount = amount }
+        while #history > 8 do table.remove(history, 1) end
+        if tick then return end
+        -- the broadcast event, when there is one, is the better source: give it a moment to arrive first
+        task.spawn(function()
+            task.wait(0.12)
+            worldImpact(model, 'auto', 'hp')
+        end)
+    end
+
+    local function nearestWatched(position, maxDist)
+        local best, bestD = nil, maxDist
+        local function consider(model)
+            local root = model and model.Parent and model:FindFirstChild('HumanoidRootPart')
+            if root then
+                local d = (root.Position - position).Magnitude
+                if d <= bestD then best, bestD = model, d end
+            end
+        end
+        for model in pairs(world.watched) do consider(model) end
+        consider(LocalPlayer.Character)
+        return best
     end
 
     local function worldWatch(model)
@@ -2817,6 +3070,7 @@ do
         entry[#entry + 1] = model.AncestryChanged:Connect(function(_, parent)
             if not parent then worldUnwatch(model) end
         end)
+        entry[#entry + 1] = trackBlockAttribute(model)
         task.spawn(function()
             local hum = model:WaitForChild('Humanoid', 10)
             if not hum or world.watched[model] ~= entry then return end
@@ -2831,25 +3085,80 @@ do
         end)
     end
 
+    -- Broadcast events seen in the recordings (sent to every client): playHitEffect(Part), createBlockWithHitEffect(Vector3),
+    -- stopAnimation('BlockBreak', Humanoid). What each one means exactly is inferred, so every one is logged with its raw argument types.
+    if DataEvent then
+        connect(DataEvent.OnClientEvent, function(kind, a, b)
+            if not worldEnabled() then return end
+            if kind == 'playHitEffect' then
+                world.events = world.events + 1
+                local model = typeof(a) == 'Instance' and a:FindFirstAncestorOfClass('Model') or nil
+                if model and model:FindFirstChild('Humanoid') then worldImpact(model, 'auto', 'playHitEffect') end
+            elseif kind == 'createBlockWithHitEffect' then
+                world.events = world.events + 1
+                local model = typeof(a) == 'Vector3' and nearestWatched(a, 14) or nil
+                if model then
+                    worldImpact(model, 'block', 'createBlockWithHitEffect')
+                else
+                    klog('createBlockWithHitEffect: no watched character within 14 studs of the effect')
+                end
+            elseif kind == 'stopAnimation' and a == 'BlockBreak' then
+                world.events = world.events + 1
+                local model = typeof(b) == 'Instance' and b.Parent or nil
+                if model and model:IsA('Model') then
+                    world.lastImpact[model] = nil   -- a break is its own event; never dropped as a duplicate of the hit before it
+                    worldImpact(model, 'break', 'BlockBreak')
+                end
+            end
+        end)
+    end
+
+    local function watchOwnBlocks(character)
+        world.blockAt[character] = nil
+        local conn = trackBlockAttribute(character)
+        connect(character.AncestryChanged, function(_, parent) if not parent then conn:Disconnect() end end)
+    end
+    connect(LocalPlayer.CharacterAdded, watchOwnBlocks)
+    if LocalPlayer.Character then watchOwnBlocks(LocalPlayer.Character) end
+
     local worldRun = 0
     local function worldScan()
         local _, _, myRoot = getCharacter()
         if not myRoot then return end
         local range = Options.BL_ParryWorldRange.Value
+        local everyone = range <= 0
+        local found = {}
         for _, child in ipairs(workspace:GetChildren()) do
             if child:IsA('Model') and child ~= LocalPlayer.Character and string.sub(child.Name, 1, 3) ~= 'Old' then
                 local root = child:FindFirstChild('HumanoidRootPart')
                 if root and child:FindFirstChild('Humanoid') then
                     local d = (root.Position - myRoot.Position).Magnitude
-                    if d <= range then worldWatch(child) end
+                    if everyone or d <= range then found[#found + 1] = { model = child, d = d } end
                 end
             end
         end
-        for model in pairs(world.watched) do
-            local root = model:FindFirstChild('HumanoidRootPart')
-            if not root or (root.Position - myRoot.Position).Magnitude > range * 1.4 then worldUnwatch(model) end
+        table.sort(found, function(x, y) return x.d < y.d end)
+        for _, f in ipairs(found) do worldWatch(f.model) end
+        if not everyone then
+            for model in pairs(world.watched) do
+                local root = model:FindFirstChild('HumanoidRootPart')
+                if not root or (root.Position - myRoot.Position).Magnitude > range * 1.4 then worldUnwatch(model) end
+            end
         end
     end
+
+    local KNOWLEDGE_LATEST = 'YazuDumper/BL_ParryKnowledge_latest.txt'
+    local function knowledgeText()
+        return Pure.knowledgeSummary(world.k, PERFECT_WINDOW) .. '\n\n-- raw log (' .. #world.klog .. ' lines) --\n' .. table.concat(world.klog, '\n')
+    end
+    local function saveKnowledge(path)
+        if type(writefile) ~= 'function' then return false, 'writefile missing' end
+        pcall(function() if type(isfolder) ~= 'function' or not isfolder('YazuDumper') then makefolder('YazuDumper') end end)
+        local ok, err = pcall(writefile, path, knowledgeText())
+        if ok then world.dirty = false end
+        return ok, err
+    end
+
     local function worldRefresh()
         worldRun = worldRun + 1
         local mine = worldRun
@@ -2859,8 +3168,11 @@ do
             return
         end
         task.spawn(function()
+            local rounds = 0
             while worldRun == mine and worldEnabled() do
                 pcall(worldScan)
+                rounds = rounds + 1
+                if rounds % 30 == 0 and world.dirty and knowledgeEnabled() then pcall(saveKnowledge, KNOWLEDGE_LATEST) end
                 task.wait(4)
             end
         end)
@@ -2869,6 +3181,7 @@ do
     worldRefresh()
     onCleanup(function()
         worldRun = worldRun + 1
+        if world.dirty and knowledgeEnabled() then pcall(saveKnowledge, KNOWLEDGE_LATEST) end
         for model in pairs(world.watched) do worldUnwatch(model) end
     end)
 
@@ -2876,8 +3189,14 @@ do
         local victims, ids = 0, 0
         for _ in pairs(world.victims) do victims = victims + 1 end
         for _ in pairs(world.ids) do ids = ids + 1 end
-        Library:Notify(string.format('Server learning: watching %d characters; %d hits on %d other players taught %d animations; %d skipped (ambiguous, too close to me or ticks)',
-            world.n, world.hits, victims, ids, world.skipped), 10)
+        local kinds = world.k.kinds
+        Library:Notify(string.format('Watching %d characters. Impacts: unblocked %d, regular %d, perfect %d, break %d, unknown %d. %d hits on %d other players taught %d animations; %d skipped',
+            world.n, kinds.unblocked or 0, kinds.regular or 0, kinds.perfect or 0, kinds['break'] or 0, kinds.unknown or 0, world.hits, victims, ids, world.skipped), 12)
+    end })
+    ParryGrp:AddButton({ Text = 'Save Parry Knowledge', Func = function()
+        local path = 'YazuDumper/BL_ParryKnowledge_' .. tostring(os.time()) .. '.txt'
+        local ok, err = saveKnowledge(path)
+        Library:Notify(ok and ('Saved ' .. path .. ' (' .. #world.klog .. ' lines)') or ('Write error: ' .. tostring(err)))
     end })
 
     ParryGrp:AddButton({ Text = 'Save Parry Log', Func = function()
@@ -3020,7 +3339,91 @@ EspGrp:AddSlider('BL_EspDistance', { Text = 'Max Distance', Default = 1000, Min 
 
 -- The player labels are always on: a saved config must not hide them (yours had half of them switched off). They are set on
 -- here, kept on for the first 20 s while configs autoload, and are not written to configs (see main.lua).
-local BUILD_ID = 'bl-2026-12-06-c'   -- shown in the ESP tab and the console, so a screenshot tells which upload is running
+-- ---------------- fire: dash to put myself out ----------------
+-- Game code (decompiled client): the fire ailment is ReplicatedStorage.Ailments[<my name>]:FindFirstChild("Fire"); the client itself
+-- sends DataEvent:FireServer("RemoveFireAilment") after a dash (Q key, needs a held direction, not Blocking/Stunned/ragdolled) and when
+-- it enters the swimming state. Whether the server accepts RemoveFireAilment without a dash is UNVERIFIED, which is why the default
+-- mode presses the real dash first.
+local fireDash = { seen = 0, tries = 0, cleared = 0, nextAt = 0, fails = 0 }
+getgenv().__YazuFireDash = fireDash
+do
+    local function myFire()
+        local ailments = ReplicatedStorage:FindFirstChild('Ailments')
+        local mine = ailments and ailments:FindFirstChild(LocalPlayer.Name)
+        return mine and mine:FindFirstChild('Fire') or nil
+    end
+
+    local function pressKey(keyCode, down)
+        local ok = false
+        local vim = Services.VirtualInputManager
+        if not vim then pcall(function() vim = game:GetService('VirtualInputManager') end) end
+        if vim then ok = pcall(function() vim:SendKeyEvent(down, keyCode, false, game) end) end
+        if ok then return true end
+        local fn = down and getgenv().keypress or getgenv().keyrelease
+        if type(fn) == 'function' then return pcall(fn, keyCode.Value) end
+        return false
+    end
+
+    local function tryPutOut()
+        fireDash.tries = fireDash.tries + 1
+        local mode = Options.BL_FireDashMode.Value
+        local sent = false
+        if mode ~= 'Remove-ailment remote only' and not UserInputService:GetFocusedTextBox() then
+            local _, hum = getCharacter()
+            local moving = hum and hum.MoveDirection.Magnitude > 0.1
+            if not moving and not pressKey(Enum.KeyCode.W, true) then moving = true end   -- no key input available: skip the W hold
+            local okQ = pressKey(Enum.KeyCode.Q, true)
+            task.wait(0.06)
+            pressKey(Enum.KeyCode.Q, false)
+            task.wait(0.4)
+            if not moving then pressKey(Enum.KeyCode.W, false) end
+            sent = okQ
+        end
+        if myFire() and DataEvent then
+            -- the game sends this itself after a dash; here it is also the fallback when no key input exists
+            pcall(function() DataEvent:FireServer('RemoveFireAilment') end)
+            sent = true
+        end
+        task.wait(0.3)
+        if not myFire() then
+            fireDash.cleared = fireDash.cleared + 1
+            fireDash.fails = 0
+        else
+            fireDash.fails = fireDash.fails + 1
+        end
+        return sent
+    end
+
+    local wasOn = false
+    local function pass()
+        if not (Toggles.BL_FireDash and Toggles.BL_FireDash.Value) then wasOn = false return end
+        local on = myFire() ~= nil
+        if on and not wasOn then fireDash.seen = fireDash.seen + 1 end
+        wasOn = on
+        if on and os.clock() >= fireDash.nextAt then
+            tryPutOut()
+            -- retry soon, but back off when it keeps failing (dash on cooldown, stunned, blocking)
+            fireDash.nextAt = os.clock() + (fireDash.fails >= 4 and 5 or 1.2)
+        end
+    end
+    fireDash.pass = pass
+
+    local runId = 0
+    task.spawn(function()
+        runId = runId + 1
+        local mine = runId
+        while runId == mine do
+            task.wait(0.15)
+            if not pcall(pass) then fireDash.nextAt = os.clock() + 3 end
+        end
+    end)
+    onCleanup(function() runId = runId + 1 end)
+    ParryGrp:AddButton({ Text = 'Show Fire Dash Stats', Func = function()
+        Library:Notify(string.format('Fire seen %d times, %d attempts, %d put out', fireDash.seen, fireDash.tries, fireDash.cleared), 8)
+    end })
+end
+
+local BUILD_ID = 'bl-2026-12-06-f'   -- shown in the ESP tab and the console, so a screenshot tells which upload is running
 pcall(function() EspGrp:AddLabel('Build ' .. BUILD_ID) end)
 print('[Bloodlines] build ' .. BUILD_ID)
 local ESP_ALWAYS = { 'BL_EspPlayers', 'BL_EspSmart', 'BL_EspClan', 'BL_EspVillage', 'BL_EspChakraBar', 'BL_EspBlood', 'BL_EspBloodline' }
@@ -3978,7 +4381,9 @@ AutoGrp:AddSlider('BL_QuestMaxMinutes', { Text = 'Give Up On A Quest After (min,
     Tooltip = 'Auto Quest follows one quest at a time. A quest whose goal needs something this script cannot do (a boss, an item) would block everything behind it, so after this time it is set aside for 30 minutes and the next quest is tried.' })
 AutoGrp:AddSlider('BL_QuestInterval', { Text = 'Quest Check Interval (s)', Default = 8, Min = 2, Max = 120, Rounding = 0 })
 AutoGrp:AddToggle('BL_QuestBoards', { Text = 'Mission boards first', Default = true,
-    Tooltip = 'Auto Quest also takes missions from the Mission Boards: goes to the nearest board, clicks it, travels to the marker and fights there with Auto Farm (switched on for the mission). Runs when no NPC quest is being followed. Untested in game.' })
+    Tooltip = 'Auto Quest takes missions from the Mission Boards: goes to a board of your village, clicks it, travels to the yellow marker the server sends and fights there with Auto Farm (switched on for the mission). Boards that answer with a cooldown are skipped for that time, and the script walks to other boards it has seen. Untested in game.' })
+AutoGrp:AddToggle('BL_QuestNpc', { Text = 'Also start NPC quests (cannot do their objectives)', Default = false,
+    Tooltip = 'NPC quests such as Samurai\'s Retribution are only started and then waited on: the script has no way to find or do their objectives, so it stands still until the give-up time. Off = Auto Quest works the mission boards only.' })
 AutoGrp:AddInput('BL_MissionVillage', { Default = '', Text = 'Mission village (empty = my own)', Placeholder = 'Rain, Sorythia, ...',
     Tooltip = 'Boards only give missions to members of their village. Empty: the village the server lists for you (GetPlayerList).' })
 AutoGrp:AddSlider('BL_MissionMaxMinutes', { Text = 'Give Up On A Mission After (min, 0 = never)', Default = 6, Min = 0, Max = 20, Rounding = 0 })
@@ -4149,6 +4554,40 @@ local function saveBoardSpots()
     pcall(writefile, BOARD_FILE, json)
 end
 
+-- Cooldowns and every board ever seen survive toggling Auto Quest and restarting the script (real time, so os.time()).
+-- Recording bl_1796517018: the board answered "come back in 42 minutes" three times in 75 s because a restarted loop forgot it.
+local BOARD_STATE_FILE = 'Yazu/bloodlines_board_state.json'
+rt.boardCool = {}    -- board id -> epoch seconds until it may be clicked again
+rt.knownBoards = {}  -- board id -> { x, y, z }
+local function saveBoardState()
+    if type(writefile) ~= 'function' then return end
+    local ok, json = pcall(function() return HttpService:JSONEncode({ cool = rt.boardCool, known = rt.knownBoards }) end)
+    if not ok then return end
+    pcall(function() if type(isfolder) == 'function' and not isfolder('Yazu') then makefolder('Yazu') end end)
+    pcall(writefile, BOARD_STATE_FILE, json)
+end
+do
+    if type(readfile) == 'function' and type(isfile) == 'function' then
+        local okFile, exists = pcall(isfile, BOARD_STATE_FILE)
+        if okFile and exists then
+            local okRead, body = pcall(readfile, BOARD_STATE_FILE)
+            local okJson, data = false, nil
+            if okRead then okJson, data = pcall(function() return HttpService:JSONDecode(body) end) end
+            if okJson and type(data) == 'table' then
+                local nowEpoch = os.time()
+                for id, untilEpoch in pairs(type(data.cool) == 'table' and data.cool or {}) do
+                    if type(id) == 'string' and Pure.isFinite(untilEpoch) and untilEpoch > nowEpoch then rt.boardCool[id] = untilEpoch end
+                end
+                for id, v in pairs(type(data.known) == 'table' and data.known or {}) do
+                    if type(id) == 'string' and type(v) == 'table' and Pure.isFinite(v.x) and Pure.isFinite(v.y) and Pure.isFinite(v.z) then
+                        rt.knownBoards[id] = { x = v.x, y = v.y, z = v.z }
+                    end
+                end
+            end
+        end
+    end
+end
+
 local function missionBoards()
     local list = {}
     local folder = workspace:FindFirstChild(BUILD.MissionBoards)
@@ -4164,6 +4603,8 @@ local function missionBoards()
             if type(village) ~= 'string' then village = nil end
             list[#list + 1] = { id = board.Name .. '@' .. math.floor(p.X) .. ',' .. math.floor(p.Z), board = board, detector = detector, cf = cf,
                 x = p.X, y = p.Y, z = p.Z, village = village }
+            local id = list[#list].id
+            if not rt.knownBoards[id] then rt.knownBoards[id] = { x = p.X, y = p.Y, z = p.Z } rt.boardsChanged = true end
             if village and village ~= '' then
                 local key = string.lower(village)
                 local known = rt.boardSpots[key]
@@ -4175,6 +4616,7 @@ local function missionBoards()
         end
     end
     if changed then saveBoardSpots() end
+    if rt.boardsChanged then rt.boardsChanged = false saveBoardState() end
     return list
 end
 
@@ -4254,7 +4696,7 @@ local function missionPass(state)
     local now = os.clock()
     local ms = state.mission
     if not ms then
-        if state.current or now < (state.mrest or 0) then return false end
+        if now < (state.mrest or 0) then return false end
         if type(fireclickdetector) ~= 'function' then
             if not state.noClick then
                 state.noClick = true
@@ -4267,7 +4709,53 @@ local function missionPass(state)
         if not root then return false end
         local o = root.Position
         local village = myVillage(state)
-        local pick = Pure.pickBoard(missionBoards(), state.boardSkip, now, o.X, o.Y, o.Z, village)
+        local skip = {}
+        for id, untilClock in pairs(state.boardSkip) do skip[id] = untilClock end
+        local epoch = os.time()
+        for id, untilEpoch in pairs(rt.boardCool) do
+            if untilEpoch > epoch then
+                local untilClock = now + (untilEpoch - epoch)
+                if untilClock > (skip[id] or 0) then skip[id] = untilClock end
+            else
+                rt.boardCool[id] = nil
+            end
+        end
+        local pick = Pure.pickBoard(missionBoards(), skip, now, o.X, o.Y, o.Z, village)
+        if not pick then
+            -- no loaded board is usable: walk to the nearest board seen before that is not cooling down (streaming loads it on arrival)
+            local loaded = {}
+            for _, b in ipairs(missionBoards()) do loaded[b.id] = true end
+            local bestId, bestD, soonest
+            for id, spot in pairs(rt.knownBoards) do
+                local left = skip[id] and (skip[id] - now) or 0
+                if left > 0 then
+                    if not soonest or left < soonest then soonest = left end
+                elseif not loaded[id] then
+                    local d = (spot.x - o.X) ^ 2 + (spot.z - o.Z) ^ 2
+                    if not bestD or d < bestD then bestId, bestD = id, d end
+                end
+            end
+            state.knownTrips = state.knownTrips or {}
+            local trip = bestId and state.knownTrips[bestId] or nil
+            if bestId and (not trip or now - trip.at > 600) then trip = { n = 0, at = now } end
+            if bestId and trip.n < 2 and rt.tryMove('quest') then
+                trip.n = trip.n + 1
+                state.knownTrips[bestId] = trip
+                local spot = rt.knownBoards[bestId]
+                rt.streamAround(Vector3.new(spot.x, spot.y, spot.z), 3)
+                travelTo('quest', CFrame.new(Vector3.new(spot.x, spot.y + 3, spot.z)))
+                rt.releaseMove('quest')
+                logQuest(string.format('no usable board loaded; went to the known board %s (try %d)', bestId, trip.n))
+                state.mrest = now + BUILD.QuestPaceSeconds * 2
+                return false
+            end
+            if soonest and not bestId then
+                logQuest(string.format('every known mission board is cooling down; the next is ready in %d min', math.ceil(soonest / 60)))
+                rt.status.quest = string.format('boards cooling down (next in %d min)', math.ceil(soonest / 60))
+                state.mrest = now + math.min(120, math.max(15, soonest))
+                return false
+            end
+        end
         local pickIsMine = pick and village and pick.village and Pure.villageMatches(pick.village, village)
         if (not pick or (not pickIsMine and village and rt.boardSpots[string.lower(village)])) and village then
             -- my village's board is not loaded: go to the village and look again on the next pass
@@ -4303,6 +4791,7 @@ local function missionPass(state)
         travelTo('quest', pick.cf + Vector3.new(0, 3, 0))
         rt.releaseMove('quest')
         task.wait(BUILD.QuestPaceSeconds)
+        if rt.questRun ~= state.run or not Toggles.BL_AutoQuest.Value then return true end   -- a restarted loop owns the boards now
         rt.mission = {}
         local ok = pcall(fireclickdetector, pick.detector)
         logQuest(string.format('clicked mission board %s (village %s) -> ok=%s', pick.id, tostring(pick.village), tostring(ok)))
@@ -4321,6 +4810,7 @@ local function missionPass(state)
         elseif ms.refusal == 'cooldown' then wait = math.ceil((m.refusalMinutes or 30) * 60) + 10
         else wait = 90 end
         state.boardSkip[ms.board] = now + wait
+        if ms.refusal == 'cooldown' or ms.refusal == 'wrongVillage' then rt.boardCool[ms.board] = os.time() + wait saveBoardState() end
         missionEnd(state, string.format('the board refused (%s); skipping it for %d min', ms.refusal, math.ceil(wait / 60)), 5)
         return true
     end
@@ -4362,6 +4852,11 @@ end
 
 local function questPass(state)
     if missionPass(state) then return end
+    if Toggles.BL_QuestBoards.Value and not Toggles.BL_QuestNpc.Value then
+        -- boards only: NPC quests have no objective driver in this script (it would start one and then stand still)
+        if not state.mission then rt.status.quest = rt.status.quest or 'waiting for a mission board' end
+        return
+    end
     local list = activeQuestList()
     if #list == 0 then
         if not state.warned then
@@ -4471,7 +4966,8 @@ do
             return
         end
         task.spawn(function()
-            local state, warnedError = {}, false
+            local state, warnedError = { run = mine }, false
+            rt.questRun = mine
             rt.missionState = state
             while run == mine and Toggles.BL_AutoQuest.Value do
                 if getCharacter() and not rt.safety.active then
