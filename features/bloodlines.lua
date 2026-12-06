@@ -244,6 +244,43 @@ function Pure.parryAdjust(profile, outcome, cfg)
     end
 end
 
+-- Straight-line prediction of a moving thing against me. p = its position, v = its velocity (studs/s), m = my position.
+-- Returns seconds until it first comes within `radius` of me (0 when already inside), plus the closest-approach distance; or nil and
+-- 'still' / 'away' / 'misses' / 'far' (more than `horizon` seconds off) / 'bad'.
+function Pure.projectileHit(px, py, pz, vx, vy, vz, mx, my, mz, radius, horizon)
+    for _, n in ipairs({ px, py, pz, vx, vy, vz, mx, my, mz }) do
+        if type(n) ~= 'number' or not Pure.isFinite(n) then return nil, 'bad' end
+    end
+    local speed2 = vx * vx + vy * vy + vz * vz
+    if speed2 < 1e-6 then return nil, 'still' end
+    local dx, dy, dz = mx - px, my - py, mz - pz
+    local r2 = radius * radius
+    local tClosest = (dx * vx + dy * vy + dz * vz) / speed2
+    if tClosest < 0 then
+        if dx * dx + dy * dy + dz * dz <= r2 then return 0, 0 end
+        return nil, 'away'
+    end
+    local cx, cy, cz = dx - vx * tClosest, dy - vy * tClosest, dz - vz * tClosest
+    local miss2 = cx * cx + cy * cy + cz * cz
+    if miss2 > r2 then return nil, 'misses' end
+    local t = math.max(0, tClosest - math.sqrt((r2 - miss2) / speed2))
+    if t > horizon then return nil, 'far' end
+    return t, math.sqrt(miss2)
+end
+
+-- The name of a projectile in Workspace.Debris carries its owner ("SmallFireballJasonFrmESB"); the owner's name is cut out so the
+-- same jutsu from different players is one kind.
+function Pure.projectileKind(name, playerNames)
+    local kind = tostring(name)
+    for _, owner in ipairs(playerNames or {}) do
+        if #owner >= 3 then
+            local from, to = string.find(kind, owner, 1, true)
+            if from then kind = string.sub(kind, 1, from - 1) .. string.sub(kind, to + 1) end
+        end
+    end
+    return kind
+end
+
 -- Good outcomes teach the parry model; bad ones (hit taken, guard broken, hit seen with no block) never do when "good outcomes only" is on.
 -- kind: the server's guard answers 'perfect' / 'blocked' for my own blocks, 'perfect' / 'regular' for blocks seen on other players.
 function Pure.isGoodOutcome(kind)
@@ -2496,6 +2533,14 @@ ParryGrp:AddToggle('BL_ParryFace', { Text = 'Face the attacker when blocking', D
 ParryGrp:AddToggle('BL_ParryOnMelee', { Text = 'Trigger: enemy MeleeCooldown on (never fired in the log)', Default = false })
 ParryGrp:AddToggle('BL_ParryOnSkill', { Text = 'Trigger: enemy CurrentSkill set', Default = true })
 ParryGrp:AddToggle('BL_ParryLog', { Text = 'Log animations, hits and my blocks', Default = true })
+ParryGrp:AddToggle('BL_ParryProjectiles', { Text = 'Parry projectiles (kunai, fireballs, jutsu)', Default = true,
+    Tooltip = 'Watches moving things in Workspace.Debris (where the server puts projectiles, e.g. SmallFireball<owner>, <owner>Hirudora, WaterDragonHead). When one is on course for you it raises Block so the hit lands about "lead" seconds after the call, inside the perfect window. The game\'s own skill code lets the perfect block work on projectiles that carry the CanBePerfectBlocked flag. Needs Auto Parry on. Untested in game.' })
+ParryGrp:AddSlider('BL_ProjLead', { Text = 'Projectile: block this long before impact (s)', Default = 0.3, Min = 0.1, Max = 0.55, Rounding = 2 })
+ParryGrp:AddSlider('BL_ProjLatency', { Text = 'Projectile: network allowance (s)', Default = 0.08, Min = 0, Max = 0.4, Rounding = 2,
+    Tooltip = 'The Block call takes about this long to reach the server, so it is sent this much earlier. Uncalibrated.' })
+ParryGrp:AddSlider('BL_ProjRadius', { Text = 'Projectile: counts as a hit within (studs)', Default = 6, Min = 2, Max = 20, Rounding = 0 })
+ParryGrp:AddSlider('BL_ProjMinSpeed', { Text = 'Projectile: ignore slower than (studs/s)', Default = 25, Min = 5, Max = 120, Rounding = 0 })
+ParryGrp:AddInput('BL_ProjExclude', { Default = '', Text = 'Projectile names to ignore', Placeholder = 'Rock, Debris' })
 ParryGrp:AddToggle('BL_ParryGoodOnly', { Text = 'Train only from good outcomes', Default = true,
     Tooltip = 'Timing samples and lead changes come only from blocks that worked (perfect or regular guard), mine and other players\'. Hits taken with no block, broken guards and unblocked hits seen on others are never trained on. Trade-off: an animation whose block keeps failing stops improving.' })
 ParryGrp:AddToggle('BL_ParryWorld', { Text = 'Learn timings from everyone nearby', Default = true,
@@ -2784,6 +2829,142 @@ do
     Toggles.BL_ParryLog:OnChanged(refreshWatch)
     Toggles.BL_ParryPlayers:OnChanged(refreshWatch)
 
+    -- ---------------- projectiles ----------------
+    -- Server projectiles are models in workspace.Debris (client script L15849 / GameManager: u1532.Parent = workspace.Debris, moved by a
+    -- BodyVelocity, hit through Touched, perfect-blocked when Settings.canPerfectBlock is true). Seen in recordings: SmallFireball<owner>,
+    -- WaterDragonHead. Each frame the velocity of every tracked projectile is measured from its position, and Pure.projectileHit says when
+    -- it reaches me. Block goes up `lead + latency` before that. UNVERIFIED in game: that these models carry their velocity the way the
+    -- server code suggests, and the perfect window for each jutsu.
+    local proj = { tracked = {}, count = 0, stats = {}, leads = {}, lastTrigger = nil, nextAt = 0, seen = 0, blocks = 0 }
+    parry.proj = proj
+
+    local function projRoot(inst)
+        if inst:IsA('BasePart') then return inst end
+        if inst:IsA('Model') then return inst.PrimaryPart or inst:FindFirstChildWhichIsA('BasePart', true) end
+        return nil
+    end
+    local function ownerNames()
+        local names = {}
+        for _, pl in ipairs(Players:GetPlayers()) do names[#names + 1] = pl.Name end
+        return names
+    end
+    local function projStat(kind)
+        local st = proj.stats[kind]
+        if not st then st = { seen = 0, blocks = 0, perfect = 0, blocked = 0 } proj.stats[kind] = st end
+        return st
+    end
+    local function projUntrack(inst)
+        if proj.tracked[inst] then proj.tracked[inst] = nil proj.count = proj.count - 1 end
+    end
+    local function projTrack(inst)
+        if proj.tracked[inst] or proj.count >= 80 then return end
+        if not (inst:IsA('Model') or inst:IsA('BasePart')) then return end
+        if string.find(inst.Name, LocalPlayer.Name, 1, true) then return end    -- mine
+        if Pure.nameInList(inst.Name, Options.BL_ProjExclude.Value) then return end
+        proj.tracked[inst] = { born = os.clock() }
+        proj.count = proj.count + 1
+        proj.seen = proj.seen + 1
+        inst.AncestryChanged:Connect(function(_, parent) if not parent then projUntrack(inst) end end)
+    end
+
+    local function projFrame()
+        if not (Toggles.BL_AutoParry.Value and Toggles.BL_ParryProjectiles.Value) then return end
+        local _, _, me = getCharacter()
+        if not me then return end
+        local now = os.clock()
+        local radius, minSpeed = Options.BL_ProjRadius.Value, Options.BL_ProjMinSpeed.Value
+        for inst, tr in pairs(proj.tracked) do
+            local root = inst.Parent and projRoot(inst)
+            if not root then
+                projUntrack(inst)
+            else
+                local pos = root.Position
+                if tr.lastAt and now - tr.lastAt >= 0.03 then
+                    local dt = now - tr.lastAt
+                    tr.vx, tr.vy, tr.vz = (pos.X - tr.lastPos.X) / dt, (pos.Y - tr.lastPos.Y) / dt, (pos.Z - tr.lastPos.Z) / dt
+                    tr.lastPos, tr.lastAt = pos, now
+                elseif not tr.lastAt then
+                    tr.lastPos, tr.lastAt = pos, now
+                end
+                if tr.vx then
+                    local speed = math.sqrt(tr.vx ^ 2 + tr.vy ^ 2 + tr.vz ^ 2)
+                    if speed >= minSpeed then
+                        local mp = me.Position
+                        local t, miss = Pure.projectileHit(pos.X, pos.Y, pos.Z, tr.vx, tr.vy, tr.vz, mp.X, mp.Y, mp.Z, radius, 3)
+                        if t then
+                            local kind = Pure.projectileKind(inst.Name, ownerNames())
+                            local lead = proj.leads[kind] or Options.BL_ProjLead.Value
+                            if not tr.logged then
+                                tr.logged = true
+                                projStat(kind).seen = projStat(kind).seen + 1
+                                logParry(string.format('projectile %s: speed %.0f, reaches me in %.2fs (miss %.1f)', inst.Name, speed, t, tonumber(miss) or -1))
+                            end
+                            if not tr.handled and t <= lead + Options.BL_ProjLatency.Value and now >= proj.nextAt then
+                                tr.handled = true
+                                proj.nextAt = now + 0.25
+                                proj.blocks = proj.blocks + 1
+                                projStat(kind).blocks = projStat(kind).blocks + 1
+                                proj.lastTrigger = { kind = kind, at = now }
+                                if Toggles.BL_ParryFace.Value and not rt.safety.active and (pos.X - mp.X) ^ 2 + (pos.Z - mp.Z) ^ 2 > 1 then
+                                    me.CFrame = CFrame.new(mp, Vector3.new(pos.X, mp.Y, pos.Z))
+                                end
+                                requestBlock(lead + 0.45)
+                                logParry(string.format('PARRY projectile %s: block now, impact in %.2fs (lead %.2f)', inst.Name, t, lead))
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    -- the server's verdict on the block I just raised for a projectile
+    local function projVerdict(kind)
+        local last = proj.lastTrigger
+        if not last or os.clock() - last.at > 1.2 then return false end
+        local st = projStat(last.kind)
+        if kind == 'perfect' then
+            st.perfect = st.perfect + 1
+            logParry('projectile ' .. last.kind .. ': perfect guard (lead ' .. string.format('%.2f', proj.leads[last.kind] or Options.BL_ProjLead.Value) .. ' kept)')
+        elseif kind == 'blocked' then
+            st.blocked = st.blocked + 1
+            -- the guard was up but the perfect window had ended: the Block call was too early, so ask for it later next time
+            local lead = proj.leads[last.kind] or Options.BL_ProjLead.Value
+            proj.leads[last.kind] = math.max(0.08, lead - 0.06)
+            logParry(string.format('projectile %s: regular block, lead %.2f -> %.2f', last.kind, lead, proj.leads[last.kind]))
+        end
+        proj.lastTrigger = nil
+        return true
+    end
+
+    -- the folder may appear after the script starts: looked for again every 2 s until it is found
+    local function hookDebris()
+        if proj.hooked then return end
+        local debris = workspace:FindFirstChild('Debris')
+        if not debris then return end
+        proj.hooked = debris
+        for _, child in ipairs(debris:GetChildren()) do projTrack(child) end
+        connect(debris.ChildAdded, projTrack)
+    end
+    hookDebris()
+    connect(RunService.Heartbeat, function()
+        if not proj.hooked and os.clock() >= (proj.lookAt or 0) then
+            proj.lookAt = os.clock() + 2
+            pcall(hookDebris)
+        end
+        pcall(projFrame)
+    end)
+    onCleanup(function() proj.tracked, proj.count = {}, 0 end)
+    ParryGrp:AddButton({ Text = 'Show Projectile Stats', Func = function()
+        local rows = {}
+        for kind, st in pairs(proj.stats) do
+            rows[#rows + 1] = string.format('%s: seen %d, blocked %d (perfect %d, regular %d, lead %.2f)', kind, st.seen, st.blocks, st.perfect, st.blocked,
+                proj.leads[kind] or Options.BL_ProjLead.Value)
+        end
+        table.sort(rows)
+        Library:Notify(#rows > 0 and table.concat(rows, ' | ') or string.format('No projectile on course yet (%d tracked, %d seen)', proj.count, proj.seen), 12)
+    end })
+
     -- ---------------- hits I take: attribute them to an enemy animation, learn its timing, adjust the lead ----------------
     local function attributeHit(kind, amount)
         local now = os.clock()
@@ -2866,11 +3047,11 @@ do
             if kind == 'PerfectGuarded' then
                 parry.stats.perfect = parry.stats.perfect + 1
                 logParry('GUARD perfect')
-                attributeHit('perfect')
+                if not projVerdict('perfect') then attributeHit('perfect') end
             elseif kind == 'BlockedAttack' then
                 parry.stats.blocked = parry.stats.blocked + 1
                 logParry('GUARD blocked')
-                attributeHit('blocked')
+                if not projVerdict('blocked') then attributeHit('blocked') end
             elseif kind == 'ArmorBroken' then
                 parry.stats.broken = parry.stats.broken + 1
                 parry.holdUntil = 0
@@ -3496,7 +3677,7 @@ do
     end })
 end
 
-local BUILD_ID = 'bl-2026-12-06-h'   -- shown in the ESP tab and the console, so a screenshot tells which upload is running
+local BUILD_ID = 'bl-2026-12-06-i'   -- shown in the ESP tab and the console, so a screenshot tells which upload is running
 pcall(function() EspGrp:AddLabel('Build ' .. BUILD_ID) end)
 print('[Bloodlines] build ' .. BUILD_ID)
 local ESP_ALWAYS = { 'BL_EspPlayers', 'BL_EspSmart', 'BL_EspClan', 'BL_EspVillage', 'BL_EspChakraBar', 'BL_EspBlood', 'BL_EspBloodline' }
