@@ -281,6 +281,26 @@ function Pure.projectileKind(name, playerNames)
     return kind
 end
 
+-- A profile polluted by old attributions (a hit credited to the wrong animation gives a timing far from the real cluster). Keeps the
+-- samples within max(0.25 s, 35 %) of the median, resets the lead that bad outcomes had pushed around, and returns the cleaned profile
+-- plus how many samples were dropped; nil when fewer than 2 samples are left and no perfect guard backs the animation.
+function Pure.parryClean(profile)
+    local kept, dropped = {}, 0
+    if #profile.s >= 4 then
+        local med = Pure.median(profile.s)
+        local tol = math.max(0.25, 0.35 * med)
+        for _, v in ipairs(profile.s) do
+            if math.abs(v - med) <= tol then kept[#kept + 1] = v else dropped = dropped + 1 end
+        end
+    else
+        for _, v in ipairs(profile.s) do kept[#kept + 1] = v end
+    end
+    if #kept < 2 and (profile.p or 0) == 0 then return nil, dropped + #kept end
+    local clean = Pure.parryProfile(0.3)
+    clean.s, clean.h, clean.p, clean.g = kept, #kept, profile.p or 0, profile.g or 0
+    return clean, dropped
+end
+
 -- Good outcomes teach the parry model; bad ones (hit taken, guard broken, hit seen with no block) never do when "good outcomes only" is on.
 -- kind: the server's guard answers 'perfect' / 'blocked' for my own blocks, 'perfect' / 'regular' for blocks seen on other players.
 function Pure.isGoodOutcome(kind)
@@ -1611,10 +1631,10 @@ end
 --  accepts the position jump (BanMe reports are dropped by the hook while Block BanMe Reports is on).
 -- ================================================================
 
-RetreatGrp:AddToggle('BL_AutoSafety', { Text = 'Auto Safety (retreat on low HP)', Default = false,
+RetreatGrp:AddToggle('BL_AutoSafety', { Text = 'Auto Safety (retreat on low HP)', Default = true,
     Tooltip = 'Teleports to a far platform below the retreat HP and back once healed. Pauses every other mover meanwhile.' })
-RetreatGrp:AddSlider('BL_SafeEnterHP', { Text = 'Retreat Below HP %', Default = 35, Min = 5, Max = 90, Rounding = 0 })
-RetreatGrp:AddSlider('BL_SafeExitHP', { Text = 'Return At HP %', Default = 85, Min = 20, Max = 100, Rounding = 0 })
+RetreatGrp:AddSlider('BL_SafeEnterHP', { Text = 'Retreat Below HP %', Default = 50, Min = 5, Max = 90, Rounding = 0 })
+RetreatGrp:AddSlider('BL_SafeExitHP', { Text = 'Return At HP %', Default = 90, Min = 20, Max = 100, Rounding = 0 })
 RetreatGrp:AddDropdown('BL_SafeMode', { Text = 'Safe Spot', Default = 'Sky above you', Values = { 'Sky above you', 'Far away', 'Saved spot' } })
 RetreatGrp:AddSlider('BL_SafeDistance', { Text = 'Safe Spot Distance (studs)', Default = 3000, Min = 500, Max = 20000, Rounding = 0 })
 RetreatGrp:AddDivider()
@@ -3112,6 +3132,17 @@ do
     local loaded = loadModel()
     if loaded > 0 then Library:Notify('Auto Parry: loaded ' .. loaded .. ' trained animations') end
 
+    ParryGrp:AddButton({ Text = 'Clean Parry Model', Tooltip = 'Drops timing samples far from each animation\'s main cluster, resets the leads that bad outcomes moved, and removes animations left with under 2 samples. Run it once on a model trained before good-outcomes-only.', Func = function()
+        local before, removed, dropped, n = 0, 0, 0, 0
+        for id, profile in pairs(parry.model) do
+            before = before + 1
+            local clean, d = Pure.parryClean(profile)
+            dropped = dropped + (d or 0)
+            if clean then parry.model[id] = clean n = n + 1 else parry.model[id] = nil parry.learned[id] = nil removed = removed + 1 end
+        end
+        saveModel()
+        Library:Notify(string.format('Parry model cleaned: %d animations kept, %d removed, %d outlier samples dropped', n, removed, dropped), 10)
+    end })
     ParryGrp:AddButton({ Text = 'Show Parry Model', Func = function()
         local rows = {}
         for id, profile in pairs(parry.model) do rows[#rows + 1] = { id = id, profile = profile } end
@@ -3677,7 +3708,7 @@ do
     end })
 end
 
-local BUILD_ID = 'bl-2026-12-06-i'   -- shown in the ESP tab and the console, so a screenshot tells which upload is running
+local BUILD_ID = 'bl-2026-12-06-j'   -- shown in the ESP tab and the console, so a screenshot tells which upload is running
 pcall(function() EspGrp:AddLabel('Build ' .. BUILD_ID) end)
 print('[Bloodlines] build ' .. BUILD_ID)
 local ESP_ALWAYS = { 'BL_EspPlayers', 'BL_EspSmart', 'BL_EspClan', 'BL_EspVillage', 'BL_EspChakraBar', 'BL_EspBlood', 'BL_EspBloodline' }
@@ -4920,16 +4951,31 @@ local function travelToVillage(state, village)
     return true
 end
 
+-- Recording bl_1796517876: three mission fights ended knocked out, and each knock-out cost 10 life force (NewLifeForce 90, 80, 70) with a
+-- 100 HP character taking 16 to 20 per hit. While a mission runs Auto Safety is forced on with a higher floor; both are handed back.
 local function missionFarm(on, state)
     local farm = Toggles.BL_AutoFarm
     if on then
         rt.missionActive = true
         if state.farmWas == nil then state.farmWas = farm.Value end
         if not farm.Value then farm:SetValue(true) end
+        if state.safetyWas == nil then
+            state.safetyWas = { on = Toggles.BL_AutoSafety.Value, enter = Options.BL_SafeEnterHP.Value, exit = Options.BL_SafeExitHP.Value }
+            if not Toggles.BL_AutoSafety.Value then Toggles.BL_AutoSafety:SetValue(true) end
+            if Options.BL_SafeEnterHP.Value < 60 then Options.BL_SafeEnterHP:SetValue(60) end
+            if Options.BL_SafeExitHP.Value < 90 then Options.BL_SafeExitHP:SetValue(90) end
+        end
     else
         rt.missionActive = false
         if state.farmWas == false and farm.Value then farm:SetValue(false) end
         state.farmWas = nil
+        if state.safetyWas then
+            local was = state.safetyWas
+            state.safetyWas = nil
+            Options.BL_SafeEnterHP:SetValue(was.enter)
+            Options.BL_SafeExitHP:SetValue(was.exit)
+            if not was.on and Toggles.BL_AutoSafety.Value then Toggles.BL_AutoSafety:SetValue(false) end
+        end
     end
 end
 
