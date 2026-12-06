@@ -244,6 +244,12 @@ function Pure.parryAdjust(profile, outcome, cfg)
     end
 end
 
+-- Good outcomes teach the parry model; bad ones (hit taken, guard broken, hit seen with no block) never do when "good outcomes only" is on.
+-- kind: the server's guard answers 'perfect' / 'blocked' for my own blocks, 'perfect' / 'regular' for blocks seen on other players.
+function Pure.isGoodOutcome(kind)
+    return kind == 'perfect' or kind == 'blocked' or kind == 'regular'
+end
+
 -- Returns startDelay, hold, 'plan' ; or nil, 'few' (not enough samples) ; 'rare' (rarely connects) ; 'breaker' (it breaks my guard).
 -- startDelay counts from the animation's start: Block goes up `lead` before the earliest usual impact (25th percentile) and stays up
 -- until the late end of the impacts (90th percentile), so a multi-hit move is covered and a plain block still takes less damage
@@ -1873,11 +1879,18 @@ FarmGrp:AddToggle('BL_SmoothFollow', { Text = 'Smooth Follow (every frame, no st
 FarmGrp:AddSlider('BL_FollowSpeed', { Text = 'Follow Speed (studs/s) - uncalibrated', Default = 60, Min = 10, Max = 200, Rounding = 0 })
 FarmGrp:AddSlider('BL_HoverHeight', { Text = 'Hover Height Above Target (studs)', Default = 3, Min = 1, Max = 12, Rounding = 1,
     Tooltip = 'What you asked for. The game bans (2E) when nothing is within 9 studs below you for 5 s, so the follower measures the ground under the hover spot every frame and lowers it until the ground is within 7.5 studs. Directly above a mob counts as ground.' })
-FarmGrp:AddToggle('BL_HoverAim', { Text = 'Hover: aim at the target (pitch down too)', Default = true,
+FarmGrp:AddToggle('BL_HoverAim', { Text = 'Hover: tilt to aim at the target (off = stay upright, turn to face it)', Default = true,
     Tooltip = 'Faces the target\'s body, not just its direction on the ground. Off = turns left/right only.' })
 FarmGrp:AddToggle('BL_IdleHigh', { Text = 'Float high when not attacking', Default = true,
     Tooltip = 'While Auto Farm / Auto Target is on and there is no target to hit (between mobs, waiting, nothing loaded), you are lifted this high above the ground. You come down to the stand spot only when a target is picked, and swings are only sent from inside the attack reach. Turning Auto Farm off lowers you to the ground first. The game\'s airborne check (Offense 2E) is dropped on the way out by Block BanMe Reports, which this switches on; whether the server also checks height is UNVERIFIED.' })
 FarmGrp:AddSlider('BL_IdleHeight', { Text = 'Idle float height above ground (studs)', Default = 120, Min = 20, Max = 400, Rounding = 0 })
+FarmGrp:AddSlider('BL_PerchHeight', { Text = 'Perch height above the target while not striking (studs)', Default = 60, Min = 15, Max = 200, Rounding = 0,
+    Tooltip = 'Between swings you wait this high above the enemy (and PerchOffset to the side) and drop onto it only to swing.' })
+FarmGrp:AddSlider('BL_PerchOffset', { Text = 'Perch sideways offset (studs)', Default = 14, Min = 0, Max = 40, Rounding = 0,
+    Tooltip = 'Keeps you off the spot where a jumping enemy lands for its ground slam.' })
+FarmGrp:AddSlider('BL_StrikeSpeed', { Text = 'Strike / retreat speed (studs/s) - uncalibrated', Default = 250, Min = 60, Max = 600, Rounding = 0 })
+FarmGrp:AddToggle('BL_FarmNoclip', { Text = 'No collision with enemies while farming', Default = true,
+    Tooltip = 'Turns off collision on your character while Auto Farm / Auto Target runs, so a jumping enemy cannot land on you and treat you as ground. Whether the game still counts you as standing there is UNVERIFIED.' })
 FarmGrp:AddSlider('BL_IdleEngageRange', { Text = 'Swing only within (studs) while floating', Default = 30, Min = 8, Max = 80, Rounding = 0 })
 FarmGrp:AddSlider('BL_HoverOffset', { Text = 'Hover Horizontal Offset (studs)', Default = 2, Min = 0, Max = 10, Rounding = 1 })
 FarmGrp:AddSlider('BL_OrbitSpeed', { Text = 'Orbit Speed (deg/s)', Default = 180, Min = 30, Max = 720, Rounding = 0 })
@@ -1979,6 +1992,37 @@ do
             Options.BL_StandDistance.Value, Options.BL_StandHeight.Value, orbit)
     end
 
+    -- While following, the game's own turning must not fight the facing: Humanoid.AutoRotate off, and the game's FaceBG BodyGyro (it
+    -- turns the character toward the mouse while CharFacing is set, client script L19759) given no torque. Both are handed back.
+    local function holdFacing(state)
+        local _, hum, root = getCharacter()
+        if not hum then return end
+        if hum.AutoRotate then state.autoRotateWas = true hum.AutoRotate = false end
+        local bg = root and root:FindFirstChild('FaceBG')
+        if bg and bg.MaxTorque.Magnitude > 0 then
+            state.faceBG, state.faceTorque = bg, bg.MaxTorque
+            bg.MaxTorque = Vector3.new(0, 0, 0)
+        end
+    end
+    local function releaseFacing(state)
+        if state.autoRotateWas then
+            state.autoRotateWas = nil
+            local _, hum = getCharacter()
+            if hum then hum.AutoRotate = true end
+        end
+        if state.faceBG then
+            if state.faceBG.Parent then state.faceBG.MaxTorque = state.faceTorque end
+            state.faceBG, state.faceTorque = nil, nil
+        end
+    end
+
+    local function targetAirborne(target)
+        local ok, air = pcall(function()
+            return target.hum.FloorMaterial == Enum.Material.Air or target.root.AssemblyLinearVelocity.Y > 15
+        end)
+        return ok and air == true
+    end
+
     -- One frame of smooth follow. Returns false when nothing was moved.
     local function followFrame(state, owner, dt)
         if not state.following or rt.mover ~= owner then return false end
@@ -1992,7 +2036,12 @@ do
         local pos, tp = root.Position, target.root.Position
         local sx, sy, sz = standGoal(state.orbit, tp, target.root.CFrame.LookVector, pos)
         local hover = Options.BL_StandMode.Value == 'Hover'
-        if hover then
+        local floatMode = Toggles.BL_IdleHigh.Value
+        local perching = floatMode and os.clock() >= (state.strikeUntil or 0)
+        if perching then
+            -- waiting between swings: high above and to the side of the enemy (a jumping enemy lands on its own spot, not on mine)
+            sx, sy, sz = Pure.hoverStand(tp.X, tp.Y, tp.Z, pos.X, pos.Z, Options.BL_PerchOffset.Value, Options.BL_PerchHeight.Value)
+        elseif hover then
             local char = getCharacter()
             local ok, hit = pcall(function()
                 local params = RaycastParams.new()
@@ -2004,10 +2053,12 @@ do
             if ok and hit then distance = hit.Distance end
             sy = Pure.hoverGoalY(sy, tp.Y, distance, HOVER_MAX_ABOVE)
         end
-        local nx, ny, nz = Pure.stepToward(pos.X, pos.Y, pos.Z, sx, sy, sz, Options.BL_FollowSpeed.Value * dt)
+        local speed = floatMode and Options.BL_StrikeSpeed.Value or Options.BL_FollowSpeed.Value
+        local nx, ny, nz = Pure.stepToward(pos.X, pos.Y, pos.Z, sx, sy, sz, speed * dt)
         if not (Pure.isFinite(nx) and Pure.isFinite(ny) and Pure.isFinite(nz)) then return false end
         local here = Vector3.new(nx, ny, nz)
-        local aimY = (hover and Toggles.BL_HoverAim.Value) and tp.Y or ny
+        local aimY = ((hover or perching) and Toggles.BL_HoverAim.Value) and tp.Y or ny
+        holdFacing(state)
         root.CFrame = CFrame.new(here, Vector3.new(tp.X, aimY, tp.Z))
         zeroVelocity(root)
         rt.moverAt = os.clock()
@@ -2086,7 +2137,9 @@ do
             if math.sqrt((tp.X - origin.X) ^ 2 + (tp.Z - origin.Z) ^ 2) > FOLLOW_JUMP_DISTANCE then
                 if not travelTo(owner, CFrame.new(tp + Vector3.new(0, 3, 0))) then return interval, true end
             end
-            if swingAllowed() and inSwingReach(tp) then sendMelee() end
+            local ready = swingAllowed() and not (Toggles.BL_IdleHigh.Value and targetAirborne(target))
+            if ready and Toggles.BL_IdleHigh.Value then state.strikeUntil = now + 0.3 end   -- drop onto it for this swing, then back up
+            if ready and inSwingReach(tp) then sendMelee() end
             return interval, true
         end
         state.following = false
@@ -2114,6 +2167,7 @@ do
         local follower = RunService.Heartbeat:Connect(function(dt)
             if combatRun[kind] ~= mine then return end
             pcall(followFrame, state, owner, dt)
+            if not state.following then pcall(releaseFacing, state) end
         end)
         task.spawn(function()
             while combatRun[kind] == mine and toggle.Value do
@@ -2135,6 +2189,7 @@ do
             end
             state.following = false
             state.target = nil
+            pcall(releaseFacing, state)
             follower:Disconnect()
             rt.releaseMove(owner)
         end)
@@ -2208,6 +2263,15 @@ do
             lift.high = true
         end
         connect(RunService.Heartbeat, function(dt) pcall(lift.step, dt) end)
+        -- no collision with enemies while farming: set every Stepped, because the Humanoid turns collision back on each physics step
+        connect(RunService.Stepped, function()
+            if not (Toggles.BL_FarmNoclip.Value and combatOn()) then return end
+            local char = LocalPlayer.Character
+            if not char then return end
+            for _, part in ipairs(char:GetDescendants()) do
+                if part:IsA('BasePart') and part.CanCollide then part.CanCollide = false end
+            end
+        end)
         onCleanup(function()
             local _, _, root = getCharacter()
             if root and lift.high then
@@ -2432,6 +2496,8 @@ ParryGrp:AddToggle('BL_ParryFace', { Text = 'Face the attacker when blocking', D
 ParryGrp:AddToggle('BL_ParryOnMelee', { Text = 'Trigger: enemy MeleeCooldown on (never fired in the log)', Default = false })
 ParryGrp:AddToggle('BL_ParryOnSkill', { Text = 'Trigger: enemy CurrentSkill set', Default = true })
 ParryGrp:AddToggle('BL_ParryLog', { Text = 'Log animations, hits and my blocks', Default = true })
+ParryGrp:AddToggle('BL_ParryGoodOnly', { Text = 'Train only from good outcomes', Default = true,
+    Tooltip = 'Timing samples and lead changes come only from blocks that worked (perfect or regular guard), mine and other players\'. Hits taken with no block, broken guards and unblocked hits seen on others are never trained on. Trade-off: an animation whose block keeps failing stops improving.' })
 ParryGrp:AddToggle('BL_ParryWorld', { Text = 'Learn timings from everyone nearby', Default = true,
     Tooltip = 'Watches the animations of other players and NPCs around you and the hits that land on other players, and adds their timing to the same model as your own hits. Skips a hit when several fighters are close together. Untested in game.' })
 ParryGrp:AddSlider('BL_ParryWorldRange', { Text = 'Server learning range (studs, 0 = everyone loaded)', Default = 0, Min = 0, Max = 3000, Rounding = 0,
@@ -2760,7 +2826,6 @@ do
             profile = Pure.parryProfile(0.3)
             parry.model[r.id] = profile
         end
-        Pure.parryRecord(profile, pick.age)
         for _, token in ipairs(parry.pending) do
             if token.id == r.id then token.hit = true end
         end
@@ -2771,7 +2836,14 @@ do
         elseif not parry.blocking and parry.plan and parry.plan.id == r.id and now - parry.plan.at < PARRY_PENDING_WINDOW then
             outcome = 'late'
         end
-        if outcome then Pure.parryAdjust(profile, outcome, PARRY_PLAN) end
+        local goodOnly = Toggles.BL_ParryGoodOnly.Value
+        if goodOnly and not Pure.isGoodOutcome(kind) then
+            parry.stats.skippedBad = (parry.stats.skippedBad or 0) + 1
+            logParry(string.format('HIT (%s) %.2fs after %s anim id=%s: bad outcome (%s), not trained on', kind, pick.age, r.name, r.id, outcome or 'no guard'))
+        else
+            Pure.parryRecord(profile, pick.age)
+            if outcome then Pure.parryAdjust(profile, outcome, PARRY_PLAN) end
+        end
         logParry(string.format('HIT (%s)%s %.2fs after %s anim id=%s len=%.2f -> %s, lead now %.2f, %d samples', kind,
             amount and string.format(' -%.1f hp', amount) or '', pick.age, r.name, r.id, r.length, outcome or 'sample only', profile.lead, #profile.s))
         if kind ~= 'damage' and not parry.learned[r.id] then
@@ -3027,6 +3099,7 @@ do
             pick and string.format('%.3f', pick.age) or '-', pick and '' or (' (' .. tostring(why) .. ')')))
         if not pick then world.skipped = world.skipped + 1 return end
         local _, _, myRoot = getCharacter()
+        if Toggles.BL_ParryGoodOnly.Value and not Pure.isGoodOutcome(kind) then return end   -- only blocks that worked teach the model
         if isPlayerCharacter(model) and not (myRoot and vroot and (vroot.Position - myRoot.Position).Magnitude < 15) then
             worldTeach(model, pick)
         end
@@ -3423,7 +3496,7 @@ do
     end })
 end
 
-local BUILD_ID = 'bl-2026-12-06-g'   -- shown in the ESP tab and the console, so a screenshot tells which upload is running
+local BUILD_ID = 'bl-2026-12-06-h'   -- shown in the ESP tab and the console, so a screenshot tells which upload is running
 pcall(function() EspGrp:AddLabel('Build ' .. BUILD_ID) end)
 print('[Bloodlines] build ' .. BUILD_ID)
 local ESP_ALWAYS = { 'BL_EspPlayers', 'BL_EspSmart', 'BL_EspClan', 'BL_EspVillage', 'BL_EspChakraBar', 'BL_EspBlood', 'BL_EspBloodline' }
