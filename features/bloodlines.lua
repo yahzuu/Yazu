@@ -657,16 +657,26 @@ function Pure.missionClassify(kind, text)
         if string.find(lower, 'mission assigned', 1, true) then return 'assigned' end
         if string.find(lower, 'mission completed', 1, true) then return 'completed' end
         if string.find(lower, 'mission failed', 1, true) then return 'failed' end
+        -- refusals, texts from bl_1796515563
+        if string.find(lower, 'join the village', 1, true) then return 'wrongVillage' end
+        if string.find(lower, 'already have a mission', 1, true) then return 'busy' end
+        local amount, unit = string.match(lower, 'come back in (%d+) (%a+)')
+        if amount then
+            local minutes = tonumber(amount)
+            if string.sub(unit, 1, 4) == 'hour' then minutes = minutes * 60 elseif string.sub(unit, 1, 3) == 'sec' then minutes = minutes / 60 end
+            return 'cooldown', minutes
+        end
     end
     return nil
 end
 
--- m = { phase = 'clicked' | 'fight', since, marker, result }; cfg = { assignWait, maxSeconds }
--- Returns: 'wait' | 'travel' | 'noassign' | 'finish' | 'timeout' | 'fight'
+-- m = { phase = 'clicked' | 'fight', since, marker, result, refusal }; cfg = { assignWait, maxSeconds }
+-- Returns: 'wait' | 'travel' | 'refused' | 'noassign' | 'finish' | 'timeout' | 'fight'
 function Pure.missionNext(m, now, cfg)
     if m.result then return 'finish' end
     if m.phase == 'clicked' then
         if m.marker then return 'travel' end
+        if m.refusal then return 'refused' end
         if now - m.since >= cfg.assignWait then return 'noassign' end
         return 'wait'
     end
@@ -674,13 +684,38 @@ function Pure.missionNext(m, now, cfg)
     return 'fight'
 end
 
--- Boards the script has not been refused by recently, nearest first. boards = { {id, x, y, z}, ... }, skip = { id = untilTime }
-function Pure.pickBoard(boards, skip, now, ox, oy, oz)
-    local best, bestD
+-- GetPlayerList answers a table keyed by user id (as text) whose entries carry Village (bl_1796515563).
+function Pure.villageOf(list, userId)
+    if type(list) ~= 'table' then return nil end
+    local entry = list[tostring(userId)] or list[userId]
+    if type(entry) == 'table' and type(entry.Village) == 'string' and entry.Village ~= '' then return entry.Village end
+    return nil
+end
+
+function Pure.villageMatches(a, b)
+    if type(a) ~= 'string' or type(b) ~= 'string' or a == '' or b == '' then return false end
+    a, b = string.lower(a), string.lower(b)
+    return a == b or string.find(a, b, 1, true) ~= nil or string.find(b, a, 1, true) ~= nil
+end
+
+-- Nearest board the script has not been refused by recently. With a village: boards of that village first, then boards that
+-- state no village (the server decides), never a board that names another village. boards = { {id, x, y, z, village}, ... }
+function Pure.pickBoard(boards, skip, now, ox, oy, oz, village)
+    local best, bestD, bestRank
     for _, b in ipairs(boards) do
         if (skip[b.id] or 0) <= now then
-            local d = (b.x - ox) ^ 2 + (b.y - oy) ^ 2 + (b.z - oz) ^ 2
-            if not bestD or d < bestD then best, bestD = b, d end
+            local rank
+            if not village or village == '' then
+                rank = 1
+            elseif b.village and b.village ~= '' then
+                rank = Pure.villageMatches(b.village, village) and 1 or nil
+            else
+                rank = 2
+            end
+            if rank then
+                local d = (b.x - ox) ^ 2 + (b.y - oy) ^ 2 + (b.z - oz) ^ 2
+                if not bestRank or rank < bestRank or (rank == bestRank and d < bestD) then best, bestD, bestRank = b, d, rank end
+            end
         end
     end
     return best
@@ -2798,7 +2833,7 @@ EspGrp:AddSlider('BL_EspDistance', { Text = 'Max Distance', Default = 1000, Min 
 
 -- The player labels are always on: a saved config must not hide them (yours had half of them switched off). They are set on
 -- here, kept on for the first 20 s while configs autoload, and are not written to configs (see main.lua).
-local BUILD_ID = 'bl-2026-12-06-a'   -- shown in the ESP tab and the console, so a screenshot tells which upload is running
+local BUILD_ID = 'bl-2026-12-06-b'   -- shown in the ESP tab and the console, so a screenshot tells which upload is running
 pcall(function() EspGrp:AddLabel('Build ' .. BUILD_ID) end)
 print('[Bloodlines] build ' .. BUILD_ID)
 local ESP_ALWAYS = { 'BL_EspPlayers', 'BL_EspSmart', 'BL_EspClan', 'BL_EspVillage', 'BL_EspChakraBar', 'BL_EspBlood', 'BL_EspBloodline' }
@@ -3757,6 +3792,8 @@ AutoGrp:AddSlider('BL_QuestMaxMinutes', { Text = 'Give Up On A Quest After (min,
 AutoGrp:AddSlider('BL_QuestInterval', { Text = 'Quest Check Interval (s)', Default = 8, Min = 2, Max = 120, Rounding = 0 })
 AutoGrp:AddToggle('BL_QuestBoards', { Text = 'Mission boards first', Default = true,
     Tooltip = 'Auto Quest also takes missions from the Mission Boards: goes to the nearest board, clicks it, travels to the marker and fights there with Auto Farm (switched on for the mission). Runs when no NPC quest is being followed. Untested in game.' })
+AutoGrp:AddInput('BL_MissionVillage', { Default = '', Text = 'Mission village (empty = my own)', Placeholder = 'Rain, Sorythia, ...',
+    Tooltip = 'Boards only give missions to members of their village. Empty: the village the server lists for you (GetPlayerList).' })
 AutoGrp:AddSlider('BL_MissionMaxMinutes', { Text = 'Give Up On A Mission After (min, 0 = never)', Default = 6, Min = 0, Max = 20, Rounding = 0 })
 AutoGrp:AddToggle('BL_AutoQuest', { Text = 'Auto Quest (accept and turn in)', Default = false,
     Tooltip = 'Mission boards (if on), then NPC quests: GetQuestProgress for each listed quest and StartQuest when the status is Start. Statuses are logged. Untested in game.' })
@@ -3883,7 +3920,7 @@ end
 rt.mission = {}
 if DataEvent then
     connect(DataEvent.OnClientEvent, function(kind, a)
-        local what = Pure.missionClassify(kind, a)
+        local what, extra = Pure.missionClassify(kind, a)
         local m = rt.mission
         if what == 'marker' and typeof(a) == 'Vector3' then
             m.marker, m.markerAt = a, os.clock()
@@ -3891,24 +3928,113 @@ if DataEvent then
             m.clearedAt = os.clock()
         elseif what == 'completed' or what == 'failed' then
             m.result, m.resultAt = what, os.clock()
+        elseif what == 'wrongVillage' or what == 'busy' or what == 'cooldown' then
+            m.refusal, m.refusalMinutes = what, extra
         end
     end)
+end
+
+-- Boards by village. The Village attribute on the board or its Mission part comes from the old dump comment (BUILD.MissionModelName);
+-- the server's own refusal ("You need to join the Village ...") is the safety net when it is missing.
+local BOARD_FILE = 'Yazu/bloodlines_boards.json'
+rt.boardSpots = {}   -- village (lower case) -> { x, y, z }
+local function loadBoardSpots()
+    if type(readfile) ~= 'function' or type(isfile) ~= 'function' then return end
+    local okFile, exists = pcall(isfile, BOARD_FILE)
+    if not (okFile and exists) then return end
+    local okRead, body = pcall(readfile, BOARD_FILE)
+    local okJson, data = false, nil
+    if okRead then okJson, data = pcall(function() return HttpService:JSONDecode(body) end) end
+    if okJson and type(data) == 'table' then
+        for village, v in pairs(data) do
+            if type(village) == 'string' and type(v) == 'table' and Pure.isFinite(v.x) and Pure.isFinite(v.y) and Pure.isFinite(v.z) then
+                rt.boardSpots[village] = { x = v.x, y = v.y, z = v.z }
+            end
+        end
+    end
+end
+loadBoardSpots()
+local function saveBoardSpots()
+    if type(writefile) ~= 'function' then return end
+    local ok, json = pcall(function() return HttpService:JSONEncode(rt.boardSpots) end)
+    if not ok then return end
+    pcall(function() if type(isfolder) == 'function' and not isfolder('Yazu') then makefolder('Yazu') end end)
+    pcall(writefile, BOARD_FILE, json)
 end
 
 local function missionBoards()
     local list = {}
     local folder = workspace:FindFirstChild(BUILD.MissionBoards)
     if not folder then return list end
+    local changed = false
     for _, board in ipairs(folder:GetChildren()) do
         local mission = board:FindFirstChild(BUILD.MissionModelName)
         local detector = mission and mission:FindFirstChildOfClass('ClickDetector')
         local cf = pivotOf(board)
         if detector and cf then
             local p = cf.Position
-            list[#list + 1] = { id = board.Name .. '#' .. tostring(#list), board = board, detector = detector, cf = cf, x = p.X, y = p.Y, z = p.Z }
+            local village = (mission and mission:GetAttribute('Village')) or board:GetAttribute('Village')
+            if type(village) ~= 'string' then village = nil end
+            list[#list + 1] = { id = board.Name .. '@' .. math.floor(p.X) .. ',' .. math.floor(p.Z), board = board, detector = detector, cf = cf,
+                x = p.X, y = p.Y, z = p.Z, village = village }
+            if village and village ~= '' then
+                local key = string.lower(village)
+                local known = rt.boardSpots[key]
+                if not known or (known.x - p.X) ^ 2 + (known.z - p.Z) ^ 2 > 100 then
+                    rt.boardSpots[key] = { x = p.X, y = p.Y, z = p.Z }
+                    changed = true
+                end
+            end
         end
     end
+    if changed then saveBoardSpots() end
     return list
+end
+
+-- The player's own village: the override box, else GetPlayerList (the entry keyed by my user id has Village; bl_1796515563).
+local function myVillage(state)
+    local typed = Options.BL_MissionVillage and Options.BL_MissionVillage.Value or ''
+    if typed ~= '' then return typed end
+    local now = os.clock()
+    if state.village and now - (state.villageAt or 0) < 120 then return state.village end
+    local ok, list = pcall(function() return DataFunction:InvokeServer('GetPlayerList') end)
+    local found = ok and Pure.villageOf(list, LocalPlayer.UserId) or nil
+    if found then
+        if found ~= state.village then logQuest('my village is ' .. found) end
+        state.village, state.villageAt = found, now
+    end
+    return state.village
+end
+
+-- Location parts sit in a folder: Workspace.Locations.<Village name> (click path in bl_1796515563). Their height is not the ground height
+-- (a village part at y 405, the player at y -34), so the way down is a raycast. UNVERIFIED in game.
+local function travelToVillage(state, village)
+    local spot = rt.boardSpots[string.lower(village)]
+    local target
+    if spot then
+        target = Vector3.new(spot.x, spot.y + 3, spot.z)
+    else
+        local folder = workspace:FindFirstChild('Locations')
+        local part
+        if folder then
+            for _, child in ipairs(folder:GetChildren()) do
+                if Pure.villageMatches(child.Name, village) and child:IsA('BasePart') then part = child break end
+            end
+        end
+        if not part then return false, 'no location part for ' .. village end
+        local p = part.Position
+        rt.streamAround(p, 3)
+        local ground
+        pcall(function()
+            local hit = workspace:Raycast(Vector3.new(p.X, p.Y, p.Z), Vector3.new(0, -3000, 0))
+            if hit and hit.Position then ground = hit.Position end
+        end)
+        target = ground and (ground + Vector3.new(0, 4, 0)) or p
+    end
+    if not rt.tryMove('quest') then return false, 'busy moving' end
+    travelTo('quest', CFrame.new(target))
+    rt.releaseMove('quest')
+    return true
 end
 
 local function missionFarm(on, state)
@@ -3953,11 +4079,27 @@ local function missionPass(state)
         local _, _, root = getCharacter()
         if not root then return false end
         local o = root.Position
-        local pick = Pure.pickBoard(missionBoards(), state.boardSkip, now, o.X, o.Y, o.Z)
+        local village = myVillage(state)
+        local pick = Pure.pickBoard(missionBoards(), state.boardSkip, now, o.X, o.Y, o.Z, village)
+        local pickIsMine = pick and village and pick.village and Pure.villageMatches(pick.village, village)
+        if (not pick or (not pickIsMine and village and rt.boardSpots[string.lower(village)])) and village then
+            -- my village's board is not loaded: go to the village and look again on the next pass
+            state.trips = state.trips or {}
+            local trips = state.trips[village] or { n = 0, at = now }
+            if now - trips.at > 600 then trips = { n = 0, at = now } end
+            if trips.n < 3 then
+                trips.n = trips.n + 1
+                state.trips[village] = trips
+                local ok, why = travelToVillage(state, village)
+                logQuest(string.format('going to %s for its mission board (try %d): %s', village, trips.n, ok and 'ok' or tostring(why)))
+                state.mrest = now + BUILD.QuestPaceSeconds * 2
+                return false
+            end
+        end
         if not pick then
             if not state.warnedBoard then
                 state.warnedBoard = true
-                logQuest('no mission board is loaded; looking again in 60 s')
+                logQuest('no usable mission board is loaded (village ' .. tostring(village) .. '); looking again in 60 s')
             end
             state.mrest = now + 60
             return false
@@ -3976,16 +4118,25 @@ local function missionPass(state)
         task.wait(BUILD.QuestPaceSeconds)
         rt.mission = {}
         local ok = pcall(fireclickdetector, pick.detector)
-        logQuest(string.format('clicked mission board %s -> ok=%s', pick.board.Name, tostring(ok)))
+        logQuest(string.format('clicked mission board %s (village %s) -> ok=%s', pick.id, tostring(pick.village), tostring(ok)))
         state.mission = { phase = 'clicked', since = os.clock(), board = pick.id }
         rt.status.quest = 'mission: asking the board'
         return true
     end
 
     local m = rt.mission
-    ms.marker, ms.result = m.marker, m.result
+    ms.marker, ms.result, ms.refusal = m.marker, m.result, m.refusal
     local act = Pure.missionNext(ms, now, { assignWait = BUILD.MissionAssignWait, maxSeconds = Options.BL_MissionMaxMinutes.Value * 60 })
     if act == 'wait' then return true end
+    if act == 'refused' then
+        local wait
+        if ms.refusal == 'wrongVillage' then wait = 1800
+        elseif ms.refusal == 'cooldown' then wait = math.ceil((m.refusalMinutes or 30) * 60) + 10
+        else wait = 90 end
+        state.boardSkip[ms.board] = now + wait
+        missionEnd(state, string.format('the board refused (%s); skipping it for %d min', ms.refusal, math.ceil(wait / 60)), 5)
+        return true
+    end
     if act == 'noassign' then
         state.boardSkip[ms.board] = now + 120
         missionEnd(state, 'board gave no mission (will try another board or later)', 15)
