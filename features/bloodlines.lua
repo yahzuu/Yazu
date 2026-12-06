@@ -605,6 +605,87 @@ function Pure.questPlan(mode, typed, starter, index)
     return out
 end
 
+-- Value of a quest's reward table (GameManager.Quests[name].QuestGoodReward). Fragments weigh most, then reputation and Ryo; any
+-- other positive number (scrolls, gems) counts a little; Sins is ignored. The weights are my ordering choice, not game data.
+function Pure.questScore(reward)
+    if type(reward) ~= 'table' then return 0 end
+    local weight = { ChakraFragment = 100, ['Chakra Fragments'] = 100, ['Chakra Fragment'] = 100, Ryo = 0.2, Reputation = 3, Acumen = 0.5, Sins = 0 }
+    local score = 0
+    for key, value in pairs(reward) do
+        if type(value) == 'number' then
+            local w = weight[key]
+            if w == nil then w = 5 end
+            score = score + w * value
+        end
+    end
+    return score
+end
+
+-- list: { { quest, npc } }; defs: name -> quest definition. Drops quests the game blocks from auto start (when dropBlocked), and
+-- orders by reward (stable) when byReward.
+function Pure.questOrder(list, defs, byReward, dropBlocked)
+    local rows = {}
+    for i, entry in ipairs(list) do
+        local def = defs[entry.quest]
+        if not (dropBlocked and type(def) == 'table' and def.BlockAutoStart == true) then
+            rows[#rows + 1] = { entry = entry, i = i, score = byReward and Pure.questScore(type(def) == 'table' and def.QuestGoodReward or nil) or 0 }
+        end
+    end
+    table.sort(rows, function(a, b)
+        if a.score ~= b.score then return a.score > b.score end
+        return a.i < b.i
+    end)
+    local out = {}
+    for _, row in ipairs(rows) do out[#out + 1] = row.entry end
+    return out
+end
+
+-- A followed quest that is still Ongoing after `limit` seconds is given up on (0 = never).
+function Pure.questExpired(since, now, limit)
+    return limit > 0 and since ~= nil and now - since >= limit
+end
+
+-- Mission board missions. Event names and texts are from recorder logs (bl_1796470318, bl_1796469555):
+--   DataEvent 'addMissionMarker' (Vector3, Vector3) + Notification 'Mission Assigned. Please go to the marker!'
+--   DataEvent 'clearMissionMarkers' (the marker goes away when you get near it)
+--   Notification 'Mission Completed Successfully!' / 'Mission Failed!'
+function Pure.missionClassify(kind, text)
+    if kind == 'addMissionMarker' then return 'marker' end
+    if kind == 'clearMissionMarkers' then return 'clear' end
+    if kind == 'Notification' and type(text) == 'string' then
+        local lower = string.lower(text)
+        if string.find(lower, 'mission assigned', 1, true) then return 'assigned' end
+        if string.find(lower, 'mission completed', 1, true) then return 'completed' end
+        if string.find(lower, 'mission failed', 1, true) then return 'failed' end
+    end
+    return nil
+end
+
+-- m = { phase = 'clicked' | 'fight', since, marker, result }; cfg = { assignWait, maxSeconds }
+-- Returns: 'wait' | 'travel' | 'noassign' | 'finish' | 'timeout' | 'fight'
+function Pure.missionNext(m, now, cfg)
+    if m.result then return 'finish' end
+    if m.phase == 'clicked' then
+        if m.marker then return 'travel' end
+        if now - m.since >= cfg.assignWait then return 'noassign' end
+        return 'wait'
+    end
+    if cfg.maxSeconds > 0 and now - m.since >= cfg.maxSeconds then return 'timeout' end
+    return 'fight'
+end
+
+-- Boards the script has not been refused by recently, nearest first. boards = { {id, x, y, z}, ... }, skip = { id = untilTime }
+function Pure.pickBoard(boards, skip, now, ox, oy, oz)
+    local best, bestD
+    for _, b in ipairs(boards) do
+        if (skip[b.id] or 0) <= now then
+            local d = (b.x - ox) ^ 2 + (b.y - oy) ^ 2 + (b.z - oz) ^ 2
+            if not bestD or d < bestD then best, bestD = b, d end
+        end
+    end
+    return best
+end
+
 function Pure.parseQuestList(text)
     local list, seen = {}, {}
     for token in string.gmatch(text or '', '[^,;\n]+') do
@@ -722,6 +803,8 @@ local BUILD = {
 
     ItemDetectorName = 'ItemDetector', -- ClickDetector on Workspace.Gloweed (x1) and Workspace.Seaweed (x4), MaxActivationDistance 12 (dump 2 interactables)
     MissionModelName = 'Mission',      -- Mission Boards.<board>.Mission, attributes Mission and Village (dump 2 tree)
+    MissionAssignWait = 8,            -- seconds to wait for addMissionMarker after clicking the board (assumption; the log shows ~0.1-0.3 s)
+    MissionStayRadius = 90,           -- studs from the marker before the script goes back (assumption)
 
     -- Grip / carry: DataEvent:FireServer("Grip") L7219 and ("Carry") L7234, no arguments. The client precondition at L7218
     -- reads the LOCAL player's Settings (MeleeCooldown false, Gripping "None", Stunned false, ...); where that folder lives is UNVERIFIED.
@@ -1820,7 +1903,7 @@ do
                 if not isKnocked(entry) then usable[#usable + 1] = entry end
             end
             local mine = Options.BL_PriorityNames.Value
-            if kind == 'npc' and mine ~= '' then
+            if kind == 'npc' and mine ~= '' and not rt.missionActive then
                 local first = {}
                 for _, entry in ipairs(usable) do
                     if Pure.nameInList(entry.name, mine) then first[#first + 1] = entry end
@@ -2715,6 +2798,9 @@ EspGrp:AddSlider('BL_EspDistance', { Text = 'Max Distance', Default = 1000, Min 
 
 -- The player labels are always on: a saved config must not hide them (yours had half of them switched off). They are set on
 -- here, kept on for the first 20 s while configs autoload, and are not written to configs (see main.lua).
+local BUILD_ID = 'bl-2026-12-06-a'   -- shown in the ESP tab and the console, so a screenshot tells which upload is running
+pcall(function() EspGrp:AddLabel('Build ' .. BUILD_ID) end)
+print('[Bloodlines] build ' .. BUILD_ID)
 local ESP_ALWAYS = { 'BL_EspPlayers', 'BL_EspSmart', 'BL_EspClan', 'BL_EspVillage', 'BL_EspChakraBar', 'BL_EspBlood', 'BL_EspBloodline' }
 State.BloodlinesEspAlways = ESP_ALWAYS
 do
@@ -2724,6 +2810,7 @@ do
             if toggle and toggle.Value ~= true then toggle:SetValue(true) end
         end
     end
+    State.BloodlinesEnforceEsp = enforce   -- main.lua calls this again right after the config autoload
     enforce()
     task.spawn(function()
         local untilT = os.clock() + 20
@@ -3663,9 +3750,16 @@ end
 AutoGrp:AddDropdown('BL_QuestMode', { Text = 'Quests To Run', Default = 'Starter set', Values = { 'Starter set', 'All discovered', 'Typed list' },
     Tooltip = 'Starter set: repeatable early quests from your dumps, checked against the live game. All discovered: every quest the game lists (except proposals). Typed list: only the names below. Names typed below are always added.' })
 AutoGrp:AddInput('BL_QuestNames', { Default = '', Text = 'Extra quest names (optional)', Placeholder = 'Quest, Quest@Npc Name' })
+AutoGrp:AddToggle('BL_QuestByReward', { Text = 'Best-paying quests first', Default = true,
+    Tooltip = 'Orders the list by the rewards in the game\'s own quest table (fragments first). Not used for Typed list, which keeps your order. In All discovered, quests the game blocks from auto start are left out.' })
+AutoGrp:AddSlider('BL_QuestMaxMinutes', { Text = 'Give Up On A Quest After (min, 0 = never)', Default = 10, Min = 0, Max = 60, Rounding = 0,
+    Tooltip = 'Auto Quest follows one quest at a time. A quest whose goal needs something this script cannot do (a boss, an item) would block everything behind it, so after this time it is set aside for 30 minutes and the next quest is tried.' })
 AutoGrp:AddSlider('BL_QuestInterval', { Text = 'Quest Check Interval (s)', Default = 8, Min = 2, Max = 120, Rounding = 0 })
+AutoGrp:AddToggle('BL_QuestBoards', { Text = 'Mission boards first', Default = true,
+    Tooltip = 'Auto Quest also takes missions from the Mission Boards: goes to the nearest board, clicks it, travels to the marker and fights there with Auto Farm (switched on for the mission). Runs when no NPC quest is being followed. Untested in game.' })
+AutoGrp:AddSlider('BL_MissionMaxMinutes', { Text = 'Give Up On A Mission After (min, 0 = never)', Default = 6, Min = 0, Max = 20, Rounding = 0 })
 AutoGrp:AddToggle('BL_AutoQuest', { Text = 'Auto Quest (accept and turn in)', Default = false,
-    Tooltip = 'Calls GetQuestProgress for each listed quest and StartQuest when the status is Start. Statuses are logged. Untested in game.' })
+    Tooltip = 'Mission boards (if on), then NPC quests: GetQuestProgress for each listed quest and StartQuest when the status is Start. Statuses are logged. Untested in game.' })
 
 AutoGrp:AddToggle('BL_QuestAssist', { Text = 'Quest assist: grip knocked NPCs, pick up drops', Default = true,
     Tooltip = 'While Auto Quest is on, the Auto Grip and Auto Loot loops run even when their own toggles are off. Pair it with Auto Farm for kill quests.' })
@@ -3720,8 +3814,44 @@ local function questIndex(refresh)
     return index
 end
 
+-- The game's own quest definitions (rewards, BlockAutoStart, dialogue), read from the module that holds GameManager.Quests.
+local questDefsCache
+local function questDefs()
+    if questDefsCache then return questDefsCache end
+    local defs, count = {}, 0
+    if type(getloadedmodules) == 'function' then
+        local okModules, modules = pcall(getloadedmodules)
+        if okModules and type(modules) == 'table' then
+            for _, module in ipairs(modules) do
+                local ok, data = pcall(require, module)
+                if ok and type(data) == 'table' and type(rawget(data, 'Quests')) == 'table' then
+                    for name, def in pairs(data.Quests) do
+                        if type(name) == 'string' and type(def) == 'table' then defs[name] = def count = count + 1 end
+                    end
+                    if count > 0 then break end
+                end
+            end
+        end
+    end
+    if count > 0 then questDefsCache = defs end
+    return defs
+end
+
 local function activeQuestList()
-    return Pure.questPlan(Options.BL_QuestMode.Value, Pure.parseQuestList(Options.BL_QuestNames.Value), BUILD.StarterQuests, questIndex(false))
+    local mode = Options.BL_QuestMode.Value
+    local list = Pure.questPlan(mode, Pure.parseQuestList(Options.BL_QuestNames.Value), BUILD.StarterQuests, questIndex(false))
+    local defs = questDefs()
+    if next(defs) then
+        list = Pure.questOrder(list, defs, Toggles.BL_QuestByReward.Value and mode ~= 'Typed list', mode == 'All discovered')
+    end
+    return list
+end
+
+local function questHint(name)
+    local def = questDefs()[name]
+    local text = def and (def.OngoingResponse or def.StartResponse)
+    if type(text) ~= 'string' then return nil end
+    return (string.gsub(string.gsub(text, '<[^>]+>', ''), '%s+', ' '))
 end
 
 AutoGrp:AddButton({ Text = 'Show Quest List', Func = function()
@@ -3745,7 +3875,155 @@ local function probeQuest(name)
     return ok, status
 end
 
+-- ---------- Mission Boards ----------
+-- Flow (recorder logs): click Workspace.Mission Boards.<board>.Mission.ClickDetector -> the server answers with
+-- addMissionMarker + 'Mission Assigned' -> go to the marker (the boss spawns when you get close) -> kill it ->
+-- 'Mission Completed Successfully!'. A mission that is not reached in time ends with 'Mission Failed!' (about 66 s in one log).
+-- UNVERIFIED in game: that fireclickdetector is accepted, that every mission is a kill mission, the time limit and the repeat delay.
+rt.mission = {}
+if DataEvent then
+    connect(DataEvent.OnClientEvent, function(kind, a)
+        local what = Pure.missionClassify(kind, a)
+        local m = rt.mission
+        if what == 'marker' and typeof(a) == 'Vector3' then
+            m.marker, m.markerAt = a, os.clock()
+        elseif what == 'clear' then
+            m.clearedAt = os.clock()
+        elseif what == 'completed' or what == 'failed' then
+            m.result, m.resultAt = what, os.clock()
+        end
+    end)
+end
+
+local function missionBoards()
+    local list = {}
+    local folder = workspace:FindFirstChild(BUILD.MissionBoards)
+    if not folder then return list end
+    for _, board in ipairs(folder:GetChildren()) do
+        local mission = board:FindFirstChild(BUILD.MissionModelName)
+        local detector = mission and mission:FindFirstChildOfClass('ClickDetector')
+        local cf = pivotOf(board)
+        if detector and cf then
+            local p = cf.Position
+            list[#list + 1] = { id = board.Name .. '#' .. tostring(#list), board = board, detector = detector, cf = cf, x = p.X, y = p.Y, z = p.Z }
+        end
+    end
+    return list
+end
+
+local function missionFarm(on, state)
+    local farm = Toggles.BL_AutoFarm
+    if on then
+        rt.missionActive = true
+        if state.farmWas == nil then state.farmWas = farm.Value end
+        if not farm.Value then farm:SetValue(true) end
+    else
+        rt.missionActive = false
+        if state.farmWas == false and farm.Value then farm:SetValue(false) end
+        state.farmWas = nil
+    end
+end
+
+local function missionEnd(state, why, backoff)
+    logQuest('mission ended: ' .. why)
+    missionFarm(false, state)
+    state.mission = nil
+    state.mrest = os.clock() + backoff
+    rt.status.quest = 'mission ' .. why
+end
+
+-- Returns true while a mission owns this pass (NPC quests wait).
+local function missionPass(state)
+    if not (Toggles.BL_QuestBoards and Toggles.BL_QuestBoards.Value) then
+        if state.mission then missionEnd(state, 'switched off', 0) end
+        return false
+    end
+    local now = os.clock()
+    local ms = state.mission
+    if not ms then
+        if state.current or now < (state.mrest or 0) then return false end
+        if type(fireclickdetector) ~= 'function' then
+            if not state.noClick then
+                state.noClick = true
+                Library:Notify('Mission boards need fireclickdetector, which this executor lacks')
+            end
+            return false
+        end
+        state.boardSkip = state.boardSkip or {}
+        local _, _, root = getCharacter()
+        if not root then return false end
+        local o = root.Position
+        local pick = Pure.pickBoard(missionBoards(), state.boardSkip, now, o.X, o.Y, o.Z)
+        if not pick then
+            if not state.warnedBoard then
+                state.warnedBoard = true
+                logQuest('no mission board is loaded; looking again in 60 s')
+            end
+            state.mrest = now + 60
+            return false
+        end
+        state.warnedBoard = nil
+        if not rt.tryMove('quest') then return false end
+        local near, whoNear = rt.playerNear(pick.cf.Position, Options.BL_AvoidRange.Value)
+        if near then
+            rt.releaseMove('quest')
+            logQuest(string.format('%s is near the mission board; trying again in 20 s', tostring(whoNear)))
+            state.mrest = now + 20
+            return false
+        end
+        travelTo('quest', pick.cf + Vector3.new(0, 3, 0))
+        rt.releaseMove('quest')
+        task.wait(BUILD.QuestPaceSeconds)
+        rt.mission = {}
+        local ok = pcall(fireclickdetector, pick.detector)
+        logQuest(string.format('clicked mission board %s -> ok=%s', pick.board.Name, tostring(ok)))
+        state.mission = { phase = 'clicked', since = os.clock(), board = pick.id }
+        rt.status.quest = 'mission: asking the board'
+        return true
+    end
+
+    local m = rt.mission
+    ms.marker, ms.result = m.marker, m.result
+    local act = Pure.missionNext(ms, now, { assignWait = BUILD.MissionAssignWait, maxSeconds = Options.BL_MissionMaxMinutes.Value * 60 })
+    if act == 'wait' then return true end
+    if act == 'noassign' then
+        state.boardSkip[ms.board] = now + 120
+        missionEnd(state, 'board gave no mission (will try another board or later)', 15)
+        return true
+    end
+    if act == 'finish' then
+        if ms.result == 'completed' then rt.status.finished = rt.status.finished + 1 end
+        missionEnd(state, tostring(ms.result), ms.result == 'completed' and 5 or 30)
+        return true
+    end
+    if act == 'timeout' then
+        missionEnd(state, 'gave up after ' .. Options.BL_MissionMaxMinutes.Value .. ' min', 120)
+        return true
+    end
+    local _, _, root = getCharacter()
+    if not root then return true end
+    if act == 'travel' then
+        ms.phase, ms.since = 'fight', now
+        if rt.tryMove('quest') then
+            travelTo('quest', CFrame.new(ms.marker + Vector3.new(0, 3, 0)))
+            rt.releaseMove('quest')
+        end
+        missionFarm(true, state)
+        logQuest(string.format('mission assigned; marker at %d, %d, %d; fighting there', ms.marker.X, ms.marker.Y, ms.marker.Z))
+        rt.status.quest = 'mission: at the marker'
+        return true
+    end
+    -- fight: Auto Farm does the killing; come back if it wandered off
+    if ms.marker and (root.Position - ms.marker).Magnitude > BUILD.MissionStayRadius and rt.tryMove('quest') then
+        travelTo('quest', CFrame.new(ms.marker + Vector3.new(0, 3, 0)))
+        rt.releaseMove('quest')
+    end
+    rt.status.quest = string.format('mission: fighting (%d s)', math.floor(now - ms.since))
+    return true
+end
+
 local function questPass(state)
+    if missionPass(state) then return end
     local list = activeQuestList()
     if #list == 0 then
         if not state.warned then
@@ -3761,7 +4039,14 @@ local function questPass(state)
     if state.current then
         local ok, status = probeQuest(state.current)
         if not ok then return end
-        if status == BUILD.QuestStatusOngoing then return end
+        if status == BUILD.QuestStatusOngoing then
+            if Pure.questExpired(state.currentSince, now, Options.BL_QuestMaxMinutes.Value * 60) then
+                logQuest(string.format('%s is still Ongoing after %d min; setting it aside for 30 min and moving on', state.current, Options.BL_QuestMaxMinutes.Value))
+                state.rest[state.current] = now + 1800
+                state.current, state.currentSince = nil, nil
+            end
+            return
+        end
         if Pure.questFinished(status, BUILD.QuestFinishedPrefix) then
             pcall(function() return DataFunction:InvokeServer(BUILD.QuestProgressAction, state.current) end)
             logQuest(state.current .. ' finished (' .. tostring(status) .. ')')
@@ -3812,10 +4097,12 @@ local function questPass(state)
                 logQuest(string.format('%s StartQuest -> ok=%s', entry.quest, tostring(ok2)))
                 state.starts[#state.starts + 1] = os.clock()
                 rt.status.started = rt.status.started + 1
-                state.current = entry.quest
+                state.current, state.currentSince = entry.quest, os.clock()
+                local hint = questHint(entry.quest)
+                if hint then logQuest(entry.quest .. ' - the game says: ' .. hint) end
                 return
             elseif ok and status == BUILD.QuestStatusOngoing then
-                state.current = entry.quest
+                state.current, state.currentSince = entry.quest, os.clock()
                 logQuest(entry.quest .. ' already Ongoing; following it')
                 return
             elseif ok and Pure.questFinished(status, BUILD.QuestFinishedPrefix) then
@@ -3834,6 +4121,11 @@ do
     Toggles.BL_AutoQuest:OnChanged(function()
         run = run + 1
         local mine = run
+        if rt.missionState then
+            -- hand Auto Farm back to how it was, even when the old loop is stuck inside a wait
+            missionFarm(false, rt.missionState)
+            rt.missionState.mission = nil
+        end
         if not Toggles.BL_AutoQuest.Value then return end
         if not DataFunction then
             Library:Notify('Auto Quest unavailable: DataFunction missing')
@@ -3842,6 +4134,7 @@ do
         end
         task.spawn(function()
             local state, warnedError = {}, false
+            rt.missionState = state
             while run == mine and Toggles.BL_AutoQuest.Value do
                 if getCharacter() and not rt.safety.active then
                     local called, err = pcall(questPass, state)
@@ -3850,11 +4143,15 @@ do
                         Library:Notify('Auto Quest error: ' .. tostring(err))
                     end
                 end
-                task.wait(Options.BL_QuestInterval.Value)
+                task.wait(state.mission and 2 or Options.BL_QuestInterval.Value)
             end
+            missionFarm(false, state)
         end)
     end)
-    onCleanup(function() run = run + 1 end)
+    onCleanup(function()
+        run = run + 1
+        if rt.missionState then missionFarm(false, rt.missionState) end
+    end)
 end
 
 local function ensureFolder()
