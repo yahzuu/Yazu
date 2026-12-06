@@ -276,6 +276,37 @@ function Pure.pickAttacker(cands, profiles, tol, window)
     return nil
 end
 
+-- A hit landed on someone else (victim). cands: newest first, { id, age, who, dist, attack } with dist = attacker to victim now.
+-- Attribution is only made when it is safe: an animation whose trained timing matches the age wins; otherwise exactly one attacker
+-- must be in reach (several fighters at once make the guess unreliable). Returns { id, age, who } or nil, reason.
+function Pure.worldPick(cands, victim, profiles, tol, window, reach)
+    local usable, attackers, nAttackers = {}, {}, 0
+    for _, c in ipairs(cands) do
+        if c.who ~= victim and c.age <= window and c.dist <= reach then
+            usable[#usable + 1] = c
+            if not attackers[c.who] then attackers[c.who] = true nAttackers = nAttackers + 1 end
+        end
+    end
+    if #usable == 0 then return nil, 'none' end
+    local best, bestGap
+    for _, c in ipairs(usable) do
+        local prof = profiles[c.id]
+        if prof and #prof.s >= 2 then
+            local gap = math.abs(c.age - Pure.median(prof.s))
+            if gap <= tol and (not bestGap or gap < bestGap) then best, bestGap = c, gap end
+        end
+    end
+    if best then return best end
+    if nAttackers > 1 then return nil, 'ambiguous' end
+    for _, c in ipairs(usable) do
+        if c.age <= 0.9 then return c end
+    end
+    for _, c in ipairs(usable) do
+        if c.attack then return c end
+    end
+    return nil, 'none'
+end
+
 -- Accepts a decoded profile from the saved file; returns a clean profile or nil.
 function Pure.parrySanitize(data, minLead, maxLead)
     if type(data) ~= 'table' or type(data.s) ~= 'table' then return nil end
@@ -2240,6 +2271,9 @@ ParryGrp:AddToggle('BL_ParryFace', { Text = 'Face the attacker when blocking', D
 ParryGrp:AddToggle('BL_ParryOnMelee', { Text = 'Trigger: enemy MeleeCooldown on (never fired in the log)', Default = false })
 ParryGrp:AddToggle('BL_ParryOnSkill', { Text = 'Trigger: enemy CurrentSkill set', Default = true })
 ParryGrp:AddToggle('BL_ParryLog', { Text = 'Log animations, hits and my blocks', Default = false })
+ParryGrp:AddToggle('BL_ParryWorld', { Text = 'Learn timings from everyone nearby', Default = true,
+    Tooltip = 'Watches the animations of other players and NPCs around you and the hits that land on other players, and adds their timing to the same model as your own hits. Skips a hit when several fighters are close together. Untested in game.' })
+ParryGrp:AddSlider('BL_ParryWorldRange', { Text = 'Server learning range (studs)', Default = 200, Min = 50, Max = 500, Rounding = 0 })
 
 -- Recordings (bl_1796469555, bl_1796470318, PlaceVersion 1672): every Block call sets the character attribute PBCooldown for about
 -- 0.6 s (0.53 to 0.62 s in 20 calls); a hit inside that window answers PerfectGuarded, a later one BlockedAttack. Block answers
@@ -2692,6 +2726,159 @@ do
     end
     connect(LocalPlayer.CharacterAdded, watchMyHealth)
     if LocalPlayer.Character then watchMyHealth(LocalPlayer.Character) end
+
+    -- ---------------- learning from everyone nearby ----------------
+    -- Every other character within range is watched: its animations are remembered, and when a PLAYER (not me) loses health the hit is
+    -- attributed to the animation that fits (Pure.worldPick). The timing goes into the same model as my own hits. Limits: only
+    -- unblocked hits drop health, so blocks of others are not seen; the guess is skipped when several fighters are close together;
+    -- NPC victims and victims within 15 studs of me are skipped because those hits are mostly mine. UNVERIFIED in game.
+    local WORLD_CAP, WORLD_WINDOW, WORLD_REACH, WORLD_LEARN_AT = 40, PARRY_ATTRIBUTE_WINDOW, 22, 3
+    local world = { watched = {}, recent = {}, hist = {}, counts = {}, hits = 0, victims = {}, ids = {}, attributed = 0, skipped = 0, n = 0 }
+    parry.world = world
+
+    local function worldEnabled() return Toggles.BL_ParryWorld ~= nil and Toggles.BL_ParryWorld.Value == true end
+
+    local function worldUnwatch(model)
+        local entry = world.watched[model]
+        if not entry then return end
+        for _, conn in ipairs(entry) do conn:Disconnect() end
+        world.watched[model] = nil
+        world.n = world.n - 1
+        world.hist[model] = nil
+    end
+
+    local function worldOnAnim(model, track)
+        if not worldEnabled() then return end
+        local anim = track.Animation
+        local info = { id = anim and anim.AnimationId, looped = track.Looped, length = track.Length, priority = track.Priority and track.Priority.Value }
+        local id = Pure.animId(info.id)
+        if not id then return end
+        local isAttack = Pure.isAttackAnimation(info, parryConfig())
+        local now = os.clock()
+        local recent = world.recent
+        recent[#recent + 1] = { t = now, id = id, who = model.Name, model = model, length = info.length, looped = info.looped,
+            rank = Pure.priorityRank(info.priority), attack = isAttack }
+        while #recent > 0 and (now - recent[1].t > WORLD_WINDOW or #recent > 300) do table.remove(recent, 1) end
+    end
+
+    local function worldOnHurt(model, amount)
+        if not worldEnabled() or not isPlayerCharacter(model) then return end
+        local now = os.clock()
+        local vroot = model:FindFirstChild('HumanoidRootPart')
+        local _, _, myRoot = getCharacter()
+        if not vroot then return end
+        if myRoot and (vroot.Position - myRoot.Position).Magnitude < 15 then world.skipped = world.skipped + 1 return end
+        local history = world.hist[model] or {}
+        world.hist[model] = history
+        local tick = Pure.isDamageTick(history, now, amount, 0.8)
+        history[#history + 1] = { t = now, amount = amount }
+        while #history > 8 do table.remove(history, 1) end
+        if tick then return end
+        local cfg = parryConfig()
+        local cands = {}
+        for i = #world.recent, 1, -1 do
+            local r = world.recent[i]
+            local age = now - r.t
+            if age > WORLD_WINDOW then break end
+            local aroot = r.model and r.model.Parent and r.model:FindFirstChild('HumanoidRootPart')
+            if aroot and not r.looped and r.rank >= 0 and r.length >= cfg.minLength and r.length <= cfg.maxLength then
+                cands[#cands + 1] = { id = r.id, age = age, who = r.who, attack = r.attack, dist = (aroot.Position - vroot.Position).Magnitude, entry = r }
+            end
+        end
+        local pick, why = Pure.worldPick(cands, model.Name, parry.model, 0.35, WORLD_WINDOW, WORLD_REACH)
+        if not pick then
+            world.skipped = world.skipped + 1
+            logParry(string.format('world: %s lost %.1f hp, not attributed (%s)', model.Name, amount, tostring(why)))
+            return
+        end
+        local profile = parry.model[pick.id]
+        if not profile then
+            profile = Pure.parryProfile(0.3)
+            parry.model[pick.id] = profile
+        end
+        Pure.parryRecord(profile, pick.age)
+        world.hits = world.hits + 1
+        world.victims[model.Name] = true
+        world.counts[pick.id] = (world.counts[pick.id] or 0) + 1
+        if not world.ids[pick.id] then world.ids[pick.id] = true end
+        logParry(string.format('world: %s hit %.2fs after %s anim id=%s (%d samples)', model.Name, pick.age, pick.who, pick.id, #profile.s))
+        if world.counts[pick.id] >= WORLD_LEARN_AT and not parry.learned[pick.id] then
+            parry.learned[pick.id] = true
+            logParry('LEARNED ' .. pick.id .. ' (seen on other players)')
+        end
+        parry.markDirty()
+    end
+
+    local function worldWatch(model)
+        if world.watched[model] or world.n >= WORLD_CAP then return end
+        local entry = {}
+        world.watched[model] = entry
+        world.n = world.n + 1
+        entry[#entry + 1] = model.AncestryChanged:Connect(function(_, parent)
+            if not parent then worldUnwatch(model) end
+        end)
+        task.spawn(function()
+            local hum = model:WaitForChild('Humanoid', 10)
+            if not hum or world.watched[model] ~= entry then return end
+            local animator = hum:FindFirstChildOfClass('Animator') or hum:WaitForChild('Animator', 3)
+            if world.watched[model] ~= entry then return end
+            entry[#entry + 1] = (animator or hum).AnimationPlayed:Connect(function(track) worldOnAnim(model, track) end)
+            local last = hum.Health
+            entry[#entry + 1] = hum.HealthChanged:Connect(function(health)
+                if health < last - 0.5 then worldOnHurt(model, last - health) end
+                last = health
+            end)
+        end)
+    end
+
+    local worldRun = 0
+    local function worldScan()
+        local _, _, myRoot = getCharacter()
+        if not myRoot then return end
+        local range = Options.BL_ParryWorldRange.Value
+        for _, child in ipairs(workspace:GetChildren()) do
+            if child:IsA('Model') and child ~= LocalPlayer.Character and string.sub(child.Name, 1, 3) ~= 'Old' then
+                local root = child:FindFirstChild('HumanoidRootPart')
+                if root and child:FindFirstChild('Humanoid') then
+                    local d = (root.Position - myRoot.Position).Magnitude
+                    if d <= range then worldWatch(child) end
+                end
+            end
+        end
+        for model in pairs(world.watched) do
+            local root = model:FindFirstChild('HumanoidRootPart')
+            if not root or (root.Position - myRoot.Position).Magnitude > range * 1.4 then worldUnwatch(model) end
+        end
+    end
+    local function worldRefresh()
+        worldRun = worldRun + 1
+        local mine = worldRun
+        if not worldEnabled() then
+            for model in pairs(world.watched) do worldUnwatch(model) end
+            world.recent = {}
+            return
+        end
+        task.spawn(function()
+            while worldRun == mine and worldEnabled() do
+                pcall(worldScan)
+                task.wait(4)
+            end
+        end)
+    end
+    Toggles.BL_ParryWorld:OnChanged(worldRefresh)
+    worldRefresh()
+    onCleanup(function()
+        worldRun = worldRun + 1
+        for model in pairs(world.watched) do worldUnwatch(model) end
+    end)
+
+    ParryGrp:AddButton({ Text = 'Show Server Learning', Func = function()
+        local victims, ids = 0, 0
+        for _ in pairs(world.victims) do victims = victims + 1 end
+        for _ in pairs(world.ids) do ids = ids + 1 end
+        Library:Notify(string.format('Server learning: watching %d characters; %d hits on %d other players taught %d animations; %d skipped (ambiguous, too close to me or ticks)',
+            world.n, world.hits, victims, ids, world.skipped), 10)
+    end })
 
     ParryGrp:AddButton({ Text = 'Save Parry Log', Func = function()
         if type(writefile) ~= 'function' or type(makefolder) ~= 'function' then
