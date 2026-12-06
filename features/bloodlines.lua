@@ -3423,7 +3423,7 @@ do
     end })
 end
 
-local BUILD_ID = 'bl-2026-12-06-f'   -- shown in the ESP tab and the console, so a screenshot tells which upload is running
+local BUILD_ID = 'bl-2026-12-06-g'   -- shown in the ESP tab and the console, so a screenshot tells which upload is running
 pcall(function() EspGrp:AddLabel('Build ' .. BUILD_ID) end)
 print('[Bloodlines] build ' .. BUILD_ID)
 local ESP_ALWAYS = { 'BL_EspPlayers', 'BL_EspSmart', 'BL_EspClan', 'BL_EspVillage', 'BL_EspChakraBar', 'BL_EspBlood', 'BL_EspBloodline' }
@@ -4687,6 +4687,28 @@ local function missionEnd(state, why, backoff)
     rt.status.quest = 'mission ' .. why
 end
 
+-- The game keeps the marker of a running mission as workspace.Debris.MissionContainer (a Part at the marker position, destroyed by
+-- clearMissionMarkers; client script L15849). That is how a mission started before this script looked is found again.
+local function activeMissionMarker()
+    local debris = workspace:FindFirstChild('Debris')
+    if not debris then return nil end
+    for _, child in ipairs(debris:GetChildren()) do
+        if child.Name == 'MissionContainer' and child:IsA('BasePart') then
+            local p = child.Position
+            if Pure.isFinite(p.X) and Pure.isFinite(p.Y) and Pure.isFinite(p.Z) then return p end
+        end
+    end
+    return nil
+end
+
+local function missionResume(state, marker, why)
+    rt.mission = { marker = marker, markerAt = os.clock() }
+    state.mission = { phase = 'fight', since = os.clock(), board = state.mission and state.mission.board or 'resumed', marker = marker }
+    missionFarm(true, state)
+    logQuest(string.format('%s; resuming the running mission, marker at %d, %d, %d', why, marker.X, marker.Y, marker.Z))
+    rt.status.quest = 'mission: resumed'
+end
+
 -- Returns true while a mission owns this pass (NPC quests wait).
 local function missionPass(state)
     if not (Toggles.BL_QuestBoards and Toggles.BL_QuestBoards.Value) then
@@ -4697,6 +4719,12 @@ local function missionPass(state)
     local ms = state.mission
     if not ms then
         if now < (state.mrest or 0) then return false end
+        -- a mission is already running (started earlier, or given up on by the timer): finish it, do not ask the board again
+        local running = activeMissionMarker()
+        if running then
+            missionResume(state, running, 'the game still shows a mission marker')
+            return true
+        end
         if type(fireclickdetector) ~= 'function' then
             if not state.noClick then
                 state.noClick = true
@@ -4804,6 +4832,15 @@ local function missionPass(state)
     ms.marker, ms.result, ms.refusal = m.marker, m.result, m.refusal
     local act = Pure.missionNext(ms, now, { assignWait = BUILD.MissionAssignWait, maxSeconds = Options.BL_MissionMaxMinutes.Value * 60 })
     if act == 'wait' then return true end
+    if act == 'refused' and ms.refusal == 'busy' then
+        -- "You already have a mission!": carry on with that one
+        local running = activeMissionMarker()
+        if running then
+            missionResume(state, running, 'the board says I already have a mission')
+            return true
+        end
+        logQuest('the board says I already have a mission, but no marker is on screen; skipping boards for 90 s')
+    end
     if act == 'refused' then
         local wait
         if ms.refusal == 'wrongVillage' then wait = 1800
