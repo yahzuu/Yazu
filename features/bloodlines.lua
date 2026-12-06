@@ -3020,7 +3020,7 @@ EspGrp:AddSlider('BL_EspDistance', { Text = 'Max Distance', Default = 1000, Min 
 
 -- The player labels are always on: a saved config must not hide them (yours had half of them switched off). They are set on
 -- here, kept on for the first 20 s while configs autoload, and are not written to configs (see main.lua).
-local BUILD_ID = 'bl-2026-12-06-b'   -- shown in the ESP tab and the console, so a screenshot tells which upload is running
+local BUILD_ID = 'bl-2026-12-06-c'   -- shown in the ESP tab and the console, so a screenshot tells which upload is running
 pcall(function() EspGrp:AddLabel('Build ' .. BUILD_ID) end)
 print('[Bloodlines] build ' .. BUILD_ID)
 local ESP_ALWAYS = { 'BL_EspPlayers', 'BL_EspSmart', 'BL_EspClan', 'BL_EspVillage', 'BL_EspChakraBar', 'BL_EspBlood', 'BL_EspBloodline' }
