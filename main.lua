@@ -23,7 +23,7 @@ local State    = load('core/state.lua')
 local RunService       = Services.RunService
 local UserInputService = Services.UserInputService
 
-local Window = Library:CreateWindow({ Title = 'Yazu 0.01294 ', Center = true, AutoShow = true })
+local Window = Library:CreateWindow({ Title = 'Yazu 0.01295 ', Center = true, AutoShow = true })
 
 UserInputService.MouseIcon = ''
 RunService.RenderStepped:Connect(function()
@@ -97,6 +97,11 @@ end
 local isAOT = placeId == 13379349730 or placeId == 14916516914 or game.GameId == 4658598196
 if isAOT then
     Tabs.AOT = Window:AddTab('AOT')
+end
+-- Volleyball Legends: PlaceId 73956553001240, GameId 6931042565 (dump manifest, placeVersion 4166).
+local isVolleyball = placeId == 73956553001240 or game.GameId == 6931042565
+if isVolleyball then
+    Tabs.Volleyball = Window:AddTab('Volleyball')
 end
 -- UI Settings must always be last
 Tabs['UI Settings'] = Window:AddTab('UI Settings')
@@ -195,6 +200,20 @@ end
 if isAOT then
     safeLoad('features/aot.lua')
 end
+
+if isVolleyball then
+    safeLoad('features/volleyball_legends.lua')
+end
+-- A saved config must never start auto hit, auto serve, auto jump or the hitbox
+-- expander on its own: every VB_ toggle that is off by design stays unsaved.
+local VolleyballNoSaveIds = {}
+if isVolleyball then
+    for idx in pairs(Toggles) do
+        if idx:sub(1, 3) == 'VB_' and Toggles[idx].Value == false then
+            VolleyballNoSaveIds[#VolleyballNoSaveIds + 1] = idx
+        end
+    end
+end
 -- A saved config must never switch the Bloodlines recorder or the risky-feature unlock on by itself.
 local BloodlinesNoSaveIds = {}
 if placeId == 10266164381 then
@@ -227,6 +246,7 @@ SaveManager:SetIgnoreIndexes({ 'MenuKeybind' })
 SaveManager:SetIgnoreIndexes(MiscToggleIds)
 SaveManager:SetIgnoreIndexes(GpoNoSaveIds)
 SaveManager:SetIgnoreIndexes(BloodlinesNoSaveIds)
+SaveManager:SetIgnoreIndexes(VolleyballNoSaveIds)
 ThemeManager:SetFolder('Yazu')
 SaveManager:SetFolder('Yazu/configs')
 SaveManager:BuildConfigSection(Tabs['UI Settings'])
@@ -284,4 +304,4 @@ task.delay(1.5, function()
 end)
 -- <<< autoload gate
 
-print("version0.0129")
+print("version0.0130")
