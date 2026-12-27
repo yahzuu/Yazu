@@ -3,6 +3,21 @@
 --  Volleyball Legends: PlaceId 73956553001240, GameId 6931042565,
 --  PlaceVersion 4166 (dump 2026-12-25, Potassium v2.7.4, universal_dumper).
 --
+--  v3.1 — cursor aim was taking the first surface the camera ray touched,
+--  which with the mouse locked is your own floor a few studs ahead; it now
+--  crosses the ray with the court plane and clamps into the opponent half,
+--  which also means corners and cursor share one definition of the half.
+--  Plus the status panel shows the raw round states, and a switch to ignore
+--  them when one of them is what is holding auto hit back.
+--
+--  v3 — the loop is three guarded steps instead of one body. In v2 a single
+--  throw anywhere in that body killed every feature below the throwing line
+--  for the rest of the session, silently: auto hit, the ESP, the markers and
+--  the panel could all go dark while the aim hook, which lives outside the
+--  loop, kept working. Each step now reports its own error in the panel and
+--  the other two carry on. Also: a guard against a second hub execute
+--  leaving the first instance's GUI behind.
+--
 --  v2.2 — a status panel that says what the script sees and why a hit did or
 --  did not fire; anti-out now off by default and only trusted when a
 --  Courtlines part exists; the trajectory no longer needs the landing solve
@@ -152,6 +167,19 @@ function Pure.pointIsOwnSide(teamIndex, pointZ, netZ)
     return not belowNet
 end
 
+-- Where a camera ray crosses a horizontal plane. Returns x, z, t or nil when
+-- the ray is parallel to the plane or crosses it behind the camera.
+function Pure.rayPlaneY(ox, oy, oz, dx, dy, dz, planeY)
+    if math.abs(dy) < 1e-6 then return nil end
+    local t = (planeY - oy) / dy
+    if t <= 0 then return nil end
+    return ox + dx * t, oz + dz * t, t
+end
+
+function Pure.clampToRect(x, z, minX, maxX, minZ, maxZ)
+    return math.clamp(x, minX, maxX), math.clamp(z, minZ, maxZ)
+end
+
 function Pure.openestCorner(corners, foes)
     local best, bestScore
     for _, c in ipairs(corners) do
@@ -194,7 +222,6 @@ if not Tab then return end
 local RunService  = Services.RunService
 local Players     = Services.Players
 local LocalPlayer = Services.LocalPlayer
-local RepStorage  = game:GetService('ReplicatedStorage')
 local Collection  = game:GetService('CollectionService')
 local UIS         = game:GetService('UserInputService')
 
@@ -399,6 +426,8 @@ AutoGrp:AddToggle('VB_SkipDead', { Text = 'Skip hits the game would ignore', Def
     Tooltip = 'Asks DoMove.Game.isHitboxSkipped first, so the script does not burn a move while you are still the last hitter.' })
 AutoGrp:AddToggle('VB_AntiOut', { Text = 'Let out balls land', Default = false,
     Tooltip = 'Uses the game\'s own Physics.isPositionInCourt on the predicted landing point and holds the hit when the ball is going out on your side. Off by default: on a map with no Courtlines part that call answers false for everything, which would hold every hit.' })
+AutoGrp:AddToggle('VB_IgnoreGates', { Text = 'Ignore round-state checks', Default = false,
+    Tooltip = 'Drops the IsPlaying / IsServing / power-ball checks and keeps only IsBusy and the debounce. Turn this on if the status panel shows a state stuck in a value that is holding auto hit back.' })
 AutoGrp:AddToggle('VB_AutoJump', { Text = 'Auto jump to meet a high ball', Default = false,
     Tooltip = 'Spike, Block and JumpSet are aerial moves: the client refuses them unless you are already airborne.' })
 AutoGrp:AddToggle('VB_LearnJump', { Text = 'Learn my jump timing', Default = true,
@@ -459,6 +488,12 @@ do
         guiParent = ok2 and cg or LocalPlayer:WaitForChild('PlayerGui')
     end
 end
+-- A second execute of the hub would otherwise leave the first instance's GUI
+-- and world parts behind, and both would fight over Tools.Hitbox.get.
+for _, old in ipairs({ guiParent:FindFirstChild('YazuVBL'), workspace:FindFirstChild('YazuVBLMarks') }) do
+    if old then pcall(function() old:Destroy() end) end
+end
+
 local screen = Instance.new('ScreenGui')
 screen.Name = 'YazuVBL'
 screen.ResetOnSpawn = false
@@ -537,7 +572,7 @@ hitboxDraw.Parent = worldFolder
 -- refused, without guessing from outside the process.
 local status = {
     balls = 0, velSource = '-', reach = '-', hit = 'idle', serve = 'idle',
-    hitbox = 'untouched', land = '-', side = '-',
+    hitbox = 'untouched', land = '-', side = '-', err = nil, states = '-',
 }
 local statusLabel = Instance.new('TextLabel')
 statusLabel.AnchorPoint = Vector2.new(1, 0)
@@ -606,15 +641,18 @@ end
 -- ================================================================
 --  AIM TARGETS
 -- ================================================================
-local function opponentCorners()
+-- The rectangle of the half I do NOT own. Every aim mode goes through this,
+-- so the corners and the cursor can never disagree about which half is which.
+-- Returns minX, maxX, minZ, maxZ, y, nearZ, farZ.
+local function opponentRect()
     local court = courtPart()
     local net = netPart()
     if not (court and net) then return nil end
     local half = court.Size * 0.5
     local cx, cz = court.Position.X, court.Position.Z
     local idx = myTeamIndex()
-    -- Which half is mine: team 1 below the net on Z, team 2 above it. With no
-    -- team yet, fall back to where I am actually standing.
+    -- Team 1 below the net on Z, team 2 above it. With no team yet, fall back
+    -- to the side I am standing on.
     local mySideBelowNet
     if idx == 1 or idx == 2 then
         mySideBelowNet = Pure.sideIsBelowNet(idx)
@@ -622,17 +660,21 @@ local function opponentCorners()
         local root = myRoot()
         mySideBelowNet = root ~= nil and root.Position.Z < net.Position.Z
     end
-    -- The opponent half is the other one, so its near edge sits just past the
-    -- net and its far edge at the far end line.
     local nearZ = net.Position.Z + (mySideBelowNet and 3 or -3)
     local farZ  = mySideBelowNet and (cz + half.Z - 3) or (cz - half.Z + 3)
-    local leftX, rightX = cx - half.X + 3, cx + half.X - 3
+    local minZ, maxZ = math.min(nearZ, farZ), math.max(nearZ, farZ)
+    return cx - half.X + 3, cx + half.X - 3, minZ, maxZ, court.Position.Y, nearZ, farZ
+end
+
+local function opponentCorners()
+    local minX, maxX, _, _, y, nearZ, farZ = opponentRect()
+    if not minX then return nil end
     return {
-        { x = leftX,  z = farZ },
-        { x = rightX, z = farZ },
-        { x = leftX,  z = nearZ },
-        { x = rightX, z = nearZ },
-    }, court.Position.Y
+        { x = minX, z = farZ },
+        { x = maxX, z = farZ },
+        { x = minX, z = nearZ },
+        { x = maxX, z = nearZ },
+    }, y
 end
 
 local function opponentPositions()
@@ -651,11 +693,30 @@ local function opponentPositions()
     return out
 end
 
+-- Cursor aim. The old version took the first thing the camera ray touched,
+-- which in a third person game with the mouse locked is your own floor a few
+-- studs ahead -- that is why it sat on the home court. Now the ray is crossed
+-- with the court plane and the result is clamped into the opponent half, so
+-- the cursor steers where the ball goes inside the far court instead of
+-- picking whatever surface happens to be nearest.
 local function cursorPoint()
     local cam = workspace.CurrentCamera
     if not cam then return nil end
+    local minX, maxX, minZ, maxZ, planeY = opponentRect()
     local loc = UIS.MouseEnabled and UIS:GetMouseLocation() or (cam.ViewportSize / 2)
     local ray = cam:ViewportPointToRay(loc.X, loc.Y)
+
+    if minX and planeY then
+        local x, z = Pure.rayPlaneY(ray.Origin.X, ray.Origin.Y, ray.Origin.Z,
+            ray.Direction.X, ray.Direction.Y, ray.Direction.Z, planeY)
+        if x then
+            local cx, cz = Pure.clampToRect(x, z, minX, maxX, minZ, maxZ)
+            return Vector3.new(cx, planeY, cz)
+        end
+    end
+
+    -- no court part to plane against: fall back to the surface under the
+    -- cursor, and still push it into the far half if the geometry is known
     local params = RaycastParams.new()
     params.FilterType = Enum.RaycastFilterType.Exclude
     local ex = { worldFolder }
@@ -663,7 +724,12 @@ local function cursorPoint()
     for _, b in ipairs(balls()) do ex[#ex + 1] = b.model end
     params.FilterDescendantsInstances = ex
     local hit = workspace:Raycast(ray.Origin, ray.Direction * 600, params)
-    return hit and hit.Position or nil
+    if not hit then return nil end
+    if minX then
+        local cx, cz = Pure.clampToRect(hit.Position.X, hit.Position.Z, minX, maxX, minZ, maxZ)
+        return Vector3.new(cx, hit.Position.Y, cz)
+    end
+    return hit.Position
 end
 
 local function aimPoint()
@@ -891,13 +957,13 @@ local function doServe()
                 TossBind.onTossRequest(Enum.UserInputState.Begin)
                 local deadline = os.clock() + 0.6
                 while os.clock() < deadline do
-                    if readState('IsPowerBallVisible', false) == true then raised = true break end
+                    if readState('IsPowerBallVisible', false) == true then raised = true; break end
                     task.wait()
                 end
                 if raised then break end
                 task.wait(0.55) -- the toss debounce, or the retry is swallowed
             end
-            if not raised then status.serve = 'power ball never came up' return end
+            if not raised then status.serve = 'power ball never came up'; return end
 
             -- charge: poll the real bar when it is readable, else hold by time.
             local target = opt('VB_ServePower', 0.9)
@@ -948,38 +1014,61 @@ end
 onCleanup(function() serveRunning = false end)
 
 -- ================================================================
---  MAIN LOOP
+--  FRAME WORK
+--  Three independent steps, each behind its own error guard. In v2 this was
+--  one Heartbeat body: a single throw anywhere in it killed everything below
+--  that line for the rest of the session, which is why the ESP, the markers
+--  and the status panel could all go dark while the aim hook kept working.
+--  Now a step that throws reports itself in the panel and the other steps
+--  carry on.
 -- ================================================================
-local espAcc = 0
-local TEAM_MINE, TEAM_FOE = Color3.fromRGB(90, 160, 255), Color3.fromRGB(255, 90, 90)
+local VERSION = 'v3.1'
+local reported = {}
+local function guarded(name, fn)
+    return function(...)
+        local ok, err = pcall(fn, ...)
+        if ok then return end
+        local text = tostring(err)
+        status.err = name .. ': ' .. text
+        if not reported[text] then
+            reported[text] = true
+            -- not every executor ships warn, and the reporter must never be
+            -- the thing that throws
+            pcall(function() warn('[Yazu VBL] ' .. status.err) end)
+            pcall(function() Library:Notify('VBL error in ' .. name .. ' - see the status panel', 8) end)
+        end
+    end
+end
 
-connect(RunService.Heartbeat, function(dt)
+-- what one frame observed, written by sense, read by logic and visuals
+local frame = {
+    list = {}, root = nil, playing = true, jumping = false, busy = false,
+    serving = false, powerBall = false,
+    target = nil, targetT = nil, targetPos = nil,
+    landX = nil, landZ = nil, landT = nil, landY = nil,
+    landingIsOut = nil, haveCourt = false,
+}
+
+local function stepSense()
     local now = os.clock()
     local list = balls()
     for _, b in ipairs(list) do trackVel(b.part, now) end
+    frame.list = list
 
     local root = myRoot()
-    local playing   = readState('IsPlaying', true)
-    local jumping   = readState('IsJumping', false) == true
-    local busy      = readState('IsBusy', false) == true
-    local serving   = readState('IsServing', false) == true
-    local powerBall = readState('IsPowerBallVisible', false) == true
-
-    -- aim point, refreshed here so the send-time hook never raycasts
-    if on('VB_AutoTilt') then
-        currentAim = aimPoint()
-    else
-        currentAim = nil
-    end
-    if currentAim and on('VB_TiltShow') then
-        showMark(aimMark, Vector3.new(currentAim.X, floorHeight(currentAim, currentAim.Y) + 0.2, currentAim.Z),
-            'AIM', Color3.fromRGB(90, 255, 160))
-    else
-        hideMark(aimMark)
-    end
+    frame.root      = root
+    frame.playing   = readState('IsPlaying', true)
+    frame.jumping   = readState('IsJumping', false) == true
+    frame.busy      = readState('IsBusy', false) == true
+    frame.serving   = readState('IsServing', false) == true
+    frame.powerBall = readState('IsPowerBallVisible', false) == true
+    local function flag(v) return v == true and '1' or (v == false and '0' or '?') end
+    status.states = string.format('play=%s jump=%s busy=%s serve=%s pball=%s',
+        flag(frame.playing), flag(frame.jumping), flag(frame.busy),
+        flag(frame.serving), flag(frame.powerBall))
 
     -- the ball that reaches us soonest
-    local target, targetT, targetPos, targetVel
+    local target, targetT, targetPos
     if root then
         for _, b in ipairs(list) do
             local v = ballVelocity(b)
@@ -989,7 +1078,7 @@ connect(RunService.Heartbeat, function(dt)
                 root.Position.X, root.Position.Y, root.Position.Z,
                 opt('VB_HitReach', 12), 3, 1 / 60, GRAVITY)
             if t and (not targetT or t < targetT) then
-                target, targetT, targetVel = b, t, v
+                target, targetT = b, t
                 targetPos = Vector3.new(bx, by, bz)
             end
         end
@@ -1000,198 +1089,224 @@ connect(RunService.Heartbeat, function(dt)
     else
         status.reach = 'no character'
     end
+    frame.target, frame.targetT, frame.targetPos = target, targetT, targetPos
 
-    -- landing point of the live ball, shared by the marker, anti-out and walking
+    -- landing point of the live ball
     local landX, landZ, landT, landY
-    do
-        local flying
-        for _, b in ipairs(list) do
-            local v = ballVelocity(b)
-            if v.Magnitude > 3 and not flying then flying = { entry = b, vel = v } end
-        end
-        if flying then
-            local p = flying.entry.part.Position
-            local v = flying.vel
-            landY = floorHeight(p, p.Y - 5)
-            landX, landZ, landT = Pure.landing(p.X, p.Y, p.Z, v.X, v.Y, v.Z, landY + Pure.BALL_RADIUS, GRAVITY)
-        end
+    local flying
+    for _, b in ipairs(list) do
+        local v = ballVelocity(b)
+        if v.Magnitude > 3 and not flying then flying = { entry = b, vel = v } end
     end
-    -- isPositionInCourt falls back to a tag test and answers false when no
-    -- Courtlines part exists, so the in/out call is only trusted when one does.
-    local haveCourt = courtPart() ~= nil
-    local landingIsOut = nil
-    if landX and has_phys and haveCourt then
-        landingIsOut = inCourt(Vector3.new(landX, (landY or 0) + Pure.BALL_RADIUS, landZ)) == false
+    if flying then
+        local p = flying.entry.part.Position
+        local v = flying.vel
+        landY = floorHeight(p, p.Y - 5)
+        landX, landZ, landT = Pure.landing(p.X, p.Y, p.Z, v.X, v.Y, v.Z, landY + Pure.BALL_RADIUS, GRAVITY)
     end
+    frame.flying = flying
+    frame.landX, frame.landZ, frame.landT, frame.landY = landX, landZ, landT, landY
+
+    -- isPositionInCourt falls back to a tag test and answers false for
+    -- everything when no Courtlines part exists, so only trust it when one does
+    frame.haveCourt = courtPart() ~= nil
+    frame.landingIsOut = nil
+    if landX and has_phys and frame.haveCourt then
+        frame.landingIsOut = inCourt(Vector3.new(landX, (landY or 0) + Pure.BALL_RADIUS, landZ)) == false
+    end
+
     status.balls = #list
     status.land = landX and string.format('%.2fs %s', landT,
-        landingIsOut == true and 'OUT' or (landingIsOut == false and 'IN' or 'no court part'))
+        frame.landingIsOut == true and 'OUT' or (frame.landingIsOut == false and 'IN' or 'no court part'))
         or 'no moving ball'
-    status.side = string.format('team %s, %s half',
-        tostring(myTeamIndex() or '?'), netPart() and 'net found' or 'NO NET')
+    status.side = string.format('team %s, %s', tostring(myTeamIndex() or '?'),
+        netPart() and 'net ok' or 'NO NET')
 
-    -- auto serve: no IsBusy gate here, canToss already owns that check
-    if on('VB_AutoServe') and serving and playing and now - lastServe > 1.5 then
+    -- aim point, kept current so the send-time hook never has to raycast
+    if on('VB_AutoTilt') then currentAim = aimPoint() else currentAim = nil end
+end
+
+local lastMoveReason = 'idle'
+local function stepLogic()
+    local now = os.clock()
+    local root, targetT, targetPos = frame.root, frame.targetT, frame.targetPos
+
+    -- auto serve: no IsBusy gate, Registry.Toss.canToss already owns that check
+    if on('VB_AutoServe') and frame.serving and frame.playing and now - lastServe > 1.5 then
         doServe()
+    elseif not on('VB_AutoServe') then
+        status.serve = 'off'
+    elseif not frame.serving then
+        status.serve = 'not my serve'
     end
 
-    local serveLocked = now < serveLockUntil or serving or powerBall
+    local loose = on('VB_IgnoreGates')
+    local serveLocked = now < serveLockUntil or ((frame.serving or frame.powerBall) and not loose)
 
-    -- auto jump, early enough that the aerial moves are legal on contact
-    if on('VB_AutoJump') and root and target and targetT and playing and not jumping and not serveLocked then
+    if on('VB_AutoJump') and root and targetT and (frame.playing or loose)
+        and not frame.jumping and not serveLocked then
         local lead = jumpLead()
-        local dy = targetPos.Y - root.Position.Y
-        if dy > 3 and targetT <= lead and now - lastJump > 0.6 then
+        if targetPos.Y - root.Position.Y > 3 and targetT <= lead and now - lastJump > 0.6 then
             if doJump() then lastJump = now end
         end
     end
 
-    -- auto hit
+    -- auto hit, with the reason it did or did not fire
     if not on('VB_AutoHit') then
         status.hit = 'off'
     elseif not root then status.hit = 'no character'
-    elseif not playing then status.hit = 'round not playing'
-    elseif busy then status.hit = 'busy (move in progress)'
+    elseif not frame.playing and not loose then status.hit = 'round not playing'
+    elseif frame.busy then status.hit = 'busy (move in progress)'
     elseif serveLocked then status.hit = 'serve lockout'
     elseif not targetT then status.hit = 'no ball in reach'
-    end
-    if on('VB_AutoHit') and root and target and targetT and playing and not busy and not serveLocked then
+    else
         local lead = opt('VB_HitLead', 60) / 1000
-        local letItGo = on('VB_AntiOut') and landingIsOut == true and landX ~= nil and onMySide(landZ)
-        if letItGo then status.hit = 'held: landing out'
-        elseif targetT > lead then status.hit = string.format('waiting %.2fs', targetT - lead) end
-        if targetT <= lead and not letItGo then
-            local flat = (Vector3.new(targetPos.X, 0, targetPos.Z) - Vector3.new(root.Position.X, 0, root.Position.Z)).Magnitude
+        local letItGo = on('VB_AntiOut') and frame.landingIsOut == true
+            and frame.landX ~= nil and onMySide(frame.landZ)
+        if letItGo then
+            status.hit = 'held: landing out'
+        elseif targetT > lead then
+            status.hit = string.format('waiting %.2fs', targetT - lead)
+        elseif now - lastMove <= Pure.DEBOUNCE then
+            status.hit = 'debounce'
+        else
+            local flat = (Vector3.new(targetPos.X, 0, targetPos.Z)
+                - Vector3.new(root.Position.X, 0, root.Position.Z)).Magnitude
             local net = netPart()
             local nearNet = net ~= nil and math.abs(targetPos.Z - net.Position.Z) < 12
             local move, aerial = Pure.chooseMove({
                 dy        = targetPos.Y - root.Position.Y,
                 flat      = flat,
-                jumping   = jumping,
+                jumping   = frame.jumping,
                 onMySide  = onMySide(targetPos.Z),
                 nearNet   = nearNet and on('VB_AutoBlock'),
                 allowDive = on('VB_AutoDive'),
                 reach     = opt('VB_HitReach', 12),
             })
-            if now - lastMove > Pure.DEBOUNCE then
-                if doMove(move, aerial) then
-                    lastMove = now
-                    status.hit = 'sent ' .. move
-                else
-                    status.hit = 'skipped ' .. move .. ' (game would ignore it)'
-                end
+            if doMove(move, aerial) then
+                lastMove = now
+                lastMoveReason = 'sent ' .. move
             else
-                status.hit = 'debounce'
+                lastMoveReason = 'skipped ' .. move .. ' (game would ignore it)'
             end
+            status.hit = lastMoveReason
         end
     end
 
-    -- walk to the landing spot, but never fight your own input
-    if on('VB_AutoPosition') and root and landX and playing and not jumping and not serveLocked then
+    -- walk to the landing spot, never fighting your own input
+    if on('VB_AutoPosition') and root and frame.landX and frame.playing
+        and not frame.jumping and not serveLocked then
         local hum = myHumanoid()
         local steering = hum ~= nil and hum.MoveDirection.Magnitude > 0.1
-        if hum and not steering and onMySide(landZ) then
+        if hum and not steering and onMySide(frame.landZ) then
             local here = Vector3.new(root.Position.X, 0, root.Position.Z)
-            local there = Vector3.new(landX, 0, landZ)
+            local there = Vector3.new(frame.landX, 0, frame.landZ)
             if (there - here).Magnitude > opt('VB_PositionStop', 4) then
-                pcall(function() hum:MoveTo(Vector3.new(landX, root.Position.Y, landZ)) end)
+                pcall(function() hum:MoveTo(Vector3.new(frame.landX, root.Position.Y, frame.landZ)) end)
             end
         end
     end
+end
 
-    -- hitbox drawing, anchored the way ClientHitbox anchors the real one:
-    -- PrimaryPart.CFrame * (tilt joint rotation) * Offset
-    if on('VB_DrawHitbox') and has_hitbox then
-        local char = myChar()
-        local prim = char and char.PrimaryPart
-        local okHb, hb = pcall(HitboxMod.get, { Special = nil, MoveId = jumping and 'Spike' or 'Bump' })
-        if on('VB_HitboxExpand') and okHb then hb = expandedHitbox(hb) end
-        if prim and okHb and type(hb) == 'table' and typeof(hb.Size) == 'Vector3' and typeof(hb.Offset) == 'CFrame' then
-            local rot = CFrame.new()
-            if has_tilt then
-                local okJ, joint = pcall(TiltJoint.get, char)
-                if okJ and joint and type(joint.GetC0) == 'function' then
-                    local okC, c0 = pcall(function() return joint:GetC0() end)
-                    if okC and typeof(c0) == 'CFrame' then rot = CFrame.new() * c0 - c0.Position end
-                end
-            end
-            hitboxDraw.Size = hb.Size
-            hitboxDraw.CFrame = prim.CFrame * rot * hb.Offset
-            hitboxDraw.Transparency = 0.75
-        else
-            hitboxDraw.Transparency = 1
-        end
-    else
+-- Visuals run on their own connection: nothing the auto logic does can stop
+-- the ESP, the markers or the panel from drawing.
+local espAcc = 0
+local TEAM_MINE, TEAM_FOE = Color3.fromRGB(90, 160, 255), Color3.fromRGB(255, 90, 90)
+
+local function drawHitbox()
+    if not (on('VB_DrawHitbox') and has_hitbox) then hitboxDraw.Transparency = 1; return end
+    local char = myChar()
+    local prim = char and char.PrimaryPart
+    if not prim then hitboxDraw.Transparency = 1; return end
+    local okHb, hb = pcall(HitboxMod.get, { Special = nil, MoveId = frame.jumping and 'Spike' or 'Bump' })
+    if okHb and on('VB_HitboxExpand') then hb = expandedHitbox(hb) end
+    if not (okHb and type(hb) == 'table' and typeof(hb.Size) == 'Vector3' and typeof(hb.Offset) == 'CFrame') then
         hitboxDraw.Transparency = 1
+        status.hitbox = 'Hitbox.get gave nothing for this move'
+        return
+    end
+    -- anchored the way ClientHitbox anchors the real one:
+    -- PrimaryPart.CFrame * tiltJointRotation * Offset
+    local rot = CFrame.new()
+    if has_tilt then
+        local okJ, joint = pcall(TiltJoint.get, char)
+        if okJ and joint and type(joint.GetC0) == 'function' then
+            local okC, c0 = pcall(function() return joint:GetC0() end)
+            if okC and typeof(c0) == 'CFrame' then rot = CFrame.new() * c0 - c0.Position end
+        end
+    end
+    hitboxDraw.Size = hb.Size
+    hitboxDraw.CFrame = prim.CFrame * rot * hb.Offset
+    hitboxDraw.Transparency = 0.75
+end
+
+local function drawTrajectory()
+    local shown = 0
+    if on('VB_Trajectory') and frame.flying then
+        local p = frame.flying.entry.part.Position
+        local v = frame.flying.vel
+        local steps = 24
+        local horizon = math.clamp(frame.landT or 2, 0.35, 3)
+        local prev = p
+        for i = 1, steps do
+            local tt = horizon * (i / steps)
+            local px, py, pz = Pure.predict(p.X, p.Y, p.Z, v.X, v.Y, v.Z, tt, GRAVITY)
+            local cur = Vector3.new(px, py, pz)
+            local seg = trajSegment(i)
+            local mid = (prev + cur) * 0.5
+            local len = (cur - prev).Magnitude
+            if len > 0.01 then
+                seg.Size = Vector3.new(0.18, 0.18, len)
+                seg.CFrame = CFrame.lookAt(mid, cur)
+                seg.Transparency = 0.25
+            else
+                seg.Transparency = 1
+            end
+            prev = cur
+            shown = i
+        end
+    end
+    hideTrajectoryFrom(shown + 1)
+end
+
+local function drawMarkers()
+    local root = frame.root
+    if currentAim and on('VB_TiltShow') then
+        showMark(aimMark, Vector3.new(currentAim.X, floorHeight(currentAim, currentAim.Y) + 0.2, currentAim.Z),
+            'AIM', Color3.fromRGB(90, 255, 160))
+    else
+        hideMark(aimMark)
     end
 
-    espAcc = espAcc + dt
-    if espAcc < 1 / 20 then return end
-    espAcc = 0
+    if frame.landX and on('VB_Landing') then
+        local label, colour
+        if frame.landingIsOut == true then
+            label, colour = string.format('OUT  %.2fs', frame.landT), Color3.fromRGB(255, 100, 100)
+        elseif frame.landingIsOut == false then
+            label, colour = string.format('IN  %.2fs', frame.landT), Color3.fromRGB(90, 255, 140)
+        else
+            label, colour = string.format('LANDS %.2fs', frame.landT), Color3.fromRGB(255, 215, 60)
+        end
+        if root then
+            local d = (Vector3.new(frame.landX, 0, frame.landZ)
+                - Vector3.new(root.Position.X, 0, root.Position.Z)).Magnitude
+            label = label .. string.format('\n%.0f studs from you', d)
+        end
+        showMark(landMark, Vector3.new(frame.landX, (frame.landY or 0) + 0.2, frame.landZ), label, colour)
+    else
+        hideMark(landMark)
+    end
+end
 
-    for _, b in ipairs(list) do
-        if on('VB_BallESP') then
+local function drawEsp()
+    local root = frame.root
+    if on('VB_BallESP') then
+        for _, b in ipairs(frame.list) do
             local txt = 'BALL'
             if root then txt = txt .. string.format(' [%d]', math.floor((b.part.Position - root.Position).Magnitude + 0.5)) end
             setEsp(b.model, b.model, b.part, Color3.fromRGB(255, 215, 60), txt, true)
         end
     end
-
-    local shown = 0
-    if on('VB_Trajectory') then
-        -- drawn straight off the ball's own velocity, so it still shows when the
-        -- landing solve has no answer (ball rising out of a solve, no floor hit)
-        local flying
-        for _, b in ipairs(list) do
-            local v = ballVelocity(b)
-            if v.Magnitude > 3 and not flying then flying = { entry = b, vel = v } end
-        end
-        if flying then
-            local p = flying.entry.part.Position
-            local v = flying.vel
-            local steps = 24
-            local horizon = math.clamp(landT or 2, 0.35, 3)
-            local prev = p
-            for i = 1, steps do
-                local tt = horizon * (i / steps)
-                local px, py, pz = Pure.predict(p.X, p.Y, p.Z, v.X, v.Y, v.Z, tt, GRAVITY)
-                local cur = Vector3.new(px, py, pz)
-                local seg = trajSegment(i)
-                local mid = (prev + cur) * 0.5
-                local len = (cur - prev).Magnitude
-                if len > 0.01 then
-                    seg.Size = Vector3.new(0.18, 0.18, len)
-                    seg.CFrame = CFrame.lookAt(mid, cur)
-                    seg.Transparency = 0.25
-                else
-                    seg.Transparency = 1
-                end
-                prev = cur
-                shown = i
-            end
-        end
-    end
-    hideTrajectoryFrom(shown + 1)
-
-    if landX and on('VB_Landing') then
-        local pos = Vector3.new(landX, (landY or 0) + 0.2, landZ)
-        local label, colour
-        if landingIsOut == true then
-            label, colour = string.format('OUT  %.2fs', landT), Color3.fromRGB(255, 100, 100)
-        elseif landingIsOut == false then
-            label, colour = string.format('IN  %.2fs', landT), Color3.fromRGB(90, 255, 140)
-        else
-            label, colour = string.format('LANDS %.2fs', landT), Color3.fromRGB(255, 215, 60)
-        end
-        if root then
-            local d = (Vector3.new(landX, 0, landZ) - Vector3.new(root.Position.X, 0, root.Position.Z)).Magnitude
-            label = label .. string.format('\n%.0f studs from you', d)
-        end
-        showMark(landMark, pos, label, colour)
-    else
-        hideMark(landMark)
-    end
-
     if on('VB_PlayerESP') then
         local idx = myTeamIndex()
         for _, p in ipairs(Players:GetPlayers()) do
@@ -1209,28 +1324,44 @@ connect(RunService.Heartbeat, function(dt)
             end
         end
     end
-
-    statusLabel.Visible = on('VB_Debug')
-    if statusLabel.Visible then
-        statusLabel.Text = table.concat({
-            'YAZU VBL  ' .. (aimHooked and 'aim hook ok' or 'aim hook MISSING'),
-            'balls    ' .. tostring(status.balls) .. '  vel ' .. status.velSource,
-            'court    ' .. status.side,
-            'landing  ' .. status.land,
-            'ball in  ' .. status.reach,
-            'hit      ' .. status.hit,
-            'serve    ' .. status.serve,
-            'hitbox   ' .. status.hitbox,
-            'jump     ' .. (learnedLead and string.format('%.0f ms learned', learnedLead * 1000) or 'not measured'),
-        }, '\n')
-    end
-
     sweepEsp()
-end)
+end
+
+local function drawPanel()
+    statusLabel.Visible = on('VB_Debug')
+    if not statusLabel.Visible then return end
+    statusLabel.Text = table.concat({
+        'YAZU VBL ' .. VERSION .. '  ' .. (aimHooked and 'aim hook ok' or 'aim hook MISSING'),
+        'balls    ' .. tostring(status.balls) .. '  vel ' .. status.velSource,
+        'court    ' .. status.side .. (frame.haveCourt and ', lines ok' or ', NO LINES'),
+        'landing  ' .. status.land,
+        'ball in  ' .. status.reach,
+        'states   ' .. status.states,
+        'hit      ' .. status.hit,
+        'serve    ' .. status.serve,
+        'hitbox   ' .. status.hitbox,
+        'jump     ' .. (learnedLead and string.format('%.0f ms learned', learnedLead * 1000) or 'not measured'),
+        status.err and ('ERROR    ' .. status.err:sub(1, 90)) or 'error    none',
+    }, '\n')
+end
+
+connect(RunService.Heartbeat, guarded('sense', stepSense))
+connect(RunService.Heartbeat, guarded('logic', stepLogic))
+connect(RunService.Heartbeat, guarded('visuals', function(dt)
+    drawHitbox()
+    espAcc = espAcc + dt
+    if espAcc < 1 / 20 then return end
+    espAcc = 0
+    drawTrajectory()
+    drawMarkers()
+    drawEsp()
+    drawPanel()
+end))
 
 if not has_state then notify('State reads off: GameController.Handlers did not load', 6) end
 if not has_knit then notify('Auto hit off: Knit did not load, DoMove is unreachable', 6) end
 if not has_toss then notify('Auto serve off: the Toss binding did not load', 6) end
-notify('Yazu Volleyball Legends v2.2 loaded', 3)
+print('[Yazu VBL] ' .. VERSION .. ' loaded')
+notify('Yazu Volleyball Legends ' .. VERSION .. ' loaded', 3)
 
 end
