@@ -23,7 +23,7 @@ local State    = load('core/state.lua')
 local RunService       = Services.RunService
 local UserInputService = Services.UserInputService
 
-local Window = Library:CreateWindow({ Title = 'Yazu 0.01295 ', Center = true, AutoShow = true })
+local Window = Library:CreateWindow({ Title = 'Yazu 0.01296 ', Center = true, AutoShow = true })
 
 UserInputService.MouseIcon = ''
 RunService.RenderStepped:Connect(function()
@@ -204,14 +204,18 @@ end
 if isVolleyball then
     safeLoad('features/volleyball_legends.lua')
 end
--- A saved config must never start auto hit, auto serve, auto jump or the hitbox
--- expander on its own: every VB_ toggle that is off by design stays unsaved.
+-- A saved config must never start an action on its own: these are the toggles
+-- that act in the match. Everything else in the tab is a display option
+-- (ESP, trajectory, landing marker, status panel) and does save and reload --
+-- the old blanket "every VB_ toggle" rule was also throwing those away.
 local VolleyballNoSaveIds = {}
 if isVolleyball then
-    for idx in pairs(Toggles) do
-        if idx:sub(1, 3) == 'VB_' and Toggles[idx].Value == false then
-            VolleyballNoSaveIds[#VolleyballNoSaveIds + 1] = idx
-        end
+    local actionToggles = {
+        'VB_AutoHit', 'VB_AutoJump', 'VB_AutoServe', 'VB_JumpServe', 'VB_ServeSpike',
+        'VB_AutoPosition', 'VB_AutoTilt', 'VB_AimLook', 'VB_AimServe', 'VB_HitboxExpand',
+    }
+    for _, idx in ipairs(actionToggles) do
+        if Toggles[idx] then VolleyballNoSaveIds[#VolleyballNoSaveIds + 1] = idx end
     end
 end
 -- A saved config must never switch the Bloodlines recorder or the risky-feature unlock on by itself.
@@ -304,4 +308,4 @@ task.delay(1.5, function()
 end)
 -- <<< autoload gate
 
-print("version0.0130")
+print("version0.0131")
