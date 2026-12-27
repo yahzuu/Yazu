@@ -3,6 +3,12 @@
 --  Volleyball Legends: PlaceId 73956553001240, GameId 6931042565,
 --  PlaceVersion 4166 (dump 2026-12-25, Potassium v2.7.4, universal_dumper).
 --
+--  v4 — ranked pass: never bump (Set or Dive on every standing receive),
+--  dive first on anything at or above Game.Ball.HardHitVelocity, the move's
+--  own Duration passed through the payload so a dive hitbox lives its full
+--  1.2 s, firing early so the box is already open when the ball arrives,
+--  charged moves through Registry.DoMove.onMoveRequest, and serve types.
+--
 --  v3.2 — stops swinging at a dead ball (the IsBallInPlay attribute is what
 --  is false during the point celebration), dives only at balls that are
 --  genuinely out of standing range, refuses a spike under the top of the net
@@ -68,6 +74,11 @@ Pure.DIVE_REACH     = 30
 Pure.DEBOUNCE       = 0.25
 Pure.DEBOUNCE_DIST  = 10
 Pure.DEFAULT_HITBOX = 0.3
+Pure.HARD_HIT       = 49    -- Game.Ball.HardHitVelocity
+-- Game.Ball.<Move>.Duration, where the move declares one
+Pure.MOVE_DURATION  = { Dive = 1.2, Block = 3, JumpSet = 0.5 }
+-- Actions entries carrying CanBeAdvanced = true
+Pure.ADVANCED       = { Bump = true, Set = true, JumpSet = true }
 
 -- [confirmed | Actions.Move.Jump.Physics._handleTilt | dump 2026-12-25]
 -- Values.TiltDirection = Humanoid.MoveDirection + Vector3.new(0, 1, 0)
@@ -134,6 +145,9 @@ function Pure.chooseMove(opts)
     local diveFrom    = opts.diveFrom or 16
     local contactY    = opts.contactY
     local spikeFloorY = opts.spikeFloorY
+    local neverBump   = opts.neverBump == true
+    local ballSpeed   = opts.ballSpeed or 0
+    local hardHit     = opts.hardHit or Pure.HARD_HIT
 
     local highEnough = true
     if contactY ~= nil and spikeFloorY ~= nil then
@@ -145,13 +159,43 @@ function Pure.chooseMove(opts)
         if dy > 1.5 and highEnough then return 'Spike', true end
         return 'JumpSet', true
     end
-    -- Dive is a commitment: only for a ball that is genuinely out of standing
-    -- range and low enough that standing play cannot reach it.
-    if allowDive and flat > diveFrom and flat <= Pure.DIVE_REACH and dy < 2.5 then
+
+    -- Receiving a hard ball: Dive carries the larger hitbox and, with its own
+    -- Duration passed through, the longer-lived one. Game.Ball.HardHitVelocity
+    -- is the game's own name for "this one was hit hard".
+    local incomingHard = ballSpeed >= hardHit
+    local diveRange = incomingHard and diveFrom * 0.5 or diveFrom
+    -- A hard ball is worth diving at up to shoulder height, since that is
+    -- where a spike arrives; an ordinary ball has to be low, which is what
+    -- keeps the dive off balls you could simply walk to.
+    local diveMaxDy = incomingHard and 4.5 or 2.5
+    if allowDive and dy < diveMaxDy and flat > diveRange and flat <= Pure.DIVE_REACH then
         return 'Dive', false
     end
+
     if dy > 4.5 then return 'Set', false end
+    -- Bump is the move that reads worst and controls least; Set is the
+    -- standing alternative the game accepts at the same heights.
+    if neverBump then return 'Set', false end
     return 'Bump', false
+end
+
+-- How long the client hitbox for a move stays alive, from the game's own
+-- config: ClientHitbox passes context.Duration to Debris, falling back to
+-- Game.Ball.DefaultHitboxDuration. Passing the move's own Duration in the
+-- DoMove payload is what keeps a dive hitbox open for its full life.
+-- [confirmed | ReplicatedStorage.Configuration.Game.Ball | dump 2026-12-25]
+function Pure.moveDuration(move, cfg)
+    cfg = cfg or Pure.MOVE_DURATION
+    return cfg[move] or Pure.DEFAULT_HITBOX
+end
+
+-- Fire early enough that the hitbox is already open when the ball arrives,
+-- but never so early that it has died by then. Returns the lead in seconds.
+function Pure.earlyLead(duration, baseLead, safety)
+    safety = safety or 0.06
+    local usable = math.max(0, duration - safety)
+    return math.max(baseLead, usable)
 end
 
 -- The vector the client puts in the Interact payload as TiltDirection:
@@ -287,6 +331,7 @@ local GameCfg   = tryRequire('ReplicatedStorage.Configuration.Game')
 local Handlers  = tryRequire('ReplicatedFirst.Controllers.GameController.Handlers')
 local Components= tryRequire('ReplicatedFirst.Controllers.GameController.Components')
 local MoveGame  = tryRequire(GC_ACTIONS .. '.Move.DoMove.Game')
+local MoveBind  = tryRequire(GC_ACTIONS .. '.Binding.Registry.DoMove')
 local JumpBind  = tryRequire(GC_ACTIONS .. '.Binding.Registry.Jump')
 local TossBind  = tryRequire(GC_ACTIONS .. '.Binding.Registry.Toss')
 
@@ -297,6 +342,7 @@ local has_phys   = type(PhysicsM) == 'table' and type(PhysicsM.isPositionInCourt
 local has_state  = type(Handlers) == 'table' and type(Handlers.States) == 'table' and type(Handlers.Values) == 'table'
 local has_power  = type(Components) == 'table' and type(Components.Power) == 'table'
 local has_skip   = type(MoveGame) == 'table' and type(MoveGame.isHitboxSkipped) == 'function'
+local has_bind   = type(MoveBind) == 'table' and type(MoveBind.onMoveRequest) == 'function'
 local has_jump   = type(JumpBind) == 'table' and type(JumpBind.onJumpRequest) == 'function'
 local has_toss   = type(TossBind) == 'table' and type(TossBind.onTossRequest) == 'function'
 
@@ -462,7 +508,18 @@ AutoGrp:AddSlider('VB_Humanize', { Text = 'Reaction jitter (ms)', Default = 60, 
     Tooltip = 'Takes a random slice off the lead each contact, so hits are not frame-perfect and not identical. Costs nothing but the odd late touch.' })
 AutoGrp:AddSlider('VB_HitReach', { Text = 'Contact reach (studs)', Default = 12, Min = 4, Max = 20, Rounding = 0,
     Tooltip = 'The server drops any Interact over 20 studs from your character (Physics.canInteract), so 20 is the ceiling.' })
+AutoGrp:AddToggle('VB_NeverBump', { Text = 'Never bump (set or dive instead)', Default = true,
+    Tooltip = 'Bump is the move that controls least. With this on the standing receive is a Set, or a Dive when the ball is wide or hit hard.' })
 AutoGrp:AddToggle('VB_AutoDive', { Text = 'Allow dive for far balls', Default = true })
+AutoGrp:AddToggle('VB_DiveOnSpikes', { Text = 'Dive on hard-hit balls', Default = true,
+    Tooltip = 'At or above Game.Ball.HardHitVelocity (49 studs/s) the dive threshold is halved, because the dive hitbox is the bigger one and it survives longer.' })
+AutoGrp:AddToggle('VB_FireEarly', { Text = 'Fire early, let the hitbox wait', Default = true,
+    Tooltip = 'The client hitbox polls the ball every frame until it expires, so starting the move early is how you receive a spike. Lead comes from the move\'s own Duration: 1.2 s for Dive, 0.5 s for JumpSet, 0.3 s for the rest.' })
+AutoGrp:AddToggle('VB_HoldHitbox', { Text = 'Hold the hitbox for its full life', Default = true,
+    Tooltip = 'Passes the move\'s Duration in the DoMove payload. ClientHitbox hands that straight to Debris, so a dive box lives 1.2 s instead of the 0.3 s default. It also lengthens the move cooldown by the same amount.' })
+AutoGrp:AddToggle('VB_Charged', { Text = 'Charge moves for power', Default = false,
+    Tooltip = 'Drives Registry.DoMove.onMoveRequest with a press and a release instead of calling the controller directly, which is the only path that charges. Only Bump, Set and JumpSet carry CanBeAdvanced.' })
+AutoGrp:AddSlider('VB_ChargeHold', { Text = 'Charge hold (ms)', Default = 350, Min = 50, Max = 1200, Rounding = 0 })
 AutoGrp:AddSlider('VB_DiveFrom', { Text = 'Only dive past (studs)', Default = 16, Min = 8, Max = 28, Rounding = 0,
     Tooltip = 'Below this the script plays it standing. The server allows a dive out to 30 studs, so anything under that is a choice, not a limit.' })
 AutoGrp:AddSlider('VB_SpikeMargin', { Text = 'Spike only this far above the net (studs)', Default = 0, Min = -4, Max = 8, Rounding = 1,
@@ -488,8 +545,10 @@ ServeGrp:AddSlider('VB_ServeHold', { Text = 'Fallback hold (ms)', Default = 900,
     Tooltip = 'The toss has a 0.5 s debounce between presses, so anything under 550 ms is thrown away.' })
 ServeGrp:AddSlider('VB_ServeLock', { Text = 'Hold auto hit after serve (ms)', Default = 1200, Min = 0, Max = 3000, Rounding = 0,
     Tooltip = 'Stops auto hit from bumping the ball you just served. Ignored while jump serve is on, which needs auto hit free to spike.' })
+ServeGrp:AddDropdown('VB_ServeMode', { Text = 'Serve type', Default = 1,
+    Values = { 'Standing', 'Jump serve', 'Jump spike serve' } })
 ServeGrp:AddToggle('VB_JumpServe', { Text = 'Jump serve', Default = false,
-    Tooltip = 'Jumps right after the toss. Registry.Jump.canJump refuses while IsServing is still true, so the jump waits for executeToss to clear that flag.' })
+    Tooltip = 'Kept for saved configs: the serve type above wins when it is set to anything but Standing.' })
 ServeGrp:AddSlider('VB_JumpServeDelay', { Text = 'Jump this long after the toss (ms)', Default = 120, Min = 0, Max = 800, Rounding = 0,
     Tooltip = 'Measured from the moment IsServing clears. Tune it so you meet the ball at the top. UNCONFIRMED against your own jump height.' })
 ServeGrp:AddToggle('VB_ServeSpike', { Text = 'Spike the serve', Default = false,
@@ -620,7 +679,7 @@ hitboxDraw.Parent = worldFolder
 -- refused, without guessing from outside the process.
 local status = {
     balls = 0, velSource = '-', reach = '-', hit = 'idle', serve = 'idle',
-    hitbox = 'untouched', land = '-', side = '-', err = nil, states = '-',
+    hitbox = 'untouched', land = '-', side = '-', err = nil, states = '-', lastMove = nil,
 }
 local statusLabel = Instance.new('TextLabel')
 statusLabel.AnchorPoint = Vector2.new(1, 0)
@@ -932,6 +991,19 @@ end
 -- ================================================================
 local lastMove, lastJump, lastServe, serveLockUntil = 0, 0, 0, 0
 
+-- Durations come from the live config when it is readable, the dump values
+-- otherwise.
+local function moveDuration(move)
+    if GameCfg and GameCfg.Ball then
+        local entry = GameCfg.Ball[move]
+        if type(entry) == 'table' and type(entry.Duration) == 'number' then return entry.Duration end
+        if type(GameCfg.Ball.DefaultHitboxDuration) == 'number' and type(entry) == 'table' then
+            return GameCfg.Ball.DefaultHitboxDuration
+        end
+    end
+    return Pure.moveDuration(move)
+end
+
 local function doMove(move, isAerial)
     local gc = select(1, controllers())
     if not gc or type(gc.DoMove) ~= 'function' then return false end
@@ -939,17 +1011,36 @@ local function doMove(move, isAerial)
         local ok, skipped = pcall(MoveGame.isHitboxSkipped, move)
         if ok and skipped == true then return false end
     end
+
+    local payload = {
+        ActionName = move,
+        IsAerial   = isAerial,
+        InputState = Enum.UserInputState.Begin,
+        Input      = nil,
+        Metadata   = {},
+    }
+    -- DoMove.Orchestrator.buildContext copies Duration into the context and
+    -- ClientHitbox hands it to Debris, so this is what keeps the box alive.
+    if on('VB_HoldHitbox') then payload.Duration = moveDuration(move) end
+
+    -- Charging lives in the binding, not the controller: onMoveRequest calls
+    -- processAdvancedMove on the press and releases on the matching End.
+    local charged = on('VB_Charged') and has_bind and Pure.ADVANCED[move] == true
     task.spawn(function()
-        pcall(function()
-            gc:DoMove({
-                ActionName = move,
-                IsAerial   = isAerial,
-                InputState = Enum.UserInputState.Begin,
-                Input      = nil,
-                Metadata   = {},
-            })
-        end)
+        if charged then
+            local ok = pcall(MoveBind.onMoveRequest, payload)
+            if ok then
+                task.wait(opt('VB_ChargeHold', 350) / 1000)
+                local release = table.clone(payload)
+                release.InputState = Enum.UserInputState.End
+                pcall(MoveBind.onMoveRequest, release)
+                return
+            end
+        end
+        pcall(function() gc:DoMove(payload) end)
     end)
+    status.lastMove = move .. (charged and ' (charged)' or '')
+        .. (payload.Duration and string.format(' %.1fs box', payload.Duration) or '')
     return true
 end
 
@@ -1034,7 +1125,10 @@ local function doServe()
             lastServe = os.clock()
             status.serve = string.format('tossed at charge %s', reached and string.format('%.2f', reached) or '?')
 
-            if on('VB_JumpServe') then
+            local mode = opt('VB_ServeMode', 'Standing')
+            local wantJump = mode ~= 'Standing' or on('VB_JumpServe')
+            local wantSpike = mode == 'Jump spike serve' or on('VB_ServeSpike')
+            if wantJump then
                 -- Registry.Jump.canJump refuses while States.IsServing() is true,
                 -- and executeToss clears that flag as its second statement. Wait
                 -- for the clear, then jump.
@@ -1046,7 +1140,7 @@ local function doServe()
                     status.serve = status.serve .. ' + jump'
                 end
                 -- a jump serve needs auto hit free to spike, so only a short lock
-                serveLockUntil = os.clock() + (on('VB_ServeSpike') and 0.15 or 0.6)
+                serveLockUntil = os.clock() + (wantSpike and 0.15 or 0.6)
             else
                 serveLockUntil = os.clock() + opt('VB_ServeLock', 1200) / 1000
             end
@@ -1071,7 +1165,7 @@ onCleanup(function() serveRunning = false end)
 --  Now a step that throws reports itself in the panel and the other steps
 --  carry on.
 -- ================================================================
-local VERSION = 'v3.2'
+local VERSION = 'v4'
 local reported = {}
 local function guarded(name, fn)
     return function(...)
@@ -1156,6 +1250,7 @@ local function stepSense()
         landX, landZ, landT = Pure.landing(p.X, p.Y, p.Z, v.X, v.Y, v.Z, landY + Pure.BALL_RADIUS, GRAVITY)
     end
     frame.flying = flying
+    frame.ballSpeed = flying and flying.vel.Magnitude or 0
     frame.landX, frame.landZ, frame.landT, frame.landY = landX, landZ, landT, landY
 
     -- isPositionInCourt falls back to a tag test and answers false for
@@ -1215,6 +1310,16 @@ local function stepLogic()
         local jitter = opt('VB_Humanize', 60)
         local lead = opt('VB_HitLead', 60) / 1000
         if jitter > 0 then lead = math.max(0, lead - math.random() * jitter / 1000) end
+        -- Fire early for a receive: the client hitbox polls the ball every
+        -- frame until it expires, so an early start is what catches a spike.
+        if on('VB_FireEarly') and not frame.jumping then
+            local likely = 'Set'
+            if on('VB_AutoDive') then
+                local hard = on('VB_DiveOnSpikes') and frame.ballSpeed >= Pure.HARD_HIT
+                if hard or (targetT and targetT < 0.5) then likely = 'Dive' end
+            end
+            lead = Pure.earlyLead(moveDuration(likely), lead)
+        end
         local letItGo = on('VB_AntiOut') and frame.landingIsOut == true
             and frame.landX ~= nil and onMySide(frame.landZ)
         if letItGo then
@@ -1239,6 +1344,8 @@ local function stepLogic()
                 diveFrom    = opt('VB_DiveFrom', 16),
                 contactY    = targetPos.Y,
                 spikeFloorY = spikeFloor,
+                neverBump   = on('VB_NeverBump'),
+                ballSpeed   = on('VB_DiveOnSpikes') and frame.ballSpeed or 0,
             })
             if doMove(move, aerial) then
                 lastMove = now
@@ -1392,7 +1499,8 @@ local function drawPanel()
         'balls    ' .. tostring(status.balls) .. '  vel ' .. status.velSource,
         'court    ' .. status.side .. (frame.haveCourt and ', lines ok' or ', NO LINES'),
         'landing  ' .. status.land,
-        'ball in  ' .. status.reach,
+        'ball in  ' .. status.reach .. string.format('  speed %.0f', frame.ballSpeed or 0),
+        'move     ' .. (status.lastMove or '-'),
         'states   ' .. status.states,
         'hit      ' .. status.hit,
         'serve    ' .. status.serve,
