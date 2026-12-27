@@ -2,40 +2,56 @@
 --  Yazu | features/volleyball_legends.lua
 --  Volleyball Legends: PlaceId 73956553001240, GameId 6931042565,
 --  PlaceVersion 4166 (dump 2026-12-25, Potassium v2.7.4, universal_dumper).
---  Every path and constant below is quoted from that dump. Anything the
---  dump did not show is marked UNCONFIRMED and sits behind a runtime gate.
+--
+--  v2.1 — court sides were inverted in v2: Physics.isPointOnTeamSide
+--  gives team 1 the half below the net on Z, so every aim point, the
+--  block choice, anti-out and the walk-to-landing were using the wrong
+--  half. Pure.sideIsBelowNet now owns that rule in one place.
+--
+--  v2 — three fixes and five additions over the first cut:
+--    * tilt is written into the BallService:Interact payload, not into
+--      Handlers.Values on a timer. Jump.Physics._handleTilt overwrites
+--      Values.TiltDirection every Heartbeat while you are airborne, so the
+--      old per-frame write was in a race it usually lost.
+--    * tilt now has the shape the game sends: MoveDirection + (0,1,0),
+--      i.e. a horizontal unit vector with Y = 1, not a flat Y = 0 vector.
+--    * the drawn hitbox is anchored the way ClientHitbox anchors the real
+--      one: Character.PrimaryPart.CFrame * tiltRotation * Offset. Using the
+--      root CFrame alone is what made it look detached while leaning.
+--    * auto serve is driven off IsPowerBallVisible and the charge bar, and
+--      auto hit is locked out for a moment after a serve so the script
+--      stops eating its own toss.
 -- ================================================================
 
 -- >>> PURE  (no Roblox globals; plain Luau, testable without the game)
 local Pure = {}
 
 -- [confirmed | ReplicatedStorage.Configuration.Game.Physics | dump 2026-12-25]
--- Common.Physics.calculateBallPhysics integrates v = v - Vector3.new(0,1,0) * dt * Gravity.
 Pure.GRAVITY        = 17
 Pure.BOUNCINESS     = 0.9
 Pure.FRICTION       = 0.7
 Pure.BALL_RADIUS    = 1.2835
 
 -- [confirmed | ReplicatedStorage.Common.Physics.canInteract | dump 2026-12-25]
--- The server runs the same canInteract: distance from character must be under
--- 20 studs (30 for Dive), or the Interact call is dropped. Expanding the client
--- hitbox past that buys nothing.
+-- The server runs the same canInteract: over 20 studs from the character
+-- (30 for Dive) the Interact is dropped.
 Pure.SERVER_REACH   = 20
 Pure.DIVE_REACH     = 30
 
 -- [confirmed | ReplicatedStorage.Configuration.Game.Ball | dump 2026-12-25]
-Pure.DEBOUNCE       = 0.25   -- Ball.Debounce
-Pure.DEBOUNCE_DIST  = 10     -- Ball.DebounceDistance
-Pure.DEFAULT_HITBOX = 0.3    -- Ball.DefaultHitboxDuration
+Pure.DEBOUNCE       = 0.25
+Pure.DEBOUNCE_DIST  = 10
+Pure.DEFAULT_HITBOX = 0.3
 
--- Ballistic position after t seconds, gravity only (no bounce, no net).
+-- [confirmed | Actions.Move.Jump.Physics._handleTilt | dump 2026-12-25]
+-- Values.TiltDirection = Humanoid.MoveDirection + Vector3.new(0, 1, 0)
+Pure.TILT_Y         = 1
+
 function Pure.predict(px, py, pz, vx, vy, vz, t, g)
     g = g or Pure.GRAVITY
     return px + vx * t, py + vy * t - 0.5 * g * t * t, pz + vz * t
 end
 
--- Time at which a ball at (px,py,pz) with velocity (vx,vy,vz) crosses height gy
--- on the way down. Returns nil when it never gets there.
 function Pure.timeToHeight(py, vy, gy, g)
     g = g or Pure.GRAVITY
     local a, b, c = -0.5 * g, vy, py - gy
@@ -48,17 +64,15 @@ function Pure.timeToHeight(py, vy, gy, g)
     return t
 end
 
--- Landing point on a floor at height gy. Returns x, z, t or nil.
 function Pure.landing(px, py, pz, vx, vy, vz, gy, g)
     local t = Pure.timeToHeight(py, vy, gy, g)
     if not t then return nil end
     return px + vx * t, pz + vz * t, t
 end
 
--- Earliest moment inside `horizon` seconds at which the ball comes within
--- `reach` studs of a point that is treated as fixed. Stepped, not solved:
--- the ball's own controller re-integrates every RenderStepped, so a closed
--- form would drift anyway. Returns t, dist, bx, by, bz or nil.
+-- Earliest moment inside `horizon` at which the ball comes within `reach` of a
+-- point treated as fixed. Stepped, because the ball controller re-integrates
+-- every RenderStepped and a closed form drifts off it.
 function Pure.closestApproach(px, py, pz, vx, vy, vz, tx, ty, tz, reach, horizon, step, g)
     step = step or (1 / 60)
     horizon = horizon or 3
@@ -76,18 +90,16 @@ function Pure.closestApproach(px, py, pz, vx, vy, vz, tx, ty, tz, reach, horizon
     return nil
 end
 
--- Which move the game would accept for this ball, given where it is relative to
--- the character. Names are the ActionName keys of ReplicatedStorage.Configuration.Actions:
--- Spike / Block / JumpSet are IsAerial = true, Bump / Set / Dive are IsAerial = false.
--- Returns move, isAerial.
+-- ActionName keys of ReplicatedStorage.Configuration.Actions. Spike / Block /
+-- JumpSet are IsAerial = true; Bump / Set / Dive are IsAerial = false.
 function Pure.chooseMove(opts)
-    local dy          = opts.dy or 0            -- ball Y minus root Y at contact
-    local flat        = opts.flat or 0          -- horizontal distance at contact
-    local jumping     = opts.jumping == true
-    local onMySide    = opts.onMySide ~= false  -- ball is on my half at contact
-    local nearNet     = opts.nearNet == true
-    local allowDive   = opts.allowDive ~= false
-    local reach       = opts.reach or Pure.SERVER_REACH
+    local dy        = opts.dy or 0
+    local flat      = opts.flat or 0
+    local jumping   = opts.jumping == true
+    local onMySide  = opts.onMySide ~= false
+    local nearNet   = opts.nearNet == true
+    local allowDive = opts.allowDive ~= false
+    local reach     = opts.reach or Pure.SERVER_REACH
 
     if jumping then
         if nearNet and not onMySide then return 'Block', true end
@@ -101,18 +113,40 @@ function Pure.chooseMove(opts)
     return 'Bump', false
 end
 
--- Tilt vector the client hands to BallService:Interact. Values.TiltDirection is a
--- Vector3 and TiltController.CharTilter rounds each component, so a unit vector in
--- world space is what the game itself produces. Returns x, y, z.
-function Pure.tiltToward(fromX, fromZ, toX, toZ)
+-- The vector the client puts in the Interact payload as TiltDirection:
+-- a horizontal unit vector toward the target with Y = 1. Returns x, y, z.
+function Pure.tiltToward(fromX, fromZ, toX, toZ, yComponent)
+    local y = yComponent or Pure.TILT_Y
     local dx, dz = toX - fromX, toZ - fromZ
     local m = math.sqrt(dx * dx + dz * dz)
-    if m < 1e-4 then return 0, 0, 0 end
+    if m < 1e-4 then return 0, y, 0 end
+    return dx / m, y, dz / m
+end
+
+-- Horizontal unit vector, for LookVector rewrites. Returns x, y, z.
+function Pure.lookToward(fromX, fromZ, toX, toZ)
+    local dx, dz = toX - fromX, toZ - fromZ
+    local m = math.sqrt(dx * dx + dz * dz)
+    if m < 1e-4 then return 0, 0, 1 end
     return dx / m, 0, dz / m
 end
 
--- Of the four corners of the opponent half, the one furthest from every opponent.
--- corners = { {x=, z=} }, foes = { {x=, z=} }. Returns the corner table or nil.
+-- Which half of the court a team owns, read out of Physics.isPointOnTeamSide:
+--   allowed = (not belowNet or Index ~= 2) and (belowNet or Index ~= 1)
+-- so team 1 may only touch the ball where Z < net.Z, and team 2 only where
+-- Z > net.Z. Team 1's own half is therefore the one below the net on Z.
+-- [confirmed | ReplicatedStorage.Common.Physics.isPointOnTeamSide | dump 2026-12-25]
+function Pure.sideIsBelowNet(teamIndex)
+    return teamIndex == 1
+end
+
+-- True when a point is on the half belonging to teamIndex.
+function Pure.pointIsOwnSide(teamIndex, pointZ, netZ)
+    local belowNet = pointZ < netZ
+    if Pure.sideIsBelowNet(teamIndex) then return belowNet end
+    return not belowNet
+end
+
 function Pure.openestCorner(corners, foes)
     local best, bestScore
     for _, c in ipairs(corners) do
@@ -127,6 +161,24 @@ function Pure.openestCorner(corners, foes)
     end
     return best, bestScore
 end
+
+-- Grow a hitbox forward instead of around its own centre, so the extra depth
+-- lands in front of the character rather than behind it. Returns newSize,
+-- forwardShift (studs to push the offset along -Z, the look direction).
+function Pure.expandForward(sizeX, sizeY, sizeZ, mult, push)
+    mult = mult or 1
+    push = push or 0
+    local nx, ny, nz = sizeX * mult, sizeY * mult, sizeZ * mult
+    local shift = (nz - sizeZ) * 0.5 + push
+    return nx, ny, nz, shift
+end
+
+-- Rolling mean, used to learn the jump-to-apex time from live jumps.
+function Pure.rollingMean(current, sample, count)
+    if not current or count <= 1 then return sample end
+    local n = math.min(count, 12)
+    return current + (sample - current) / n
+end
 -- <<< PURE
 
 return function(State, Tabs, Services, Library)
@@ -138,7 +190,6 @@ local RunService  = Services.RunService
 local Players     = Services.Players
 local LocalPlayer = Services.LocalPlayer
 local RepStorage  = game:GetService('ReplicatedStorage')
-local RepFirst    = game:GetService('ReplicatedFirst')
 local Collection  = game:GetService('CollectionService')
 local UIS         = game:GetService('UserInputService')
 
@@ -155,19 +206,14 @@ local function notify(t, d) pcall(function() Library:Notify(t, d or 4) end) end
 -- ================================================================
 --  GAME MODULES (dump paths, each one optional at runtime)
 -- ================================================================
--- ReplicatedStorage.Packages.Knit                       Knit.GetController / GetService
--- ReplicatedStorage.Tools.Hitbox                        get({Special, MoveId}) -> {Offset, Size, DebugColor, Custom}
--- ReplicatedStorage.Common.Physics                      isPositionInCourt, canInteract, calculateFloorHeight
--- ReplicatedStorage.Configuration.Game                  Physics.Gravity, Ball.*
--- ReplicatedFirst.Controllers.GameController.Handlers   States (cells) and Values (TiltDirection, MovementDirection)
--- ...GameController.Actions.Binding.Registry.Jump       onJumpRequest(InputState)
--- ...GameController.Actions.Binding.Registry.Toss       onTossRequest(InputState)  -- two presses = serve
 local function tryRequire(path)
     local node = game
+    local first = true
     for part in string.gmatch(path, '[^%.]+') do
-        if node == game then
+        if first then
             local ok, svc = pcall(function() return game:GetService(part) end)
             node = ok and svc or nil
+            first = false
         else
             node = node and node:FindFirstChild(part) or nil
         end
@@ -178,41 +224,41 @@ local function tryRequire(path)
     return nil
 end
 
-local Knit     = tryRequire('ReplicatedStorage.Packages.Knit')
-local HitboxMod= tryRequire('ReplicatedStorage.Tools.Hitbox')
-local PhysicsM = tryRequire('ReplicatedStorage.Common.Physics')
-local GameCfg  = tryRequire('ReplicatedStorage.Configuration.Game')
-local Handlers = tryRequire('ReplicatedFirst.Controllers.GameController.Handlers')
-local JumpBind = tryRequire('ReplicatedFirst.Controllers.GameController.Actions.Binding.Registry.Jump')
-local TossBind = tryRequire('ReplicatedFirst.Controllers.GameController.Actions.Binding.Registry.Toss')
+local GC_ACTIONS = 'ReplicatedFirst.Controllers.GameController.Actions'
+local Knit      = tryRequire('ReplicatedStorage.Packages.Knit')
+local HitboxMod = tryRequire('ReplicatedStorage.Tools.Hitbox')
+local TiltJoint = tryRequire('ReplicatedStorage.Tools.TiltJoint')
+local PhysicsM  = tryRequire('ReplicatedStorage.Common.Physics')
+local GameCfg   = tryRequire('ReplicatedStorage.Configuration.Game')
+local Handlers  = tryRequire('ReplicatedFirst.Controllers.GameController.Handlers')
+local Components= tryRequire('ReplicatedFirst.Controllers.GameController.Components')
+local MoveGame  = tryRequire(GC_ACTIONS .. '.Move.DoMove.Game')
+local JumpBind  = tryRequire(GC_ACTIONS .. '.Binding.Registry.Jump')
+local TossBind  = tryRequire(GC_ACTIONS .. '.Binding.Registry.Toss')
 
-local has_knit    = Knit ~= nil
-local has_hitbox  = type(HitboxMod) == 'table' and type(HitboxMod.get) == 'function'
-local has_physics = type(PhysicsM) == 'table' and type(PhysicsM.isPositionInCourt) == 'function'
-local has_state   = type(Handlers) == 'table' and type(Handlers.States) == 'table' and type(Handlers.Values) == 'table'
-local has_jump    = type(JumpBind) == 'table' and type(JumpBind.onJumpRequest) == 'function'
-local has_toss    = type(TossBind) == 'table' and type(TossBind.onTossRequest) == 'function'
+local has_knit   = Knit ~= nil
+local has_hitbox = type(HitboxMod) == 'table' and type(HitboxMod.get) == 'function'
+local has_tilt   = type(TiltJoint) == 'table' and type(TiltJoint.get) == 'function'
+local has_phys   = type(PhysicsM) == 'table' and type(PhysicsM.isPositionInCourt) == 'function'
+local has_state  = type(Handlers) == 'table' and type(Handlers.States) == 'table' and type(Handlers.Values) == 'table'
+local has_power  = type(Components) == 'table' and type(Components.Power) == 'table'
+local has_skip   = type(MoveGame) == 'table' and type(MoveGame.isHitboxSkipped) == 'function'
+local has_jump   = type(JumpBind) == 'table' and type(JumpBind.onJumpRequest) == 'function'
+local has_toss   = type(TossBind) == 'table' and type(TossBind.onTossRequest) == 'function'
 
--- Gravity straight from the live config when it is readable; the dump value otherwise.
 local GRAVITY = Pure.GRAVITY
 if GameCfg and GameCfg.Physics and type(GameCfg.Physics.Gravity) == 'number' then
     GRAVITY = GameCfg.Physics.Gravity
 end
 
-local GameCtrl, BallCtrl
+local GameCtrl, BallCtrl, BallSvc, GameSvc
 local function controllers()
     if not has_knit then return nil, nil end
     if not GameCtrl then pcall(function() GameCtrl = Knit.GetController('GameController') end) end
     if not BallCtrl then pcall(function() BallCtrl = Knit.GetController('BallController') end) end
     return GameCtrl, BallCtrl
 end
-task.spawn(function()
-    if not has_knit then return end
-    pcall(function() Knit.OnStart():await() end)
-    controllers()
-end)
 
--- States are Cell objects: calling them reads the value.
 local function readState(name, default)
     if not has_state then return default end
     local cell = Handlers.States[name]
@@ -222,6 +268,15 @@ local function readState(name, default)
     return default
 end
 
+local function powerCharge()
+    if not has_power then return nil end
+    local ok, v = pcall(function() return Components.Power:get() end)
+    if ok and type(v) == 'number' then return v end
+    local ok2, v2 = pcall(function() return Components.Power:getCharge() end)
+    if ok2 and type(v2) == 'number' then return v2 end
+    return nil
+end
+
 -- ================================================================
 --  WORLD LOOKUPS
 -- ================================================================
@@ -229,6 +284,10 @@ local function myChar() return LocalPlayer.Character end
 local function myRoot()
     local c = myChar()
     return c and c:FindFirstChild('HumanoidRootPart') or nil
+end
+local function myHumanoid()
+    local c = myChar()
+    return c and c:FindFirstChildOfClass('Humanoid') or nil
 end
 local function netPart()
     local tagged = Collection:GetTagged('Net')[1]
@@ -245,21 +304,18 @@ local function courtPart()
     end
     return nil
 end
--- Team index 1 plays the +Z half, index 2 the -Z half: Physics.isPointOnTeamSide
--- treats "point.Z < net.Z" as team 2's ground.
 local function myTeamIndex()
     local team = LocalPlayer.Team
     if not team then return nil end
     local ok, idx = pcall(function() return team:GetAttribute('Index') end)
     return ok and idx or nil
 end
+-- Physics.isPointOnTeamSide reads "point.Z < net.Z" as team 2's ground.
 local function onMySide(z)
     local net = netPart()
     local idx = myTeamIndex()
     if not (net and idx) then return true end
-    local negative = z < net.Position.Z
-    if idx == 2 then return negative end
-    return not negative
+    return Pure.pointIsOwnSide(idx, z, net.Position.Z)
 end
 local function balls()
     local out = {}
@@ -270,8 +326,6 @@ local function balls()
     return out
 end
 
--- Velocity: BallController.ActiveBalls[ServerId].Velocity is the number the game
--- itself integrates. Measurement is the fallback when the controller is not up.
 local measured = setmetatable({}, { __mode = 'k' })
 local function trackVel(part, now)
     local t = measured[part]
@@ -297,7 +351,7 @@ local function ballVelocity(entry)
 end
 
 local function floorHeight(pos, fallback)
-    if has_physics and type(PhysicsM.calculateFloorHeight) == 'function' then
+    if has_phys and type(PhysicsM.calculateFloorHeight) == 'function' then
         local ok, y = pcall(PhysicsM.calculateFloorHeight, pos, true)
         if ok and type(y) == 'number' then return y end
     end
@@ -312,7 +366,7 @@ local function floorHeight(pos, fallback)
 end
 
 local function inCourt(pos)
-    if not has_physics then return nil end
+    if not has_phys then return nil end
     local ok, v = pcall(PhysicsM.isPositionInCourt, pos)
     if ok then return v end
     return nil
@@ -321,39 +375,57 @@ end
 -- ================================================================
 --  UI
 -- ================================================================
-local AutoGrp   = Tab:AddLeftGroupbox('Auto')
-local ServeGrp  = Tab:AddLeftGroupbox('Serve')
-local AimGrp    = Tab:AddLeftGroupbox('Aim / Tilt')
-local HitGrp    = Tab:AddRightGroupbox('Hitbox')
-local BallGrp   = Tab:AddRightGroupbox('Ball')
-local EspGrp    = Tab:AddRightGroupbox('ESP')
+local AutoGrp  = Tab:AddLeftGroupbox('Auto')
+local ServeGrp = Tab:AddLeftGroupbox('Serve')
+local MoveGrp  = Tab:AddLeftGroupbox('Movement')
+local AimGrp   = Tab:AddRightGroupbox('Aim / Tilt')
+local HitGrp   = Tab:AddRightGroupbox('Hitbox')
+local BallGrp  = Tab:AddRightGroupbox('Ball')
+local EspGrp   = Tab:AddRightGroupbox('ESP')
 
 AutoGrp:AddToggle('VB_AutoHit', { Text = 'Auto hit', Default = false,
-    Tooltip = "Plays the move the game would accept for the incoming ball (Bump / Set / Spike / Block / JumpSet / Dive) through GameController:DoMove, the same call the keybinds make." })
+    Tooltip = 'Plays the move the game would accept for the incoming ball through GameController:DoMove, the same call the keybinds make.' })
 AutoGrp:AddSlider('VB_HitLead', { Text = 'Fire this early (ms)', Default = 60, Min = 0, Max = 250, Rounding = 0 })
 AutoGrp:AddSlider('VB_HitReach', { Text = 'Contact reach (studs)', Default = 12, Min = 4, Max = 20, Rounding = 0,
     Tooltip = 'The server drops any Interact over 20 studs from your character (Physics.canInteract), so 20 is the ceiling.' })
 AutoGrp:AddToggle('VB_AutoDive', { Text = 'Allow dive for far balls', Default = true })
 AutoGrp:AddToggle('VB_AutoBlock', { Text = 'Block balls coming over the net', Default = false })
+AutoGrp:AddToggle('VB_SkipDead', { Text = 'Skip hits the game would ignore', Default = true,
+    Tooltip = 'Asks DoMove.Game.isHitboxSkipped first, so the script does not burn a move while you are still the last hitter.' })
+AutoGrp:AddToggle('VB_AntiOut', { Text = 'Let out balls land', Default = true,
+    Tooltip = 'Uses the game\'s own Physics.isPositionInCourt on the predicted landing point and holds the hit when the ball is going out on your side.' })
 AutoGrp:AddToggle('VB_AutoJump', { Text = 'Auto jump to meet a high ball', Default = false,
-    Tooltip = 'Spike, Block and JumpSet are aerial moves: the client refuses them unless you are already jumping.' })
-AutoGrp:AddSlider('VB_JumpLead', { Text = 'Jump this early (ms)', Default = 420, Min = 100, Max = 900, Rounding = 0,
-    Tooltip = 'Time from jump to spike height is not in the dump — tune it on the court. UNCONFIRMED.' })
+    Tooltip = 'Spike, Block and JumpSet are aerial moves: the client refuses them unless you are already airborne.' })
+AutoGrp:AddToggle('VB_LearnJump', { Text = 'Learn my jump timing', Default = true,
+    Tooltip = 'Times your own jumps to apex and uses the measured value as the jump lead. Falls back to the slider until it has a sample.' })
+AutoGrp:AddSlider('VB_JumpLead', { Text = 'Jump this early (ms)', Default = 420, Min = 100, Max = 900, Rounding = 0 })
 
 ServeGrp:AddToggle('VB_AutoServe', { Text = 'Auto serve', Default = false,
-    Tooltip = 'Runs the two-press toss the game uses: one press raises the power ball, the next sends GameService:Serve with whatever the charge bar has reached.' })
-ServeGrp:AddSlider('VB_ServeCharge', { Text = 'Hold charge (ms)', Default = 900, Min = 100, Max = 2000, Rounding = 0,
-    Tooltip = 'Charge rises at Game.Ball.PowerBarSpeed = 8. The charge for a given hold is UNCONFIRMED — read the bar once and set it here.' })
+    Tooltip = 'Runs the game\'s two-press toss: the first press raises the power ball, the second sends GameService:Serve.' })
+ServeGrp:AddSlider('VB_ServePower', { Text = 'Release at charge', Default = 0.9, Min = 0.1, Max = 1, Rounding = 2,
+    Tooltip = 'Polls Components.Power:get() and releases at this charge. Falls back to the hold time below when the component is unreadable.' })
+ServeGrp:AddSlider('VB_ServeHold', { Text = 'Fallback hold (ms)', Default = 900, Min = 550, Max = 2000, Rounding = 0,
+    Tooltip = 'The toss has a 0.5 s debounce between presses, so anything under 550 ms is thrown away.' })
+ServeGrp:AddSlider('VB_ServeLock', { Text = 'Hold auto hit after serve (ms)', Default = 1200, Min = 0, Max = 3000, Rounding = 0,
+    Tooltip = 'Stops auto hit from bumping the ball you just served.' })
+
+MoveGrp:AddToggle('VB_AutoPosition', { Text = 'Walk to the landing spot', Default = false,
+    Tooltip = 'Humanoid:MoveTo toward the predicted landing point, and only while you are not steering yourself.' })
+MoveGrp:AddSlider('VB_PositionStop', { Text = 'Stop within (studs)', Default = 4, Min = 1, Max = 12, Rounding = 0 })
 
 AimGrp:AddToggle('VB_AutoTilt', { Text = 'Auto tilt (aim the hit)', Default = false,
-    Tooltip = 'Writes Handlers.Values.TiltDirection, which the client sends to BallService:Interact as TiltDirection.' })
+    Tooltip = 'Rewrites TiltDirection inside the BallService:Interact payload at the moment it is sent.' })
 AimGrp:AddDropdown('VB_TiltMode', { Text = 'Aim at', Default = 1, Values = { 'Open corner', 'Deepest corner', 'Cursor' } })
+AimGrp:AddToggle('VB_AimLook', { Text = 'Also rewrite LookVector', Default = false,
+    Tooltip = 'Sends the facing vector toward the same point. How the server weighs LookVector against TiltDirection is UNCONFIRMED.' })
+AimGrp:AddToggle('VB_AimServe', { Text = 'Aim the serve too', Default = false,
+    Tooltip = 'Rewrites the direction argument of GameService:Serve. The units of that argument are UNCONFIRMED.' })
 AimGrp:AddToggle('VB_TiltShow', { Text = 'Show the aim point', Default = true })
 
 HitGrp:AddToggle('VB_HitboxExpand', { Text = 'Hitbox expander', Default = false,
-    Tooltip = 'Scales the Size that Tools.Hitbox.get hands to the client hitbox. The server still runs canInteract, so reach past 20 studs is dropped whatever this says.' })
+    Tooltip = 'Scales the Size that Tools.Hitbox.get hands to the client hitbox and pushes it forward so the extra depth lands in front of you.' })
 HitGrp:AddSlider('VB_HitboxMult', { Text = 'Size multiplier', Default = 1.6, Min = 1, Max = 3, Rounding = 2 })
-HitGrp:AddSlider('VB_HitboxForward', { Text = 'Push forward (studs)', Default = 0, Min = -5, Max = 10, Rounding = 1 })
+HitGrp:AddSlider('VB_HitboxForward', { Text = 'Extra push forward (studs)', Default = 0, Min = -5, Max = 10, Rounding = 1 })
 HitGrp:AddToggle('VB_DrawHitbox', { Text = 'Draw the hitbox', Default = false })
 
 BallGrp:AddToggle('VB_Landing', { Text = 'Landing marker + in / out', Default = true })
@@ -396,7 +468,7 @@ local function newMark(color)
     p.Parent = worldFolder
     local bb = Instance.new('BillboardGui')
     bb.AlwaysOnTop = true
-    bb.Size = UDim2.fromOffset(200, 38)
+    bb.Size = UDim2.fromOffset(210, 40)
     bb.StudsOffset = Vector3.new(0, 3, 0)
     bb.Adornee = p
     bb.Enabled = false
@@ -495,36 +567,6 @@ local function sweepEsp()
 end
 
 -- ================================================================
---  HITBOX EXPANDER
---  Tools.Hitbox.get({Special, MoveId}) is called once per move by
---  DoMove.Orchestrator and handed straight to ClientHitbox.new as Hitbox.
---  Style specials pass their own HitboxSize, which overrides this one.
--- ================================================================
-if has_hitbox then
-    local realGet = HitboxMod.get
-    HitboxMod.get = function(...)
-        local hb = realGet(...)
-        if type(hb) ~= 'table' or not on('VB_HitboxExpand') then return hb end
-        local mult = opt('VB_HitboxMult', 1.6)
-        local push = opt('VB_HitboxForward', 0)
-        local size = typeof(hb.Size) == 'Vector3' and hb.Size * mult or hb.Size
-        local offset = hb.Offset
-        if typeof(offset) == 'CFrame' and push ~= 0 then
-            offset = offset * CFrame.new(0, 0, -push)
-        end
-        return {
-            Offset     = offset,
-            Size       = size,
-            DebugColor = hb.DebugColor,
-            Custom     = hb.Custom,
-        }
-    end
-    onCleanup(function() HitboxMod.get = realGet end)
-else
-    notify('Hitbox expander off: ReplicatedStorage.Tools.Hitbox did not load', 6)
-end
-
--- ================================================================
 --  AIM TARGETS
 -- ================================================================
 local function opponentCorners()
@@ -534,14 +576,19 @@ local function opponentCorners()
     local half = court.Size * 0.5
     local cx, cz = court.Position.X, court.Position.Z
     local idx = myTeamIndex()
-    -- Opponent half sits on the far side of the net from my own.
-    local mySideNegative
-    if idx == 2 then mySideNegative = true elseif idx == 1 then mySideNegative = false else
+    -- Which half is mine: team 1 below the net on Z, team 2 above it. With no
+    -- team yet, fall back to where I am actually standing.
+    local mySideBelowNet
+    if idx == 1 or idx == 2 then
+        mySideBelowNet = Pure.sideIsBelowNet(idx)
+    else
         local root = myRoot()
-        mySideNegative = root ~= nil and root.Position.Z < net.Position.Z
+        mySideBelowNet = root ~= nil and root.Position.Z < net.Position.Z
     end
-    local nearZ = net.Position.Z + (mySideNegative and 3 or -3)
-    local farZ  = mySideNegative and (cz + half.Z - 3) or (cz - half.Z + 3)
+    -- The opponent half is the other one, so its near edge sits just past the
+    -- net and its far edge at the far end line.
+    local nearZ = net.Position.Z + (mySideBelowNet and 3 or -3)
+    local farZ  = mySideBelowNet and (cz + half.Z - 3) or (cz - half.Z + 3)
     local leftX, rightX = cx - half.X + 3, cx + half.X - 3
     return {
         { x = leftX,  z = farZ },
@@ -589,39 +636,159 @@ local function aimPoint()
     if not corners then return nil end
     local y = courtY or 0
     if mode == 'Deepest corner' then
-        local foes = opponentPositions()
         local deep = { corners[1], corners[2] }
-        local best = Pure.openestCorner(deep, foes) or deep[1]
+        local best = Pure.openestCorner(deep, opponentPositions()) or deep[1]
         return Vector3.new(best.x, y, best.z)
     end
     local best = Pure.openestCorner(corners, opponentPositions()) or corners[1]
     return Vector3.new(best.x, y, best.z)
 end
 
-local function applyTilt(point)
-    if not (has_state and point) then return end
+-- The live aim point, refreshed by the main loop so the send-time rewrite has
+-- something current to work with without raycasting inside the hook.
+local currentAim = nil
+
+-- ================================================================
+--  SEND-TIME AIM
+--  DoMove.Orchestrator sends BallService:Interact{ Move, BallId, LookVector,
+--  MoveDirection, TiltDirection, Key, Charge, ... } at the instant the client
+--  hitbox touches the ball. Jump.Physics._handleTilt rewrites
+--  Values.TiltDirection every Heartbeat while airborne, so the payload is the
+--  only place an aim can be written without racing the game.
+-- ================================================================
+local function rewriteInteract(payload)
+    if type(payload) ~= 'table' or not on('VB_AutoTilt') then return payload end
+    local aim = currentAim
     local root = myRoot()
-    if not root then return end
-    local tx, ty, tz = Pure.tiltToward(root.Position.X, root.Position.Z, point.X, point.Z)
-    Handlers.Values.TiltDirection = Vector3.new(tx, ty, tz)
+    if not (aim and root) then return payload end
+    local tx, ty, tz = Pure.tiltToward(root.Position.X, root.Position.Z, aim.X, aim.Z)
+    payload.TiltDirection = Vector3.new(tx, ty, tz)
+    if on('VB_AimLook') then
+        local lx, ly, lz = Pure.lookToward(root.Position.X, root.Position.Z, aim.X, aim.Z)
+        payload.LookVector = Vector3.new(lx, ly, lz)
+    end
+    return payload
+end
+
+local aimHooked = false
+task.spawn(function()
+    if not has_knit then return end
+    pcall(function() Knit.OnStart():await() end)
+    controllers()
+    pcall(function() BallSvc = Knit.GetService('BallService') end)
+    pcall(function() GameSvc = Knit.GetService('GameService') end)
+
+    if BallSvc and type(BallSvc.Interact) == 'function' then
+        local realInteract = BallSvc.Interact
+        local ok = pcall(function()
+            BallSvc.Interact = function(self, payload, ...)
+                return realInteract(self, rewriteInteract(payload), ...)
+            end
+        end)
+        if ok then
+            aimHooked = true
+            onCleanup(function() pcall(function() BallSvc.Interact = realInteract end) end)
+        end
+    end
+
+    if GameSvc and type(GameSvc.Serve) == 'function' then
+        local realServe = GameSvc.Serve
+        pcall(function()
+            GameSvc.Serve = function(self, direction, charge, ...)
+                if on('VB_AutoTilt') and on('VB_AimServe') and currentAim then
+                    local root = myRoot()
+                    if root and typeof(direction) == 'Vector3' then
+                        local lx, ly, lz = Pure.lookToward(root.Position.X, root.Position.Z, currentAim.X, currentAim.Z)
+                        direction = Vector3.new(lx, ly, lz) * direction.Magnitude
+                    end
+                end
+                return realServe(self, direction, charge, ...)
+            end
+        end)
+        onCleanup(function() pcall(function() GameSvc.Serve = realServe end) end)
+    end
+
+    -- Fallback for executors where the Knit service table refuses assignment:
+    -- catch the payload on its way to the remote instead.
+    if not aimHooked and type(hookmetamethod) == 'function' and type(getnamecallmethod) == 'function' then
+        local old
+        old = hookmetamethod(game, '__namecall', function(self, ...)
+            local method = getnamecallmethod()
+            if (method == 'FireServer' or method == 'InvokeServer') and not (checkcaller and checkcaller()) then
+                local args = { ... }
+                for i = 1, #args do
+                    local a = args[i]
+                    if type(a) == 'table' and a.Move ~= nil and a.BallId ~= nil and a.TiltDirection ~= nil then
+                        args[i] = rewriteInteract(a)
+                        return old(self, table.unpack(args))
+                    end
+                end
+            end
+            return old(self, ...)
+        end)
+        aimHooked = true
+        onCleanup(function() pcall(hookmetamethod, game, '__namecall', old) end)
+    end
+
+    if not aimHooked then notify('Auto tilt off: neither the Knit table nor a namecall hook was writable', 6) end
+end)
+
+-- ================================================================
+--  HITBOX EXPANDER
+--  Tools.Hitbox.get({Special, MoveId}) is called once per move by
+--  DoMove.Orchestrator and handed straight to ClientHitbox.new as Hitbox.
+--  Style specials pass their own HitboxSize, which overrides this one.
+-- ================================================================
+local function expandedHitbox(hb)
+    if type(hb) ~= 'table' then return hb end
+    local mult = opt('VB_HitboxMult', 1.6)
+    local push = opt('VB_HitboxForward', 0)
+    local size, offset = hb.Size, hb.Offset
+    if typeof(size) == 'Vector3' then
+        local nx, ny, nz, shift = Pure.expandForward(size.X, size.Y, size.Z, mult, push)
+        size = Vector3.new(nx, ny, nz)
+        if typeof(offset) == 'CFrame' and shift ~= 0 then
+            offset = offset * CFrame.new(0, 0, -shift)
+        end
+    end
+    return { Offset = offset, Size = size, DebugColor = hb.DebugColor, Custom = hb.Custom }
+end
+
+if has_hitbox then
+    local realGet = HitboxMod.get
+    HitboxMod.get = function(...)
+        local hb = realGet(...)
+        if not on('VB_HitboxExpand') then return hb end
+        return expandedHitbox(hb)
+    end
+    onCleanup(function() HitboxMod.get = realGet end)
+else
+    notify('Hitbox expander off: ReplicatedStorage.Tools.Hitbox did not load', 6)
 end
 
 -- ================================================================
---  AUTO MOVES
+--  MOVES
 -- ================================================================
-local lastMove, lastJump, lastServe = 0, 0, 0
+local lastMove, lastJump, lastServe, serveLockUntil = 0, 0, 0, 0
 
 local function doMove(move, isAerial)
     local gc = select(1, controllers())
     if not gc or type(gc.DoMove) ~= 'function' then return false end
-    local payload = {
-        ActionName = move,
-        IsAerial   = isAerial,
-        InputState = Enum.UserInputState.Begin,
-        Input      = nil,
-        Metadata   = {},
-    }
-    task.spawn(function() pcall(function() gc:DoMove(payload) end) end)
+    if on('VB_SkipDead') and has_skip then
+        local ok, skipped = pcall(MoveGame.isHitboxSkipped, move)
+        if ok and skipped == true then return false end
+    end
+    task.spawn(function()
+        pcall(function()
+            gc:DoMove({
+                ActionName = move,
+                IsAerial   = isAerial,
+                InputState = Enum.UserInputState.Begin,
+                Input      = nil,
+                Metadata   = {},
+            })
+        end)
+    end)
     return true
 end
 
@@ -631,20 +798,82 @@ local function doJump()
     return true
 end
 
--- The serve is two presses of the Toss action: the first raises the power ball,
--- the second calls GameService:Serve with the charge the bar has reached.
+-- Jump timing, learned from your own jumps: time from the jump starting to the
+-- root reaching its highest point.
+local learnedLead, leadSamples = nil, 0
+local jumpWatch = nil
+connect(RunService.Heartbeat, function()
+    local jumping = readState('IsJumping', false) == true
+    local root = myRoot()
+    if jumping and root then
+        if not jumpWatch then
+            jumpWatch = { start = os.clock(), peak = root.Position.Y, peakAt = os.clock() }
+        elseif root.Position.Y > jumpWatch.peak then
+            jumpWatch.peak, jumpWatch.peakAt = root.Position.Y, os.clock()
+        end
+    elseif jumpWatch then
+        local span = jumpWatch.peakAt - jumpWatch.start
+        if span > 0.05 and span < 2 then
+            leadSamples = leadSamples + 1
+            learnedLead = Pure.rollingMean(learnedLead, span, leadSamples)
+        end
+        jumpWatch = nil
+    end
+end)
+local function jumpLead()
+    if on('VB_LearnJump') and learnedLead then return learnedLead end
+    return opt('VB_JumpLead', 420) / 1000
+end
+
+-- ================================================================
+--  AUTO SERVE
+--  Registry.Toss.onTossRequest(Begin): first call raises the power ball
+--  (showPowerBall), the next call runs executeToss -> GameService:Serve with
+--  whatever Components.Power holds. canToss already rejects while busy, so the
+--  only gate here is the toss debounce of 0.5 s.
+-- ================================================================
 local serveRunning = false
 local function doServe()
     if not has_toss or serveRunning then return false end
     serveRunning = true
     task.spawn(function()
         local ok = pcall(function()
+            -- press one, retried: the power ball sometimes does not come up on
+            -- the first call while the round is still settling.
+            local raised = false
+            for _ = 1, 3 do
+                TossBind.onTossRequest(Enum.UserInputState.Begin)
+                local deadline = os.clock() + 0.6
+                while os.clock() < deadline do
+                    if readState('IsPowerBallVisible', false) == true then raised = true break end
+                    task.wait()
+                end
+                if raised then break end
+                task.wait(0.55) -- the toss debounce, or the retry is swallowed
+            end
+            if not raised then return end
+
+            -- charge: poll the real bar when it is readable, else hold by time.
+            local target = opt('VB_ServePower', 0.9)
+            local hold = math.max(0.55, opt('VB_ServeHold', 900) / 1000)
+            local deadline = os.clock() + hold
+            local haveBar = powerCharge() ~= nil
+            if haveBar then deadline = os.clock() + 3 end
+            while os.clock() < deadline do
+                if readState('IsPowerBallVisible', false) ~= true then break end
+                local charge = powerCharge()
+                if charge and charge >= target then break end
+                if not haveBar and os.clock() >= deadline then break end
+                task.wait()
+            end
+            if os.clock() - lastServe < 0.55 then task.wait(0.55) end
+
             TossBind.onTossRequest(Enum.UserInputState.Begin)
-            task.wait(math.max(0.1, opt('VB_ServeCharge', 900) / 1000))
-            TossBind.onTossRequest(Enum.UserInputState.Begin)
+            lastServe = os.clock()
+            serveLockUntil = os.clock() + opt('VB_ServeLock', 1200) / 1000
         end)
         if not ok then notify('Auto serve: the toss binding rejected the call', 4) end
-        task.wait(1.0)
+        task.wait(0.6)
         serveRunning = false
     end)
     return true
@@ -663,13 +892,27 @@ connect(RunService.Heartbeat, function(dt)
     for _, b in ipairs(list) do trackVel(b.part, now) end
 
     local root = myRoot()
-    local playing = readState('IsPlaying', true)
-    local jumping = readState('IsJumping', false) == true
-    local busy    = readState('IsBusy', false) == true
-    local serving = readState('IsServing', false) == true
+    local playing   = readState('IsPlaying', true)
+    local jumping   = readState('IsJumping', false) == true
+    local busy      = readState('IsBusy', false) == true
+    local serving   = readState('IsServing', false) == true
+    local powerBall = readState('IsPowerBallVisible', false) == true
 
-    -- pick the live ball: the one that is moving and will reach us soonest
-    local target, targetVel, targetT, targetPos
+    -- aim point, refreshed here so the send-time hook never raycasts
+    if on('VB_AutoTilt') then
+        currentAim = aimPoint()
+    else
+        currentAim = nil
+    end
+    if currentAim and on('VB_TiltShow') then
+        showMark(aimMark, Vector3.new(currentAim.X, floorHeight(currentAim, currentAim.Y) + 0.2, currentAim.Z),
+            'AIM', Color3.fromRGB(90, 255, 160))
+    else
+        hideMark(aimMark)
+    end
+
+    -- the ball that reaches us soonest
+    local target, targetT, targetPos, targetVel
     if root then
         for _, b in ipairs(list) do
             local v = ballVelocity(b)
@@ -679,32 +922,42 @@ connect(RunService.Heartbeat, function(dt)
                 root.Position.X, root.Position.Y, root.Position.Z,
                 opt('VB_HitReach', 12), 3, 1 / 60, GRAVITY)
             if t and (not targetT or t < targetT) then
-                target, targetVel, targetT = b, v, t
+                target, targetT, targetVel = b, t, v
                 targetPos = Vector3.new(bx, by, bz)
             end
         end
     end
 
-    -- aim
-    local aim
-    if on('VB_AutoTilt') then
-        aim = aimPoint()
-        if aim then applyTilt(aim) end
+    -- landing point of the live ball, shared by the marker, anti-out and walking
+    local landX, landZ, landT, landY
+    do
+        local flying
+        for _, b in ipairs(list) do
+            local v = ballVelocity(b)
+            if v.Magnitude > 3 and not flying then flying = { entry = b, vel = v } end
+        end
+        if flying then
+            local p = flying.entry.part.Position
+            local v = flying.vel
+            landY = floorHeight(p, p.Y - 5)
+            landX, landZ, landT = Pure.landing(p.X, p.Y, p.Z, v.X, v.Y, v.Z, landY + Pure.BALL_RADIUS, GRAVITY)
+        end
     end
-    if aim and on('VB_TiltShow') then
-        showMark(aimMark, Vector3.new(aim.X, floorHeight(aim, aim.Y) + 0.2, aim.Z), 'AIM', Color3.fromRGB(90, 255, 160))
-    else
-        hideMark(aimMark)
+    local landingIsOut = nil
+    if landX and has_phys then
+        landingIsOut = inCourt(Vector3.new(landX, (landY or 0) + Pure.BALL_RADIUS, landZ)) == false
     end
 
-    -- auto serve
-    if on('VB_AutoServe') and serving and playing and not busy and now - lastServe > 2.0 then
-        if doServe() then lastServe = now end
+    -- auto serve: no IsBusy gate here, canToss already owns that check
+    if on('VB_AutoServe') and serving and playing and now - lastServe > 1.5 then
+        doServe()
     end
 
-    -- auto jump, ahead of the contact so the aerial moves are legal
-    if on('VB_AutoJump') and root and target and targetT and playing and not jumping and not serving then
-        local lead = opt('VB_JumpLead', 420) / 1000
+    local serveLocked = now < serveLockUntil or serving or powerBall
+
+    -- auto jump, early enough that the aerial moves are legal on contact
+    if on('VB_AutoJump') and root and target and targetT and playing and not jumping and not serveLocked then
+        local lead = jumpLead()
         local dy = targetPos.Y - root.Position.Y
         if dy > 3 and targetT <= lead and now - lastJump > 0.6 then
             if doJump() then lastJump = now end
@@ -712,9 +965,10 @@ connect(RunService.Heartbeat, function(dt)
     end
 
     -- auto hit
-    if on('VB_AutoHit') and root and target and targetT and playing and not busy and not serving then
+    if on('VB_AutoHit') and root and target and targetT and playing and not busy and not serveLocked then
         local lead = opt('VB_HitLead', 60) / 1000
-        if targetT <= lead then
+        local letItGo = on('VB_AntiOut') and landingIsOut == true and landX ~= nil and onMySide(landZ)
+        if targetT <= lead and not letItGo then
             local flat = (Vector3.new(targetPos.X, 0, targetPos.Z) - Vector3.new(root.Position.X, 0, root.Position.Z)).Magnitude
             local net = netPart()
             local nearNet = net ~= nil and math.abs(targetPos.Z - net.Position.Z) < 12
@@ -733,12 +987,37 @@ connect(RunService.Heartbeat, function(dt)
         end
     end
 
-    -- hitbox drawing follows the character the way ClientHitbox builds it
-    if on('VB_DrawHitbox') and root and has_hitbox then
+    -- walk to the landing spot, but never fight your own input
+    if on('VB_AutoPosition') and root and landX and playing and not jumping and not serveLocked then
+        local hum = myHumanoid()
+        local steering = hum ~= nil and hum.MoveDirection.Magnitude > 0.1
+        if hum and not steering and onMySide(landZ) then
+            local here = Vector3.new(root.Position.X, 0, root.Position.Z)
+            local there = Vector3.new(landX, 0, landZ)
+            if (there - here).Magnitude > opt('VB_PositionStop', 4) then
+                pcall(function() hum:MoveTo(Vector3.new(landX, root.Position.Y, landZ)) end)
+            end
+        end
+    end
+
+    -- hitbox drawing, anchored the way ClientHitbox anchors the real one:
+    -- PrimaryPart.CFrame * (tilt joint rotation) * Offset
+    if on('VB_DrawHitbox') and has_hitbox then
+        local char = myChar()
+        local prim = char and char.PrimaryPart
         local okHb, hb = pcall(HitboxMod.get, { Special = nil, MoveId = jumping and 'Spike' or 'Bump' })
-        if okHb and type(hb) == 'table' and typeof(hb.Size) == 'Vector3' and typeof(hb.Offset) == 'CFrame' then
+        if on('VB_HitboxExpand') and okHb then hb = expandedHitbox(hb) end
+        if prim and okHb and type(hb) == 'table' and typeof(hb.Size) == 'Vector3' and typeof(hb.Offset) == 'CFrame' then
+            local rot = CFrame.new()
+            if has_tilt then
+                local okJ, joint = pcall(TiltJoint.get, char)
+                if okJ and joint and type(joint.GetC0) == 'function' then
+                    local okC, c0 = pcall(function() return joint:GetC0() end)
+                    if okC and typeof(c0) == 'CFrame' then rot = CFrame.new() * c0 - c0.Position end
+                end
+            end
             hitboxDraw.Size = hb.Size
-            hitboxDraw.CFrame = root.CFrame * hb.Offset
+            hitboxDraw.CFrame = prim.CFrame * rot * hb.Offset
             hitboxDraw.Transparency = 0.75
         else
             hitboxDraw.Transparency = 1
@@ -751,12 +1030,7 @@ connect(RunService.Heartbeat, function(dt)
     if espAcc < 1 / 20 then return end
     espAcc = 0
 
-    -- landing marker, in / out call, trajectory
-    local shown = 0
-    local flying
     for _, b in ipairs(list) do
-        local v = ballVelocity(b)
-        if v.Magnitude > 3 then flying = flying or { entry = b, vel = v } end
         if on('VB_BallESP') then
             local txt = 'BALL'
             if root then txt = txt .. string.format(' [%d]', math.floor((b.part.Position - root.Position).Magnitude + 0.5)) end
@@ -764,14 +1038,18 @@ connect(RunService.Heartbeat, function(dt)
         end
     end
 
-    if flying and (on('VB_Landing') or on('VB_Trajectory')) then
-        local p = flying.entry.part.Position
-        local v = flying.vel
-        local gy = floorHeight(p, p.Y - 5)
-        local x, z, t = Pure.landing(p.X, p.Y, p.Z, v.X, v.Y, v.Z, gy + Pure.BALL_RADIUS, GRAVITY)
-        if on('VB_Trajectory') then
+    local shown = 0
+    if landX and on('VB_Trajectory') then
+        local flying
+        for _, b in ipairs(list) do
+            local v = ballVelocity(b)
+            if v.Magnitude > 3 and not flying then flying = { entry = b, vel = v } end
+        end
+        if flying then
+            local p = flying.entry.part.Position
+            local v = flying.vel
             local steps = 24
-            local horizon = math.min(t or 2, 3)
+            local horizon = math.min(landT or 2, 3)
             local prev = p
             for i = 1, steps do
                 local tt = horizon * (i / steps)
@@ -791,29 +1069,28 @@ connect(RunService.Heartbeat, function(dt)
                 shown = i
             end
         end
-        hideTrajectoryFrom(shown + 1)
-        if x and on('VB_Landing') then
-            local pos = Vector3.new(x, gy + 0.2, z)
-            local call = inCourt(Vector3.new(x, gy + Pure.BALL_RADIUS, z))
-            local label
-            local colour = Color3.fromRGB(255, 215, 60)
-            if call == true then label = string.format('IN  %.2fs', t); colour = Color3.fromRGB(90, 255, 140)
-            elseif call == false then label = string.format('OUT  %.2fs', t); colour = Color3.fromRGB(255, 100, 100)
-            else label = string.format('LANDS %.2fs', t) end
-            if root then
-                local reachMe = (Vector3.new(x, 0, z) - Vector3.new(root.Position.X, 0, root.Position.Z)).Magnitude
-                label = label .. string.format('\n%.0f studs from you', reachMe)
-            end
-            showMark(landMark, pos, label, colour)
+    end
+    hideTrajectoryFrom(shown + 1)
+
+    if landX and on('VB_Landing') then
+        local pos = Vector3.new(landX, (landY or 0) + 0.2, landZ)
+        local label, colour
+        if landingIsOut == true then
+            label, colour = string.format('OUT  %.2fs', landT), Color3.fromRGB(255, 100, 100)
+        elseif landingIsOut == false then
+            label, colour = string.format('IN  %.2fs', landT), Color3.fromRGB(90, 255, 140)
         else
-            hideMark(landMark)
+            label, colour = string.format('LANDS %.2fs', landT), Color3.fromRGB(255, 215, 60)
         end
+        if root then
+            local d = (Vector3.new(landX, 0, landZ) - Vector3.new(root.Position.X, 0, root.Position.Z)).Magnitude
+            label = label .. string.format('\n%.0f studs from you', d)
+        end
+        showMark(landMark, pos, label, colour)
     else
         hideMark(landMark)
-        hideTrajectoryFrom(1)
     end
 
-    -- player ESP
     if on('VB_PlayerESP') then
         local idx = myTeamIndex()
         for _, p in ipairs(Players:GetPlayers()) do
@@ -835,9 +1112,9 @@ connect(RunService.Heartbeat, function(dt)
     sweepEsp()
 end)
 
-if not has_state then notify('Auto tilt off: GameController.Handlers did not load', 6) end
+if not has_state then notify('State reads off: GameController.Handlers did not load', 6) end
 if not has_knit then notify('Auto hit off: Knit did not load, DoMove is unreachable', 6) end
 if not has_toss then notify('Auto serve off: the Toss binding did not load', 6) end
-notify('Yazu Volleyball Legends loaded', 3)
+notify('Yazu Volleyball Legends v2.1 loaded', 3)
 
 end
