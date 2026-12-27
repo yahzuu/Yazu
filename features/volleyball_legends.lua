@@ -3,6 +3,11 @@
 --  Volleyball Legends: PlaceId 73956553001240, GameId 6931042565,
 --  PlaceVersion 4166 (dump 2026-12-25, Potassium v2.7.4, universal_dumper).
 --
+--  v2.2 — a status panel that says what the script sees and why a hit did or
+--  did not fire; anti-out now off by default and only trusted when a
+--  Courtlines part exists; the trajectory no longer needs the landing solve
+--  to succeed; jump serve added.
+--
 --  v2.1 — court sides were inverted in v2: Physics.isPointOnTeamSide
 --  gives team 1 the half below the net on Z, so every aim point, the
 --  block choice, anti-out and the walk-to-landing were using the wrong
@@ -392,8 +397,8 @@ AutoGrp:AddToggle('VB_AutoDive', { Text = 'Allow dive for far balls', Default = 
 AutoGrp:AddToggle('VB_AutoBlock', { Text = 'Block balls coming over the net', Default = false })
 AutoGrp:AddToggle('VB_SkipDead', { Text = 'Skip hits the game would ignore', Default = true,
     Tooltip = 'Asks DoMove.Game.isHitboxSkipped first, so the script does not burn a move while you are still the last hitter.' })
-AutoGrp:AddToggle('VB_AntiOut', { Text = 'Let out balls land', Default = true,
-    Tooltip = 'Uses the game\'s own Physics.isPositionInCourt on the predicted landing point and holds the hit when the ball is going out on your side.' })
+AutoGrp:AddToggle('VB_AntiOut', { Text = 'Let out balls land', Default = false,
+    Tooltip = 'Uses the game\'s own Physics.isPositionInCourt on the predicted landing point and holds the hit when the ball is going out on your side. Off by default: on a map with no Courtlines part that call answers false for everything, which would hold every hit.' })
 AutoGrp:AddToggle('VB_AutoJump', { Text = 'Auto jump to meet a high ball', Default = false,
     Tooltip = 'Spike, Block and JumpSet are aerial moves: the client refuses them unless you are already airborne.' })
 AutoGrp:AddToggle('VB_LearnJump', { Text = 'Learn my jump timing', Default = true,
@@ -407,7 +412,13 @@ ServeGrp:AddSlider('VB_ServePower', { Text = 'Release at charge', Default = 0.9,
 ServeGrp:AddSlider('VB_ServeHold', { Text = 'Fallback hold (ms)', Default = 900, Min = 550, Max = 2000, Rounding = 0,
     Tooltip = 'The toss has a 0.5 s debounce between presses, so anything under 550 ms is thrown away.' })
 ServeGrp:AddSlider('VB_ServeLock', { Text = 'Hold auto hit after serve (ms)', Default = 1200, Min = 0, Max = 3000, Rounding = 0,
-    Tooltip = 'Stops auto hit from bumping the ball you just served.' })
+    Tooltip = 'Stops auto hit from bumping the ball you just served. Ignored while jump serve is on, which needs auto hit free to spike.' })
+ServeGrp:AddToggle('VB_JumpServe', { Text = 'Jump serve', Default = false,
+    Tooltip = 'Jumps right after the toss. Registry.Jump.canJump refuses while IsServing is still true, so the jump waits for executeToss to clear that flag.' })
+ServeGrp:AddSlider('VB_JumpServeDelay', { Text = 'Jump this long after the toss (ms)', Default = 120, Min = 0, Max = 800, Rounding = 0,
+    Tooltip = 'Measured from the moment IsServing clears. Tune it so you meet the ball at the top. UNCONFIRMED against your own jump height.' })
+ServeGrp:AddToggle('VB_ServeSpike', { Text = 'Spike the serve', Default = false,
+    Tooltip = 'Lets auto hit take the tossed ball while you are airborne. Needs auto hit and jump serve both on.' })
 
 MoveGrp:AddToggle('VB_AutoPosition', { Text = 'Walk to the landing spot', Default = false,
     Tooltip = 'Humanoid:MoveTo toward the predicted landing point, and only while you are not steering yourself.' })
@@ -434,6 +445,8 @@ BallGrp:AddToggle('VB_BallESP', { Text = 'Ball ESP', Default = true })
 
 EspGrp:AddToggle('VB_PlayerESP', { Text = 'Player ESP', Default = false })
 EspGrp:AddToggle('VB_ShowTeam', { Text = 'Include teammates', Default = true })
+EspGrp:AddToggle('VB_Debug', { Text = 'Status panel', Default = true,
+    Tooltip = 'Live read of what the script can see and why a hit did or did not fire. The fastest way to tell a broken feature from a feature the game refused.' })
 
 -- ================================================================
 --  GUI
@@ -518,6 +531,30 @@ hitboxDraw.Material = Enum.Material.Neon
 hitboxDraw.Color = Color3.fromRGB(255, 120, 200)
 hitboxDraw.Transparency = 1
 hitboxDraw.Parent = worldFolder
+
+-- Live diagnostics. Everything the auto logic decides writes a word in here,
+-- so a feature that looks dead can be told apart from a feature the game
+-- refused, without guessing from outside the process.
+local status = {
+    balls = 0, velSource = '-', reach = '-', hit = 'idle', serve = 'idle',
+    hitbox = 'untouched', land = '-', side = '-',
+}
+local statusLabel = Instance.new('TextLabel')
+statusLabel.AnchorPoint = Vector2.new(1, 0)
+statusLabel.Position = UDim2.new(1, -16, 0, 60)
+statusLabel.Size = UDim2.fromOffset(330, 150)
+statusLabel.BackgroundColor3 = Color3.fromRGB(12, 12, 18)
+statusLabel.BackgroundTransparency = 0.25
+statusLabel.Font = Enum.Font.Code
+statusLabel.TextSize = 13
+statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+statusLabel.TextYAlignment = Enum.TextYAlignment.Top
+statusLabel.TextColor3 = Color3.fromRGB(230, 230, 240)
+statusLabel.Visible = false
+statusLabel.Parent = screen
+do local c = Instance.new('UICorner'); c.CornerRadius = UDim.new(0, 6); c.Parent = statusLabel end
+do local pad = Instance.new('UIPadding')
+   pad.PaddingLeft = UDim.new(0, 8); pad.PaddingTop = UDim.new(0, 6); pad.Parent = statusLabel end
 
 local esp = {}
 local function setEsp(key, model, part, color, text, highlight)
@@ -758,8 +795,17 @@ if has_hitbox then
     local realGet = HitboxMod.get
     HitboxMod.get = function(...)
         local hb = realGet(...)
-        if not on('VB_HitboxExpand') then return hb end
-        return expandedHitbox(hb)
+        if not on('VB_HitboxExpand') then
+            if type(hb) == 'table' and typeof(hb.Size) == 'Vector3' then
+                status.hitbox = string.format('game %.1fx%.1fx%.1f', hb.Size.X, hb.Size.Y, hb.Size.Z)
+            end
+            return hb
+        end
+        local grown = expandedHitbox(hb)
+        if type(grown) == 'table' and typeof(grown.Size) == 'Vector3' then
+            status.hitbox = string.format('grown %.1fx%.1fx%.1f', grown.Size.X, grown.Size.Y, grown.Size.Z)
+        end
+        return grown
     end
     onCleanup(function() HitboxMod.get = realGet end)
 else
@@ -851,7 +897,7 @@ local function doServe()
                 if raised then break end
                 task.wait(0.55) -- the toss debounce, or the retry is swallowed
             end
-            if not raised then return end
+            if not raised then status.serve = 'power ball never came up' return end
 
             -- charge: poll the real bar when it is readable, else hold by time.
             local target = opt('VB_ServePower', 0.9)
@@ -868,11 +914,32 @@ local function doServe()
             end
             if os.clock() - lastServe < 0.55 then task.wait(0.55) end
 
+            local reached = powerCharge()
             TossBind.onTossRequest(Enum.UserInputState.Begin)
             lastServe = os.clock()
-            serveLockUntil = os.clock() + opt('VB_ServeLock', 1200) / 1000
+            status.serve = string.format('tossed at charge %s', reached and string.format('%.2f', reached) or '?')
+
+            if on('VB_JumpServe') then
+                -- Registry.Jump.canJump refuses while States.IsServing() is true,
+                -- and executeToss clears that flag as its second statement. Wait
+                -- for the clear, then jump.
+                local waitUntil = os.clock() + 1.5
+                while os.clock() < waitUntil and readState('IsServing', false) == true do task.wait() end
+                task.wait(opt('VB_JumpServeDelay', 120) / 1000)
+                if doJump() then
+                    lastJump = os.clock()
+                    status.serve = status.serve .. ' + jump'
+                end
+                -- a jump serve needs auto hit free to spike, so only a short lock
+                serveLockUntil = os.clock() + (on('VB_ServeSpike') and 0.15 or 0.6)
+            else
+                serveLockUntil = os.clock() + opt('VB_ServeLock', 1200) / 1000
+            end
         end)
-        if not ok then notify('Auto serve: the toss binding rejected the call', 4) end
+        if not ok then
+            status.serve = 'toss call errored'
+            notify('Auto serve: the toss binding rejected the call', 4)
+        end
         task.wait(0.6)
         serveRunning = false
     end)
@@ -926,6 +993,12 @@ connect(RunService.Heartbeat, function(dt)
                 targetPos = Vector3.new(bx, by, bz)
             end
         end
+        local _, bc = controllers()
+        status.velSource = (bc and type(bc.ActiveBalls) == 'table') and 'BallController' or 'measured'
+        status.reach = targetT and string.format('%.2fs away', targetT)
+            or (#list > 0 and 'never inside reach' or 'no ball')
+    else
+        status.reach = 'no character'
     end
 
     -- landing point of the live ball, shared by the marker, anti-out and walking
@@ -943,10 +1016,19 @@ connect(RunService.Heartbeat, function(dt)
             landX, landZ, landT = Pure.landing(p.X, p.Y, p.Z, v.X, v.Y, v.Z, landY + Pure.BALL_RADIUS, GRAVITY)
         end
     end
+    -- isPositionInCourt falls back to a tag test and answers false when no
+    -- Courtlines part exists, so the in/out call is only trusted when one does.
+    local haveCourt = courtPart() ~= nil
     local landingIsOut = nil
-    if landX and has_phys then
+    if landX and has_phys and haveCourt then
         landingIsOut = inCourt(Vector3.new(landX, (landY or 0) + Pure.BALL_RADIUS, landZ)) == false
     end
+    status.balls = #list
+    status.land = landX and string.format('%.2fs %s', landT,
+        landingIsOut == true and 'OUT' or (landingIsOut == false and 'IN' or 'no court part'))
+        or 'no moving ball'
+    status.side = string.format('team %s, %s half',
+        tostring(myTeamIndex() or '?'), netPart() and 'net found' or 'NO NET')
 
     -- auto serve: no IsBusy gate here, canToss already owns that check
     if on('VB_AutoServe') and serving and playing and now - lastServe > 1.5 then
@@ -965,9 +1047,19 @@ connect(RunService.Heartbeat, function(dt)
     end
 
     -- auto hit
+    if not on('VB_AutoHit') then
+        status.hit = 'off'
+    elseif not root then status.hit = 'no character'
+    elseif not playing then status.hit = 'round not playing'
+    elseif busy then status.hit = 'busy (move in progress)'
+    elseif serveLocked then status.hit = 'serve lockout'
+    elseif not targetT then status.hit = 'no ball in reach'
+    end
     if on('VB_AutoHit') and root and target and targetT and playing and not busy and not serveLocked then
         local lead = opt('VB_HitLead', 60) / 1000
         local letItGo = on('VB_AntiOut') and landingIsOut == true and landX ~= nil and onMySide(landZ)
+        if letItGo then status.hit = 'held: landing out'
+        elseif targetT > lead then status.hit = string.format('waiting %.2fs', targetT - lead) end
         if targetT <= lead and not letItGo then
             local flat = (Vector3.new(targetPos.X, 0, targetPos.Z) - Vector3.new(root.Position.X, 0, root.Position.Z)).Magnitude
             local net = netPart()
@@ -982,7 +1074,14 @@ connect(RunService.Heartbeat, function(dt)
                 reach     = opt('VB_HitReach', 12),
             })
             if now - lastMove > Pure.DEBOUNCE then
-                if doMove(move, aerial) then lastMove = now end
+                if doMove(move, aerial) then
+                    lastMove = now
+                    status.hit = 'sent ' .. move
+                else
+                    status.hit = 'skipped ' .. move .. ' (game would ignore it)'
+                end
+            else
+                status.hit = 'debounce'
             end
         end
     end
@@ -1039,7 +1138,9 @@ connect(RunService.Heartbeat, function(dt)
     end
 
     local shown = 0
-    if landX and on('VB_Trajectory') then
+    if on('VB_Trajectory') then
+        -- drawn straight off the ball's own velocity, so it still shows when the
+        -- landing solve has no answer (ball rising out of a solve, no floor hit)
         local flying
         for _, b in ipairs(list) do
             local v = ballVelocity(b)
@@ -1049,7 +1150,7 @@ connect(RunService.Heartbeat, function(dt)
             local p = flying.entry.part.Position
             local v = flying.vel
             local steps = 24
-            local horizon = math.min(landT or 2, 3)
+            local horizon = math.clamp(landT or 2, 0.35, 3)
             local prev = p
             for i = 1, steps do
                 local tt = horizon * (i / steps)
@@ -1109,12 +1210,27 @@ connect(RunService.Heartbeat, function(dt)
         end
     end
 
+    statusLabel.Visible = on('VB_Debug')
+    if statusLabel.Visible then
+        statusLabel.Text = table.concat({
+            'YAZU VBL  ' .. (aimHooked and 'aim hook ok' or 'aim hook MISSING'),
+            'balls    ' .. tostring(status.balls) .. '  vel ' .. status.velSource,
+            'court    ' .. status.side,
+            'landing  ' .. status.land,
+            'ball in  ' .. status.reach,
+            'hit      ' .. status.hit,
+            'serve    ' .. status.serve,
+            'hitbox   ' .. status.hitbox,
+            'jump     ' .. (learnedLead and string.format('%.0f ms learned', learnedLead * 1000) or 'not measured'),
+        }, '\n')
+    end
+
     sweepEsp()
 end)
 
 if not has_state then notify('State reads off: GameController.Handlers did not load', 6) end
 if not has_knit then notify('Auto hit off: Knit did not load, DoMove is unreachable', 6) end
 if not has_toss then notify('Auto serve off: the Toss binding did not load', 6) end
-notify('Yazu Volleyball Legends v2.1 loaded', 3)
+notify('Yazu Volleyball Legends v2.2 loaded', 3)
 
 end
