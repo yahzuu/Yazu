@@ -3,6 +3,12 @@
 --  Volleyball Legends: PlaceId 73956553001240, GameId 6931042565,
 --  PlaceVersion 4166 (dump 2026-12-25, Potassium v2.7.4, universal_dumper).
 --
+--  v3.2 — stops swinging at a dead ball (the IsBallInPlay attribute is what
+--  is false during the point celebration), dives only at balls that are
+--  genuinely out of standing range, refuses a spike under the top of the net
+--  so the game stops calling TOO LOW, and holds every aim point further
+--  inside the lines.
+--
 --  v3.1 — cursor aim was taking the first surface the camera ray touched,
 --  which with the mouse locked is your own floor a few studs ahead; it now
 --  crosses the ray with the court plane and clamps into the opponent half,
@@ -112,21 +118,36 @@ end
 
 -- ActionName keys of ReplicatedStorage.Configuration.Actions. Spike / Block /
 -- JumpSet are IsAerial = true; Bump / Set / Dive are IsAerial = false.
+-- opts.contactY and opts.spikeFloorY are world heights: a spike is only
+-- chosen when the ball is met above the top of the net plus a margin. The
+-- game's own TOO LOW rule is server side and its exact threshold is
+-- UNCONFIRMED, so the net top is used as the stand-in and the margin is
+-- exposed. Below that line an airborne contact becomes a JumpSet, which is
+-- the move the game accepts at that height.
 function Pure.chooseMove(opts)
-    local dy        = opts.dy or 0
-    local flat      = opts.flat or 0
-    local jumping   = opts.jumping == true
-    local onMySide  = opts.onMySide ~= false
-    local nearNet   = opts.nearNet == true
-    local allowDive = opts.allowDive ~= false
-    local reach     = opts.reach or Pure.SERVER_REACH
+    local dy          = opts.dy or 0
+    local flat        = opts.flat or 0
+    local jumping     = opts.jumping == true
+    local onMySide    = opts.onMySide ~= false
+    local nearNet     = opts.nearNet == true
+    local allowDive   = opts.allowDive ~= false
+    local diveFrom    = opts.diveFrom or 16
+    local contactY    = opts.contactY
+    local spikeFloorY = opts.spikeFloorY
+
+    local highEnough = true
+    if contactY ~= nil and spikeFloorY ~= nil then
+        highEnough = contactY >= spikeFloorY
+    end
 
     if jumping then
         if nearNet and not onMySide then return 'Block', true end
-        if dy > 1.5 then return 'Spike', true end
+        if dy > 1.5 and highEnough then return 'Spike', true end
         return 'JumpSet', true
     end
-    if allowDive and flat > reach * 0.75 and flat <= Pure.DIVE_REACH then
+    -- Dive is a commitment: only for a ball that is genuinely out of standing
+    -- range and low enough that standing play cannot reach it.
+    if allowDive and flat > diveFrom and flat <= Pure.DIVE_REACH and dy < 2.5 then
         return 'Dive', false
     end
     if dy > 4.5 then return 'Set', false end
@@ -222,6 +243,7 @@ if not Tab then return end
 local RunService  = Services.RunService
 local Players     = Services.Players
 local LocalPlayer = Services.LocalPlayer
+local RepStorage  = game:GetService('ReplicatedStorage')
 local Collection  = game:GetService('CollectionService')
 local UIS         = game:GetService('UserInputService')
 
@@ -349,6 +371,24 @@ local function onMySide(z)
     if not (net and idx) then return true end
     return Pure.pointIsOwnSide(idx, z, net.Position.Z)
 end
+-- [confirmed | ReplicatedStorage attribute IsBallInPlay | dump 2026-12-25]
+-- Read the same way the game reads it in SpecialLib.Action and the IceFishing
+-- court: Training is always live, otherwise the attribute decides. This is
+-- what is false during the point celebration.
+local function ballInPlay()
+    local ok, gm = pcall(function() return RepStorage:GetAttribute('Gamemode') end)
+    if ok and gm ~= nil and tostring(gm):find('Training') then return true end
+    local ok2, v = pcall(function() return RepStorage:GetAttribute('IsBallInPlay') end)
+    if not ok2 then return nil end
+    return v
+end
+
+local function netTopY()
+    local net = netPart()
+    if not net then return nil end
+    return net.Position.Y + net.Size.Y * 0.5
+end
+
 local function balls()
     local out = {}
     for _, m in ipairs(Collection:GetTagged('Ball')) do
@@ -418,9 +458,15 @@ local EspGrp   = Tab:AddRightGroupbox('ESP')
 AutoGrp:AddToggle('VB_AutoHit', { Text = 'Auto hit', Default = false,
     Tooltip = 'Plays the move the game would accept for the incoming ball through GameController:DoMove, the same call the keybinds make.' })
 AutoGrp:AddSlider('VB_HitLead', { Text = 'Fire this early (ms)', Default = 60, Min = 0, Max = 250, Rounding = 0 })
+AutoGrp:AddSlider('VB_Humanize', { Text = 'Reaction jitter (ms)', Default = 60, Min = 0, Max = 250, Rounding = 0,
+    Tooltip = 'Takes a random slice off the lead each contact, so hits are not frame-perfect and not identical. Costs nothing but the odd late touch.' })
 AutoGrp:AddSlider('VB_HitReach', { Text = 'Contact reach (studs)', Default = 12, Min = 4, Max = 20, Rounding = 0,
     Tooltip = 'The server drops any Interact over 20 studs from your character (Physics.canInteract), so 20 is the ceiling.' })
 AutoGrp:AddToggle('VB_AutoDive', { Text = 'Allow dive for far balls', Default = true })
+AutoGrp:AddSlider('VB_DiveFrom', { Text = 'Only dive past (studs)', Default = 16, Min = 8, Max = 28, Rounding = 0,
+    Tooltip = 'Below this the script plays it standing. The server allows a dive out to 30 studs, so anything under that is a choice, not a limit.' })
+AutoGrp:AddSlider('VB_SpikeMargin', { Text = 'Spike only this far above the net (studs)', Default = 0, Min = -4, Max = 8, Rounding = 1,
+    Tooltip = 'Contact under the net top is what the game calls TOO LOW. The exact server threshold is UNCONFIRMED, so the net top is the stand-in: raise this if you still see TOO LOW, lower it if it refuses spikes you would have made.' })
 AutoGrp:AddToggle('VB_AutoBlock', { Text = 'Block balls coming over the net', Default = false })
 AutoGrp:AddToggle('VB_SkipDead', { Text = 'Skip hits the game would ignore', Default = true,
     Tooltip = 'Asks DoMove.Game.isHitboxSkipped first, so the script does not burn a move while you are still the last hitter.' })
@@ -460,11 +506,13 @@ AimGrp:AddToggle('VB_AimLook', { Text = 'Also rewrite LookVector', Default = fal
     Tooltip = 'Sends the facing vector toward the same point. How the server weighs LookVector against TiltDirection is UNCONFIRMED.' })
 AimGrp:AddToggle('VB_AimServe', { Text = 'Aim the serve too', Default = false,
     Tooltip = 'Rewrites the direction argument of GameService:Serve. The units of that argument are UNCONFIRMED.' })
+AimGrp:AddSlider('VB_AimInset', { Text = 'Keep inside the lines by (studs)', Default = 6, Min = 1, Max = 15, Rounding = 0,
+    Tooltip = 'How far every aim point, corners and cursor alike, is held back from the court edge so the shot lands in rather than long.' })
 AimGrp:AddToggle('VB_TiltShow', { Text = 'Show the aim point', Default = true })
 
 HitGrp:AddToggle('VB_HitboxExpand', { Text = 'Hitbox expander', Default = false,
     Tooltip = 'Scales the Size that Tools.Hitbox.get hands to the client hitbox and pushes it forward so the extra depth lands in front of you.' })
-HitGrp:AddSlider('VB_HitboxMult', { Text = 'Size multiplier', Default = 1.6, Min = 1, Max = 3, Rounding = 2 })
+HitGrp:AddSlider('VB_HitboxMult', { Text = 'Size multiplier', Default = 1, Min = 1, Max = 3, Rounding = 2 })
 HitGrp:AddSlider('VB_HitboxForward', { Text = 'Extra push forward (studs)', Default = 0, Min = -5, Max = 10, Rounding = 1 })
 HitGrp:AddToggle('VB_DrawHitbox', { Text = 'Draw the hitbox', Default = false })
 
@@ -660,10 +708,11 @@ local function opponentRect()
         local root = myRoot()
         mySideBelowNet = root ~= nil and root.Position.Z < net.Position.Z
     end
-    local nearZ = net.Position.Z + (mySideBelowNet and 3 or -3)
-    local farZ  = mySideBelowNet and (cz + half.Z - 3) or (cz - half.Z + 3)
+    local inset = opt('VB_AimInset', 6)
+    local nearZ = net.Position.Z + (mySideBelowNet and inset or -inset)
+    local farZ  = mySideBelowNet and (cz + half.Z - inset) or (cz - half.Z + inset)
     local minZ, maxZ = math.min(nearZ, farZ), math.max(nearZ, farZ)
-    return cx - half.X + 3, cx + half.X - 3, minZ, maxZ, court.Position.Y, nearZ, farZ
+    return cx - half.X + inset, cx + half.X - inset, minZ, maxZ, court.Position.Y, nearZ, farZ
 end
 
 local function opponentCorners()
@@ -1022,7 +1071,7 @@ onCleanup(function() serveRunning = false end)
 --  Now a step that throws reports itself in the panel and the other steps
 --  carry on.
 -- ================================================================
-local VERSION = 'v3.1'
+local VERSION = 'v3.2'
 local reported = {}
 local function guarded(name, fn)
     return function(...)
@@ -1062,9 +1111,11 @@ local function stepSense()
     frame.busy      = readState('IsBusy', false) == true
     frame.serving   = readState('IsServing', false) == true
     frame.powerBall = readState('IsPowerBallVisible', false) == true
+    frame.inPlay = ballInPlay()
+    frame.netTop = netTopY()
     local function flag(v) return v == true and '1' or (v == false and '0' or '?') end
-    status.states = string.format('play=%s jump=%s busy=%s serve=%s pball=%s',
-        flag(frame.playing), flag(frame.jumping), flag(frame.busy),
+    status.states = string.format('play=%s rally=%s jump=%s busy=%s serve=%s pball=%s',
+        flag(frame.playing), flag(frame.inPlay), flag(frame.jumping), flag(frame.busy),
         flag(frame.serving), flag(frame.powerBall))
 
     -- the ball that reaches us soonest
@@ -1144,7 +1195,7 @@ local function stepLogic()
     local serveLocked = now < serveLockUntil or ((frame.serving or frame.powerBall) and not loose)
 
     if on('VB_AutoJump') and root and targetT and (frame.playing or loose)
-        and not frame.jumping and not serveLocked then
+        and (frame.inPlay ~= false or loose) and not frame.jumping and not serveLocked then
         local lead = jumpLead()
         if targetPos.Y - root.Position.Y > 3 and targetT <= lead and now - lastJump > 0.6 then
             if doJump() then lastJump = now end
@@ -1156,11 +1207,14 @@ local function stepLogic()
         status.hit = 'off'
     elseif not root then status.hit = 'no character'
     elseif not frame.playing and not loose then status.hit = 'round not playing'
+    elseif frame.inPlay == false and not loose then status.hit = 'point over, ball dead'
     elseif frame.busy then status.hit = 'busy (move in progress)'
     elseif serveLocked then status.hit = 'serve lockout'
     elseif not targetT then status.hit = 'no ball in reach'
     else
+        local jitter = opt('VB_Humanize', 60)
         local lead = opt('VB_HitLead', 60) / 1000
+        if jitter > 0 then lead = math.max(0, lead - math.random() * jitter / 1000) end
         local letItGo = on('VB_AntiOut') and frame.landingIsOut == true
             and frame.landX ~= nil and onMySide(frame.landZ)
         if letItGo then
@@ -1174,14 +1228,17 @@ local function stepLogic()
                 - Vector3.new(root.Position.X, 0, root.Position.Z)).Magnitude
             local net = netPart()
             local nearNet = net ~= nil and math.abs(targetPos.Z - net.Position.Z) < 12
+            local spikeFloor = frame.netTop and (frame.netTop + opt('VB_SpikeMargin', 0)) or nil
             local move, aerial = Pure.chooseMove({
-                dy        = targetPos.Y - root.Position.Y,
-                flat      = flat,
-                jumping   = frame.jumping,
-                onMySide  = onMySide(targetPos.Z),
-                nearNet   = nearNet and on('VB_AutoBlock'),
-                allowDive = on('VB_AutoDive'),
-                reach     = opt('VB_HitReach', 12),
+                dy          = targetPos.Y - root.Position.Y,
+                flat        = flat,
+                jumping     = frame.jumping,
+                onMySide    = onMySide(targetPos.Z),
+                nearNet     = nearNet and on('VB_AutoBlock'),
+                allowDive   = on('VB_AutoDive'),
+                diveFrom    = opt('VB_DiveFrom', 16),
+                contactY    = targetPos.Y,
+                spikeFloorY = spikeFloor,
             })
             if doMove(move, aerial) then
                 lastMove = now
@@ -1339,6 +1396,9 @@ local function drawPanel()
         'states   ' .. status.states,
         'hit      ' .. status.hit,
         'serve    ' .. status.serve,
+        'spike    ' .. (frame.netTop
+            and string.format('net top %.1f, floor %.1f', frame.netTop, frame.netTop + opt('VB_SpikeMargin', 0))
+            or 'no net found'),
         'hitbox   ' .. status.hitbox,
         'jump     ' .. (learnedLead and string.format('%.0f ms learned', learnedLead * 1000) or 'not measured'),
         status.err and ('ERROR    ' .. status.err:sub(1, 90)) or 'error    none',
