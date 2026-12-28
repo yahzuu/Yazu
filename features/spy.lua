@@ -387,7 +387,49 @@ return function(State, Tabs, Services, Library)
         G.__YazuSpy = S
     end
 
-    local function notify(msg) pcall(function() Library:Notify('[Spy] ' .. msg, 5) end) end
+    local function notify(msg, seconds) pcall(function() Library:Notify('[Spy] ' .. msg, seconds or 5) end) end
+
+    -- ---------- the freeze guard ----------
+    -- A __namecall hook runs inside every call the game makes. In a game with
+    -- heavy effects, PivotTo, SetAttribute, Clone and LoadAnimation alone are
+    -- thousands of calls a second, and each one here walks the instance's
+    -- ancestry to name it. That is what froze the client.
+    --
+    -- So: count calls per frame, and once the budget is spent, fall straight
+    -- through to the original for the rest of that frame. The count of what
+    -- was skipped is kept and shown, so the log never silently lies about
+    -- being complete. If the budget is blown frame after frame, the spy
+    -- switches itself off rather than taking the client down with it.
+    local budget = { frame = 0, used = 0, dropped = 0, blown = 0, lastBlown = 0 }
+    S.budget = budget
+
+    local function overBudget()
+        local now = clock()
+        if now - budget.frame >= 1 / 60 then
+            if budget.used > (S.flag.budget or 150) then
+                budget.blown = budget.blown + 1
+                budget.lastBlown = now
+            elseif now - budget.lastBlown > 3 then
+                budget.blown = 0
+            end
+            budget.frame = now
+            budget.used = 0
+        end
+        budget.used = budget.used + 1
+        if budget.used > (S.flag.budget or 150) then
+            budget.dropped = budget.dropped + 1
+            -- Sixty straight frames over budget is a client that is already
+            -- stuttering. Stop before it stops.
+            if budget.blown >= 60 then
+                budget.blown = 0
+                S.active = false
+                notify('switched off: the game was making more calls than it can be watched at. '
+                    .. tostring(budget.dropped) .. ' skipped. Narrow the categories and start again.')
+            end
+            return true
+        end
+        return false
+    end
     local function enter() S.busy = S.busy + 1 end
     local function leave() S.busy = math.max(0, S.busy - 1) end
     local function internal(f, ...)
@@ -455,6 +497,19 @@ return function(State, Tabs, Services, Library)
 
     -- ---------- files ----------
     local BASE = 'YazuSpy'
+
+    -- The folder name has to be readable at a glance in the executor's file
+    -- browser, because the whole point of a capture is handing it over. A bare
+    -- PlaceId told nobody anything.
+    local PLACE_NAMES = {
+        [10266164381] = 'bloodlines',
+        [5571328985] = 'lobby',
+    }
+
+    local function sessionFolderName()
+        local label = PLACE_NAMES[game.PlaceId] or ('place' .. tostring(game.PlaceId))
+        return label .. '_' .. os.date('%Y-%m-%d_%H-%M')
+    end
     local EVENT_KEYS = { 't', 'n', 'cat', 'name', 'origin', 'args', 'ret', 'caller', 'trace', 'extra', 'shape' }
 
     local function ensureFolder(p)
@@ -909,6 +964,10 @@ return function(State, Tabs, Services, Library)
             if not S.active or S.busy > 0 then return old(self, ...) end
             local m = getnamecallmethod()
             if not NC[m] then return old(self, ...) end
+            if overBudget() then
+                if setnamecallmethod then setnamecallmethod(m) end
+                return old(self, ...)
+            end
             local ex = checkcaller()
             local args = table.pack(...)
             enter()
@@ -1186,6 +1245,7 @@ return function(State, Tabs, Services, Library)
         f.first, f.every = math.floor(tonumber(o('SpyFirst', 60)) or 60), math.floor(tonumber(o('SpyEvery', 5)) or 5)
         f.traceLines, f.depth, f.maxString = math.floor(tonumber(o('SpyTraceLines', 5)) or 5), math.floor(tonumber(o('SpyDepth', 4)) or 4),
             math.floor(tonumber(o('SpyString', 300)) or 300)
+        f.budget = math.floor(tonumber(o('SpyBudget', 150)) or 150)
     end
 
     local function executorName()
@@ -1207,7 +1267,7 @@ return function(State, Tabs, Services, Library)
     end
 
     local function resetSession()
-        S.dir = BASE .. '/' .. tostring(game.PlaceId) .. '_' .. os.date('%Y%m%d_%H%M%S')
+        S.dir = BASE .. '/' .. sessionFolderName()
         S.agg, S.thr, S.buf, S.seq, S.written, S.total = Pure.newAgg(), {}, {}, 0, 0, 0
         S.chunkByHash, S.savedBytes, S.fileSeq, S.part, S.partBytes, S.mem = {}, 0, 0, 1, 0, nil
         S.seenClosure, S.seenConn = setmetatable({}, { __mode = 'k' }), setmetatable({}, { __mode = 'k' })
@@ -1243,7 +1303,10 @@ return function(State, Tabs, Services, Library)
         S.agg.hooks[#S.agg.hooks + 1] = '(spy) installed: ' .. table.concat(installed, ', ')
         S.agg.marks[#S.agg.marks + 1] = 'Start. Not installable here (function missing or hook refused): ' .. (#failed > 0 and table.concat(failed, ', ') or 'none')
         simpleRow('misc', 'spy start', 'installed ' .. #installed .. ', unavailable ' .. #failed, table.concat(failed, ','))
-        notify('Started: ' .. #installed .. ' hooks in, ' .. #failed .. ' unavailable. Now execute the other script. Folder: ' .. S.dir)
+        notify('Spy on. Now execute the other script.')
+        task.delay(1.5, function()
+            notify('Writing to  workspace/' .. S.dir .. '  -- send me that whole folder when you stop.', 10)
+        end)
     end
 
     local function stop()
@@ -1301,6 +1364,13 @@ return function(State, Tabs, Services, Library)
     C:AddButton({ Text = 'Write report now', Func = function() pcall(writeReport) end })
     C:AddButton({ Text = 'Reattach incoming remotes', Func = function() if S.active then pcall(attachIncoming) else notify('Start first.') end end })
     C:AddToggle('SpyPause', { Text = 'Pause (ignore everything)', Default = false })
+    C:AddSlider('SpyBudget', { Text = 'Calls Watched Per Frame', Default = 150, Min = 20, Max = 2000, Rounding = 0,
+        Tooltip = 'The hook runs inside every call the game makes. Past this many in one frame it stops looking until the next frame, and counts what it skipped. Lower if the game stutters.' })
+    C:AddButton({ Text = 'STOP SPY NOW', Func = function()
+        S.active = false
+        pcall(function() Toggles.SpyOn:SetValue(false) end)
+        notify('stopped. ' .. tostring(S.budget and S.budget.dropped or 0) .. ' calls were skipped over budget.')
+    end })
     local status = C:AddLabel('spy off', true)
 
     local TOGGLES = {
@@ -1308,10 +1378,10 @@ return function(State, Tabs, Services, Library)
         { 'SpyReturn', 'Server answers to InvokeServer', true },
         { 'SpyBindable', 'BindableEvent / BindableFunction', true },
         { 'SpyIncoming', 'Server events to you (OnClientEvent)', true },
-        { 'SpyInstance', 'Instance calls (Destroy, Clone, SetAttribute, Teleport...)', true },
-        { 'SpyProp', 'Property writes (WalkSpeed, CFrame, Health...)', true },
+        { 'SpyInstance', 'Instance calls (Destroy, Clone, SetAttribute, Teleport...) - NOISY', false },
+        { 'SpyProp', 'Property writes (WalkSpeed, CFrame, Health...) - NOISY', false },
         { 'SpyPropAll', 'Every property write (very noisy)', false },
-        { 'SpyConnect', 'Event connections (who listens to what)', true },
+        { 'SpyConnect', 'Event connections (who listens to what) - NOISY', false },
         { 'SpyHttp', 'HTTP requests and responses', true },
         { 'SpyFile', 'File access (writefile, readfile...)', true },
         { 'SpyLoad', 'loadstring (saves every chunk)', true },
@@ -1320,7 +1390,7 @@ return function(State, Tabs, Services, Library)
         { 'SpyInspect', 'getgc / getconnections / debug.* / decompile', true },
         { 'SpyMisc', 'clipboard, queue_on_teleport, Drawing, require, input', true },
         { 'SpyGui', 'New GUIs and the text on them', true },
-        { 'SpyAuto', 'Auto-diff connections every 5 s', true },
+        { 'SpyAuto', 'Auto-diff connections every 5 s', false },
     }
     for _, t in ipairs(TOGGLES) do W:AddToggle(t[1], { Text = t[2], Default = t[3] }) end
     W:AddToggle('SpyExecOnly', { Text = 'Executor-made calls only (off = include the game\'s own)', Default = true })
@@ -1357,9 +1427,12 @@ return function(State, Tabs, Services, Library)
                     for _, c in ipairs(CAT_ORDER) do
                         if S.agg.counts[c] then parts[#parts + 1] = c .. ' ' .. S.agg.counts[c] end
                     end
-                    status:SetText('spy ON  ' .. S.total .. ' events (' .. S.written .. ' written)\n' .. table.concat(parts, '  ') .. '\n' .. tostring(S.dir))
+                    status:SetText('RECORDING  ' .. S.total .. ' events, ' .. S.written .. ' written\n'
+                        .. table.concat(parts, '  ')
+                        .. '\nFolder:  workspace/' .. tostring(S.dir))
                 else
-                    status:SetText('spy off' .. (S.dir and ('\nlast: ' .. S.dir) or ''))
+                    status:SetText('Spy is off.'
+                        .. (S.dir and ('\nLast capture:  workspace/' .. S.dir .. '\nSend me that folder.') or ''))
                 end
             end)
         end

@@ -26,6 +26,7 @@ return function(Theme, Util, Primitives, Glyph, Widgets)
         local self = setmetatable({}, Card)
         self._maid = Util.maid()
         self._overlay = options.overlay
+        self._index = options.index   -- the window's search registry, when there is one
         self._collapsed = options.collapsed and true or false
         self._children = {}
         self._order = 0
@@ -150,53 +151,66 @@ return function(Theme, Util, Primitives, Glyph, Widgets)
 
     -- ── contents ──────────────────────────────────────────────
 
-    local function track(self, widget)
+    local function track(self, widget, options)
         self._children[#self._children + 1] = widget
+        -- Hand the control to the window's search index. Every widget passes
+        -- through here, so one line covers all of them and a new widget type
+        -- is indexed the day it is added rather than the day someone
+        -- remembers to add it.
+        if self._index then
+            self._index({
+                widget = widget,
+                card = self,
+                text = (options and (options.text or options.Text)) or '',
+                flag = options and options.flag or nil,
+                tooltip = options and options.tooltip or nil,
+            })
+        end
         return widget
     end
 
     function Card:addToggle(options)
         options = Util.copy(options)
         options.order = self:_next()
-        return track(self, Widgets.Toggle.new(self._body, options))
+        return track(self, Widgets.Toggle.new(self._body, options), options)
     end
 
     function Card:addSlider(options)
         options = Util.copy(options)
         options.order = self:_next()
-        return track(self, Widgets.Slider.new(self._body, options))
+        return track(self, Widgets.Slider.new(self._body, options), options)
     end
 
     function Card:addDropdown(options)
         options = Util.copy(options)
         options.order = self:_next()
         options.overlay = options.overlay or self._overlay
-        return track(self, Widgets.Dropdown.new(self._body, options))
+        return track(self, Widgets.Dropdown.new(self._body, options), options)
     end
 
     function Card:addInput(options)
         options = Util.copy(options)
         options.order = self:_next()
-        return track(self, Widgets.Input.new(self._body, options))
+        return track(self, Widgets.Input.new(self._body, options), options)
     end
 
     function Card:addButton(options)
         options = Util.copy(options)
         options.order = self:_next()
-        return track(self, Widgets.Button.new(self._body, options))
+        return track(self, Widgets.Button.new(self._body, options), options)
     end
 
     function Card:addKeyPicker(options)
         options = Util.copy(options)
         options.order = self:_next()
-        return track(self, Widgets.KeyPicker.new(self._body, options))
+        return track(self, Widgets.KeyPicker.new(self._body, options), options)
     end
 
     function Card:addColorPicker(options)
         options = Util.copy(options)
         options.order = self:_next()
         options.overlay = options.overlay or self._overlay
-        return track(self, Widgets.ColorPicker.new(self._body, options))
+        return track(self, Widgets.ColorPicker.new(self._body, options), options)
     end
 
     --- A block of prose. `wrap` defaults to true, because the long labels
@@ -393,6 +407,10 @@ return function(Theme, Util, Primitives, Glyph, Widgets)
         end
     end
 
+    function Card:titleText()
+        return self._title and self._title.Text or ''
+    end
+
     function Card:isCollapsed()
         return self._collapsed
     end
@@ -407,6 +425,10 @@ return function(Theme, Util, Primitives, Glyph, Widgets)
 
     function Card:setVisible(visible)
         self.frame.Visible = visible and true or false
+    end
+
+    function Card:isVisible()
+        return self.frame.Visible == true
     end
 
     function Card:destroy()

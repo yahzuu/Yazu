@@ -285,8 +285,21 @@ UIGrp:AddButton({ Text = 'Unload', Func = function()
 end })
 UIGrp:AddToggle('YazuAutoSave', { Text = 'Keep my settings', Default = true,
     Tooltip = 'Writes the autoload config a second after any change, so the next execute starts where this one left off. Action toggles are still left off on purpose.' })
-UIGrp:AddLabel('Toggle Key'):AddKeyPicker('MenuKeybind', { Default = 'End', NoUI = true, Text = 'Menu Keybind' })
+-- The keybind row is VISIBLE. It used to be NoUI, which meant the only way
+-- to hide the menu was a key nothing on screen named.
+UIGrp:AddLabel('Hide menu'):AddKeyPicker('MenuKeybind', { Default = 'LeftAlt', NoUI = false, Text = 'Hide menu' })
 Library:SetToggleKeybind(Options.MenuKeybind)
+UIGrp:AddToggle('YazuWatermark', { Text = 'Watermark', Default = true,
+    Tooltip = 'The small bar top-left showing FPS, ping and the hide key. Click it to bring the menu back.',
+    Callback = function(on) pcall(function() Library:SetWatermarkVisibility(on) end) end })
+UIGrp:AddToggle('YazuKeybindList', { Text = 'Keybind list on screen', Default = true,
+    Tooltip = 'A small panel under the watermark naming every bound key and lighting up while one is held. It stays on screen with the menu hidden.',
+    Callback = function(on) pcall(function() Library:SetKeybindListVisibility(on) end) end })
+UIGrp:AddSlider('YazuScale', { Text = 'Menu size', Default = 100, Min = 50, Max = 200,
+    Rounding = 0, Suffix = '%',
+    Tooltip = 'Scales the whole hub, menu, toasts and watermark together. Drag it until it fits your screen.',
+    Callback = function(value) pcall(function() Library:SetScale(value) end) end })
+UIGrp:AddLabel('Click the X at the top right, press the hide key, or click the watermark. All three do the same thing.', true)
 
 ThemeManager:SetLibrary(Library)
 SaveManager:SetLibrary(Library)
@@ -407,4 +420,14 @@ UIGrp:AddButton({ Text = 'Save my settings now', Func = function()
 end })
 
 
-print("version0.0134")
+-- ── 8. First thing you see ────────────────────────────────────
+-- One toast. The watermark already carries the hide key, the hint line in the
+-- window carries it again, and the search box is visible from the first frame,
+-- so three startup messages were three too many.
+task.spawn(function()
+    local key = (Options.MenuKeybind and Options.MenuKeybind.Value) or 'LeftAlt'
+    task.wait(1)
+    Library:Notify(tostring(key) .. ' hides the menu. Search box at the top finds any setting.', 6)
+end)
+
+print("version0.0135")

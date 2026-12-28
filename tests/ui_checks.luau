@@ -329,6 +329,193 @@ print('ui: teardown')
 tryCall('Unload runs', function() Library:Unload() end)
 check('window reference cleared', Library.window == nil)
 
+
+-- fires a key the way UserInputService does
+local function uisFire(key)
+    game:GetService('UserInputService').InputBegan:fire({
+        UserInputType = Enum.UserInputType.Keyboard, KeyCode = key,
+    }, false)
+end
+
+
+print('window: the chrome that was missing')
+do
+    local W = Library:CreateWindow({ Title = 'Yazu', Subtitle = '0.1', AutoShow = true })
+    local win = W._window or W
+
+    check('there is a close button at all', win._closeButton ~= nil)
+    check('there is a hint line', win._hint ~= nil)
+    check('there is a watermark', win._watermark ~= nil)
+    check('the watermark has its own ScreenGui', win._markGui ~= nil and win._markGui ~= win._gui)
+
+    win:setHotkey(Enum.KeyCode.End)
+    check('the hint names the key', win._hint.Text == 'End to hide', win._hint.Text)
+
+    win:setHotkey(Enum.KeyCode.Insert)
+    check('and follows a rebind', win._hint.Text == 'Insert to hide', win._hint.Text)
+
+    -- the close button hides the menu
+    win:setVisible(true)
+    win._closeButton.Activated:fire()
+    check('the close button hides the menu', win:isVisible() == false)
+
+    -- the watermark brings it back
+    win._watermark.panel.Activated:fire()
+    check('clicking the watermark brings it back', win:isVisible() == true)
+
+    -- the hotkey works, and is not eaten by a focused text box
+    win:setHotkey(Enum.KeyCode.End)
+    FOCUSED_TEXTBOX = nil
+    uisFire(Enum.KeyCode.End)
+    check('the hotkey hides the menu', win:isVisible() == false)
+    uisFire(Enum.KeyCode.End)
+    check('and shows it again', win:isVisible() == true)
+
+    FOCUSED_TEXTBOX = { ClassName = 'TextBox' }
+    uisFire(Enum.KeyCode.End)
+    check('a focused text box swallows the key, as it should', win:isVisible() == true)
+    FOCUSED_TEXTBOX = nil
+
+    uisFire(Enum.KeyCode.Insert)
+    check('another key does nothing', win:isVisible() == true)
+
+    win:setWatermark('Yazu 0.2')
+    check('the watermark text can be set', win._watermark ~= nil)
+    win:setWatermarkVisible(false)
+    check('the watermark can be switched off', win._markGui.Enabled == false)
+    win:setWatermarkVisible(true)
+    check('and back on', win._markGui.Enabled == true)
+end
+
+print('window: search across every tab')
+do
+    local W = Library:CreateWindow({ Title = 'Yazu', Subtitle = '0.1', AutoShow = true })
+    local win = W._window or W
+
+    local sec = win:addSection('Main')
+    local pageA = sec:addPage('Combat')
+    local pageB = sec:addPage('Farming')
+
+    local cardA = pageA:addCard('left', { title = 'Melee' })
+    local autoM1 = cardA:addToggle({ text = 'Auto M1', flag = 'BL_AutoM1' })
+    local parry = cardA:addToggle({ text = 'Auto Parry', flag = 'BL_Parry' })
+
+    local cardB = pageB:addCard('left', { title = 'Chest Farm' })
+    local chest = cardB:addToggle({ text = 'Collect chests', flag = 'BL_Chests' })
+
+    check('the search box exists', win._searchBox ~= nil)
+    check('every control was indexed', #win._searchIndex == 3, #win._searchIndex)
+
+    -- a term that matches one control on the current page
+    win:_applySearch('parry')
+    check('the matching row stays', parry.frame.Visible == true)
+    check('the other row goes', autoM1.frame.Visible == false)
+    check('the card holding it stays', cardA:isVisible() == true)
+    check('the card with no match goes', cardB:isVisible() == false)
+    check('the nav row with no match goes', pageB.navRow.Visible == false)
+
+    -- clearing puts everything back
+    win:_applySearch('')
+    check('clearing restores the rows', autoM1.frame.Visible == true)
+    check('clearing restores the cards', cardB:isVisible() == true)
+    check('clearing restores the nav', pageB.navRow.Visible == true)
+
+    -- a flag name is searchable, not only the label
+    win:_applySearch('BL_Chests')
+    check('a flag name matches', chest.frame.Visible == true)
+    check('and nothing else does', parry.frame.Visible == false)
+    check('searching jumps to the page that matched', win._active == pageB,
+        win._active and win._active.title)
+
+    -- a card title matches the whole card
+    win:_applySearch('melee')
+    check('a card title shows all of its rows', autoM1.frame.Visible == true
+        and parry.frame.Visible == true)
+
+    -- a term nobody has
+    win:_applySearch('zzzz')
+    check('no match hides every card', cardA:isVisible() == false
+        and cardB:isVisible() == false)
+
+    win:_applySearch('')
+    check('search is case insensitive', (function()
+        win:_applySearch('AUTO m1')
+        local hit = autoM1.frame.Visible
+        win:_applySearch('')
+        return hit
+    end)())
+
+    -- typing in the box drives it, so the UI path is covered too
+    win._searchBox.Text = 'parry'
+    win._searchBox:_firePropertyChanged('Text')
+    check('typing in the box filters', autoM1.frame.Visible == false)
+    win._searchBox.Text = ''
+    win._searchBox:_firePropertyChanged('Text')
+    check('emptying the box restores', autoM1.frame.Visible == true)
+end
+
+print('window: scale, keybind list, toast cap')
+do
+    local W = Library:CreateWindow({ Title = 'Yazu', Subtitle = '0.1', AutoShow = true })
+    local win = W._window or W
+
+    -- scale: one UIScale per ScreenGui, and both argument shapes accepted
+    check('three scalers, one per ScreenGui', #win._scalers == 3, #win._scalers)
+    check('starts at 1', win:getScale() == 1)
+    check('a multiplier is taken', win:setScale(1.25) == 1.25)
+    check('a percentage is taken too', win:setScale(125) == 1.25)
+    check('every scaler followed', win._scalers[1].Scale == 1.25
+        and win._scalers[3].Scale == 1.25)
+    check('clamped at the top', win:setScale(500) == 2)
+    check('clamped at the bottom', win:setScale(10) == 0.5)
+    check('junk falls back to 1', win:setScale('nonsense') == 1)
+    check('the library surface reaches it', (function()
+        Library:SetDPIScale(150)
+        return win:getScale() == 1.5
+    end)())
+    win:setScale(1)
+
+    -- keybind list, driven off the same index the search uses
+    local sec = win:addSection('Main')
+    local page = sec:addPage('Combat')
+    local card = page:addCard('left', { title = 'Melee' })
+    local bound = card:addKeyPicker({ text = 'Auto parry', flag = 'BL_ParryKey', default = 'Q' })
+    card:addKeyPicker({ text = 'Nothing bound', flag = 'BL_Unbound', default = 'None' })
+
+    check('the keybind panel exists', win._keybindList ~= nil)
+    win:setKeybindListVisible(true)
+    check('the panel is showing', win._keybindList.panel.Visible == true)
+    check('only bound keys are listed', win._keybindList.refresh() == 1)
+    check('the row names the control', win._keybindList.rows[1].name.Text == 'Auto parry',
+        win._keybindList.rows[1].name.Text)
+    check('and names the key', win._keybindList.rows[1].key.Text == 'Q',
+        win._keybindList.rows[1].key.Text)
+
+    bound:setValue('None')
+    check('unbinding drops it from the list', win._keybindList.refresh() == 0)
+    check('the heading says so', win._keybindList.heading.Text == 'NO KEYS BOUND',
+        win._keybindList.heading.Text)
+    check('the row is hidden, not destroyed', win._keybindList.rows[1].frame.Visible == false)
+
+    bound:setValue('R')
+    check('rebinding brings it back', win._keybindList.refresh() == 1)
+    check('with the new key', win._keybindList.rows[1].key.Text == 'R')
+
+    win:setKeybindListVisible(false)
+    check('it can be switched off', win._keybindList.panel.Visible == false)
+    check('and refresh does nothing while hidden', win:refreshKeybindList() == nil)
+
+    -- the hide key now defaults to Left Alt
+    check('the default hide key is Left Alt', win:keyName() == 'LeftAlt', win:keyName())
+
+    -- toasts: capped, so a burst cannot walk up the screen
+    for index = 1, 6 do
+        win.notifications:post({ title = 'Toast ' .. index, duration = 0 })
+    end
+    check('the toast stack is capped at three', #win.notifications._live == 3,
+        #win.notifications._live)
+end
+
 print('')
 print(('ui checks: %d passed, %d failed'):format(pass, fail))
 if fail > 0 then

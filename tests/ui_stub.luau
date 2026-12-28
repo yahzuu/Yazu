@@ -181,6 +181,13 @@ end
 
 local uis = game:GetService('UserInputService')
 uis.InputBegan = liveSignal()
+
+-- The window asks what text box has focus instead of trusting the
+-- gameProcessed flag, so the stub has to answer.
+FOCUSED_TEXTBOX = nil
+function uis:GetFocusedTextBox()
+    return FOCUSED_TEXTBOX
+end
 uis.InputEnded = liveSignal()
 uis.InputChanged = liveSignal()
 uis.GetMouseLocation = function() return UI_MOUSE end

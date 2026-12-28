@@ -11,9 +11,13 @@ return function(Theme, Util, Primitives, Glyph)
     local Notify = {}
     Notify.__index = Notify
 
-    local WIDTH = 296
-    local GAP = 9
-    local MARGIN = 18
+    -- A toast is a glance, not a panel. Obsidian's notifications sit at 230
+    -- wide with 8px padding and a 10px title; Fluent's are narrower still.
+    -- Anything wider reads as a second window in the corner of the screen.
+    local WIDTH = 232
+    local GAP = 6
+    local MARGIN = 14
+    local MAX_LIVE = 3
 
     local KINDS = {
         info = 'accent',
@@ -94,21 +98,21 @@ return function(Theme, Util, Primitives, Glyph)
             AutomaticSize = Enum.AutomaticSize.Y,
             LayoutOrder = self._order,
             Name = 'Toast',
-            radius = 14,
+            radius = 10,
             Parent = self._holder,
         })
         card.frame.ZIndex = 401
         card.frame.BackgroundTransparency = 0.06
         maid:give(card.frame)
 
-        Util.padding(card.frame, 13, 14, 14, 14)
-        Util.list(7, card.frame)
+        Util.padding(card.frame, 8, 10, 10, 10)
+        Util.list(4, card.frame)
 
         -- Accent stripe down the leading edge, tinted by kind.
         local stripeColour = Theme.color[KINDS[kindKey]]
         local stripe = Util.new('Frame', {
-            Size = UDim2.new(0, 3, 1, -16),
-            Position = UDim2.new(0, -11, 0, 8),
+            Size = UDim2.new(0, 2, 1, -10),
+            Position = UDim2.new(0, -7, 0, 5),
             BackgroundColor3 = stripeColour,
             BorderSizePixel = 0,
             ZIndex = 403,
@@ -117,7 +121,7 @@ return function(Theme, Util, Primitives, Glyph)
         Util.corner(2, stripe)
 
         local head = Util.new('Frame', {
-            Size = UDim2.new(1, 0, 0, 18),
+            Size = UDim2.new(1, 0, 0, 15),
             BackgroundTransparency = 1,
             LayoutOrder = 1,
             ZIndex = 402,
@@ -126,17 +130,17 @@ return function(Theme, Util, Primitives, Glyph)
 
         Primitives.label({
             Text = title,
-            TextSize = Theme.text.label,
+            TextSize = Theme.text.small,
             Font = Theme.font.medium,
             TextColor3 = Theme.color.text,
-            Size = UDim2.new(1, -22, 1, 0),
+            Size = UDim2.new(1, -18, 1, 0),
             TextTruncate = Enum.TextTruncate.AtEnd,
             ZIndex = 402,
             Parent = head,
         })
 
-        local closeMark = Glyph.close(10, Theme.color.textGhost)
-        closeMark.frame.Position = UDim2.new(1, -10, 0.5, 0)
+        local closeMark = Glyph.close(8, Theme.color.textGhost)
+        closeMark.frame.Position = UDim2.new(1, -8, 0.5, 0)
         closeMark.frame.AnchorPoint = Vector2.new(0.5, 0.5)
         closeMark.frame.ZIndex = 403
         closeMark.frame.Parent = head
@@ -144,7 +148,7 @@ return function(Theme, Util, Primitives, Glyph)
         if body then
             Primitives.label({
                 Text = body,
-                TextSize = Theme.text.small,
+                TextSize = Theme.text.tiny,
                 TextColor3 = Theme.color.textDim,
                 TextWrapped = true,
                 AutomaticSize = Enum.AutomaticSize.Y,
@@ -160,11 +164,12 @@ return function(Theme, Util, Primitives, Glyph)
         local bar
         if duration > 0 then
             local track = Util.new('Frame', {
-                Size = UDim2.new(1, 0, 0, 2),
+                Size = UDim2.new(1, 0, 0, 1),
                 BackgroundColor3 = Theme.color.stroke,
                 BackgroundTransparency = 0.88,
                 BorderSizePixel = 0,
                 LayoutOrder = 3,
+                -- the countdown rule, 1px: a toast does not need a progress bar
                 ZIndex = 402,
                 Parent = card.frame,
             })
@@ -222,6 +227,19 @@ return function(Theme, Util, Primitives, Glyph)
         end
 
         self._live[#self._live + 1] = entry
+
+        -- Hard cap on the stack. Three startup messages plus a drop feed will
+        -- otherwise walk up the whole right edge of the screen; the oldest
+        -- goes as soon as a fourth arrives.
+        while #self._live > MAX_LIVE do
+            local oldest = self._live[1]
+            if not oldest or type(oldest.dismiss) ~= 'function' then
+                table.remove(self._live, 1)
+            else
+                oldest.dismiss()
+            end
+        end
+
         return entry
     end
 
