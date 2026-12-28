@@ -239,7 +239,7 @@ return function(Theme, Util, Primitives, Glyph)
 
             local row = Util.new('Frame', {
                 Size = UDim2.new(1, 0, 0, ROW_HEIGHT),
-                BackgroundColor3 = Theme.color.stroke,
+                BackgroundColor3 = Theme.color.strokeLit,
                 BackgroundTransparency = 1,
                 BorderSizePixel = 0,
                 LayoutOrder = index,
@@ -273,7 +273,7 @@ return function(Theme, Util, Primitives, Glyph)
                 self:_choose(value)
             end))
             self._popMaid:give(Util.hover(hit, function()
-                Util.tween(row, Theme.motion.fast, { BackgroundTransparency = 0.93 })
+                Util.tween(row, Theme.motion.fast, { BackgroundTransparency = 0 })
             end, function()
                 Util.tween(row, Theme.motion.fast, { BackgroundTransparency = 1 })
             end))

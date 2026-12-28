@@ -56,12 +56,42 @@ return function(Theme, Util, Primitives, Glyph, Widgets)
             Parent = self.frame,
         })
 
+        -- A tinted tile ahead of the title. Zero Hub puts one on every card
+        -- and it does more than decorate: at a glance down a column the tiles
+        -- are what tell one card from the next before you have read a word.
+        -- options.tint picks the colour; the accent is the default.
+        local TILE = 20
+        local tint = options.tint or Theme.color.accent
+        self._tile = Util.new('Frame', {
+            Size = UDim2.fromOffset(TILE, TILE),
+            Position = UDim2.new(0, Theme.pad.card, 0.5, 0),
+            AnchorPoint = Vector2.new(0, 0.5),
+            BackgroundColor3 = tint,
+            BackgroundTransparency = 0.86,
+            BorderSizePixel = 0,
+            ZIndex = 4,
+            Name = 'Tile',
+            Parent = self._header,
+        })
+        Util.corner(6, self._tile)
+        self._tileDot = Util.new('Frame', {
+            Size = UDim2.fromOffset(6, 6),
+            Position = UDim2.fromScale(0.5, 0.5),
+            AnchorPoint = Vector2.new(0.5, 0.5),
+            BackgroundColor3 = tint,
+            BorderSizePixel = 0,
+            ZIndex = 5,
+            Parent = self._tile,
+        })
+        Util.corner(2, self._tileDot)
+        self._tint = tint
+
         self._title = Primitives.label({
             Text = tostring(options.title or 'Card'),
             TextSize = Theme.text.heading,
             Font = Theme.font.medium,
-            Position = UDim2.new(0, Theme.pad.card, 0, 0),
-            Size = UDim2.new(1, -(Theme.pad.card * 2 + 90), 1, 0),
+            Position = UDim2.new(0, Theme.pad.card + TILE + 9, 0, 0),
+            Size = UDim2.new(1, -(Theme.pad.card * 2 + TILE + 9 + 90), 1, 0),
             TextTruncate = Enum.TextTruncate.AtEnd,
             ZIndex = 4,
             Parent = self._header,
@@ -138,6 +168,11 @@ return function(Theme, Util, Primitives, Glyph, Widgets)
     function Card:_paint()
         self._panel.repaint()
         self._title.TextColor3 = Theme.color.text
+        if self._tile then
+            local tint = self._tint or Theme.color.accent
+            self._tile.BackgroundColor3 = tint
+            self._tileDot.BackgroundColor3 = tint
+        end
         self._note.TextColor3 = Theme.color.textFaint
         if self._gear then
             self._gear.repaint(Theme.color.textGhost)
@@ -295,7 +330,7 @@ return function(Theme, Util, Primitives, Glyph, Widgets)
         local line = Util.new('Frame', {
             Size = UDim2.new(1, 0, 0, 1),
             BackgroundColor3 = Theme.color.stroke,
-            BackgroundTransparency = 0.9,
+            BackgroundTransparency = 0,
             BorderSizePixel = 0,
             LayoutOrder = self:_next(),
             Parent = self._body,

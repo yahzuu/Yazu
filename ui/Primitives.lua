@@ -37,7 +37,10 @@ return function(Theme, Util)
             Parent = props.Parent,
         })
         Util.corner(props.radius or Theme.radius.card, frame)
-        local grad = Util.gradient(Theme.color.panel, Theme.color.panelDeep, frame, 90)
+        -- Flat. The card used to fade from panel to panelDeep top to bottom,
+        -- which with real surface colours makes the bottom of every card look
+        -- like a different surface from its top.
+        local grad = Util.gradient(Theme.color.panel, Theme.color.panel, frame, 90)
         local border = Util.stroke(Theme.color.stroke, Theme.alpha.stroke, frame)
 
         -- The lit top edge. A one-pixel line inset by the corner radius reads
@@ -57,7 +60,7 @@ return function(Theme, Util)
             repaint = function()
                 frame.BackgroundColor3 = Theme.color.panel
                 frame.BackgroundTransparency = Theme.alpha.panel
-                grad.Color = ColorSequence.new(Theme.color.panel, Theme.color.panelDeep)
+                grad.Color = ColorSequence.new(Theme.color.panel, Theme.color.panel)
                 border.Color = Theme.color.stroke
                 border.Transparency = Theme.alpha.stroke
                 lit.BackgroundColor3 = Theme.color.strokeLit
@@ -89,10 +92,13 @@ return function(Theme, Util)
 
         local function paint()
             if state.active then
-                frame.BackgroundColor3 = Theme.color.accentGlow
-                frame.BackgroundTransparency = 0.9
+                -- A focused input keeps the sunken fill and takes an accent
+                -- border at full strength. Washing the fill with accentGlow at
+                -- 90% was invisible once the surfaces stopped being white.
+                frame.BackgroundColor3 = Theme.color.sunken
+                frame.BackgroundTransparency = Theme.alpha.sunken
                 border.Color = Theme.color.accent
-                border.Transparency = 0.66
+                border.Transparency = 0
             else
                 frame.BackgroundColor3 = Theme.color.sunken
                 frame.BackgroundTransparency = Theme.alpha.sunken
@@ -141,6 +147,11 @@ return function(Theme, Util)
             LayoutOrder = props.LayoutOrder or 0,
             Name = props.Name or 'Label',
             ZIndex = props.ZIndex or 1,
+            -- Visible was not in this list, so every caller that passed
+            -- Visible = false got a visible label and no error. That is how a
+            -- stray breadcrumb separator and two dead page headings ended up
+            -- drawn on top of the content.
+            Visible = props.Visible ~= false,
             Parent = props.Parent,
         })
     end

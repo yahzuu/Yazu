@@ -610,6 +610,121 @@ do
     UI_MOUSE = Vector2.new(400, 300)
 end
 
+print('primitives: props that were being dropped')
+do
+    local Primitives = Library.Primitives
+    local holder = Instance.new('Frame')
+    local hidden = Primitives.label({ Text = 'hidden', Visible = false, Parent = holder })
+    check('a label honours Visible = false', hidden.Visible == false)
+    local shown = Primitives.label({ Text = 'shown', Parent = holder })
+    check('and defaults to visible', shown.Visible == true)
+    local explicit = Primitives.label({ Text = 'shown', Visible = true, Parent = holder })
+    check('and honours Visible = true', explicit.Visible == true)
+end
+
+print('breadcrumb and the reclaimed page header')
+do
+    local W = Library:CreateWindow({ Title = 'Yazu', Subtitle = '0.1', AutoShow = true })
+    local win = W._window or W
+    local combat = win:addSection('Combat')
+    local parry = combat:addPage('Parry')
+    local solo = win:addSection('Spy')
+    local spy = solo:addPage('Spy')
+
+    win:selectPage(parry)
+    check('the breadcrumb names the section', win._crumbSection.Text == 'Combat',
+        win._crumbSection.Text)
+    check('and the page', win._crumbPage.Text == 'Parry', win._crumbPage.Text)
+    check('with a separator between them', win._crumbSep.Visible == true)
+
+    -- a page whose name repeats its section shows one crumb, not 'Spy > Spy'
+    win:selectPage(spy)
+    check('a page named after its section shows once', win._crumbSection.Visible == false)
+    check('the separator goes with it', win._crumbSep.Visible == false)
+    check('and the page name stands alone', win._crumbPage.Text == 'Spy')
+
+    -- the page no longer draws a heading of its own
+    check('the page heading is not drawn', parry._title.Visible == false)
+    check('nor the eyebrow', parry._eyebrow.Visible == false)
+    check('so the header takes no height', parry._header.Size.Y.Offset == 0,
+        parry._header.Size.Y.Offset)
+    check('and the body starts at the top', parry._scroll.frame.Position.Y.Offset == 0)
+
+    -- a page with stat tiles gets the row back
+    parry:addStat({ value = '412', label = 'parries' })
+    check('a stat tile brings the header back', parry._header.Size.Y.Offset == 56,
+        parry._header.Size.Y.Offset)
+    check('and pushes the body down', parry._scroll.frame.Position.Y.Offset == 66,
+        parry._scroll.frame.Position.Y.Offset)
+end
+
+print('search: the two things that were broken')
+do
+    local W = Library:CreateWindow({ Title = 'Yazu', Subtitle = '0.1', AutoShow = true })
+    local win = W._window or W
+    local sec = win:addSection('Main')
+    local page = sec:addPage('Combat')
+    local card = page:addCard('left', { title = 'Melee' })
+    local parry = card:addToggle({ text = 'Auto Parry', flag = 'BL_Parry' })
+    local m1 = card:addToggle({ text = 'Auto M1', flag = 'BL_M1' })
+
+    -- a match inside a collapsed card has to be visible
+    card:setCollapsed(true, true)
+    check('the card starts collapsed', card:isCollapsed() == true)
+    win:_applySearch('parry')
+    check('searching opens a collapsed card that matched', card:isCollapsed() == false)
+    check('and the matching row is in it', parry.frame.Visible == true)
+    win:_applySearch('')
+    check('clearing collapses it again', card:isCollapsed() == true)
+
+    -- a card that was open stays open
+    card:setCollapsed(false, true)
+    win:_applySearch('parry')
+    win:_applySearch('')
+    check('a card that was open is left open', card:isCollapsed() == false)
+
+    -- a destroyed widget must not stay in the index
+    local before = #win._searchIndex
+    m1:destroy()
+    win:_applySearch('parry')
+    check('a destroyed widget is dropped from the index',
+        #win._searchIndex == before - 1, #win._searchIndex)
+    win:_applySearch('')
+end
+
+print('toasts: the size stays down')
+do
+    -- Pinned on purpose. A toast is a glance. These numbers were asked for
+    -- twice, so they are asserted rather than left to a comment: a change that
+    -- grows a toast has to come here and say so.
+    check('the Notify module is reachable', type(Library.NotifyModule) == 'table')
+    check('and Library:Notify is still the method', type(Library.Notify) == 'function')
+    local metrics = Library.NotifyModule.metrics
+    check('a toast is 232 wide', metrics.width == 232, metrics.width)
+    check('6px between stacked toasts', metrics.gap == 6, metrics.gap)
+    check('14px from the screen edge', metrics.margin == 14, metrics.margin)
+    check('at most three live at once', metrics.maxLive == 3, metrics.maxLive)
+    check('a toast is narrower than a third of a 1080p screen', metrics.width < 1920 / 3)
+
+    local W = Library:CreateWindow({ Title = 'Yazu', Subtitle = '0.1', AutoShow = true })
+    local win = W._window or W
+
+    local first = win.notifications:post({ title = 'One', body = 'A line of body text.' })
+    check('the toast frame takes the pinned width',
+        first ~= nil and win.notifications._holder.Size.X.Offset == 232,
+        win.notifications._holder.Size.X.Offset)
+
+    -- six in a row, three survive, and the three that survive are the newest
+    for index = 2, 7 do
+        win.notifications:post({ title = 'Toast ' .. index, duration = 0 })
+    end
+    check('a burst cannot walk up the screen', #win.notifications._live == 3,
+        #win.notifications._live)
+
+    win.notifications:clear()
+    check('clear empties the stack', #win.notifications._live == 0)
+end
+
 print('')
 print(('ui checks: %d passed, %d failed'):format(pass, fail))
 if fail > 0 then

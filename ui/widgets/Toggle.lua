@@ -26,7 +26,12 @@ return function(Theme, Util, Primitives, Glyph)
         self._maid = Util.maid()
         self._value = options.default and true or false
         self._disabled = options.disabled and true or false
-        self._style = options.style == 'check' and 'check' or 'switch'
+        -- A checkbox on the leading edge is the default, not the pill. Zero
+        -- Hub, Obsidian and Linoria all draw a toggle this way, and a column
+        -- of them scans as a list: the eye runs down one line of boxes instead
+        -- of crossing to a pill on the right for every row. Pass
+        -- style = 'switch' for the pill where one row genuinely wants it.
+        self._style = options.style == 'switch' and 'switch' or 'check'
         self._changed = Util.signal()
         self._callback = options.callback
         self.flag = options.flag
@@ -63,7 +68,9 @@ return function(Theme, Util, Primitives, Glyph)
                 Parent = self.frame,
             })
             Util.corner(Theme.radius.check, self._box)
-            self._boxStroke = Util.stroke(Theme.color.textGhost, 0, self._box, 1.5)
+            self._box.BackgroundColor3 = Theme.color.sunken
+            self._box.BackgroundTransparency = 0
+            self._boxStroke = Util.stroke(Theme.color.stroke, 0, self._box, 1)
             self._tick = Glyph.check(9, Theme.color.ground)
             self._tick.frame.Position = UDim2.fromScale(0.5, 0.5)
             self._tick.frame.AnchorPoint = Vector2.new(0.5, 0.5)
@@ -186,13 +193,19 @@ return function(Theme, Util, Primitives, Glyph)
         end
 
         if self._style == 'check' then
-            self._boxStroke.Color = on and Theme.color.accent or Theme.color.textGhost
+            -- Off is a sunken square with a hairline; on is a filled accent
+            -- square with the ground colour punched through it as the tick.
+            -- Both states are opaque, so neither depends on what the game is
+            -- drawing behind the menu.
+            self._boxStroke.Color = on and Theme.color.accent or Theme.color.stroke
+            self._box.BackgroundTransparency = 0
             if duration <= 0 then
-                self._box.BackgroundTransparency = on and 0 or 1
+                self._box.BackgroundColor3 = on and Theme.color.accent or Theme.color.sunken
             else
-                Util.tween(self._box, duration, { BackgroundTransparency = on and 0 or 1 })
+                Util.tween(self._box, duration, {
+                    BackgroundColor3 = on and Theme.color.accent or Theme.color.sunken,
+                })
             end
-            self._box.BackgroundColor3 = Theme.color.accent
             self._tick.frame.Visible = on
             self._tick.repaint(Theme.color.ground)
             return

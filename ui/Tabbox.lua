@@ -136,10 +136,10 @@ return function(Theme, Util, Primitives, Glyph, Card)
             local active = self._active == entry
             chipText.TextColor3 = active and Theme.color.text or Theme.color.textDim
             chipText.Font = active and Theme.font.medium or Theme.font.regular
-            chip.BackgroundColor3 = active and Theme.color.accent or Theme.color.stroke
-            chip.BackgroundTransparency = active and 0.87 or Theme.alpha.tileIdle
+            chip.BackgroundColor3 = Theme.color.sunken
+            chip.BackgroundTransparency = active and 0 or Theme.alpha.tileIdle
             chipBorder.Color = active and Theme.color.accent or Theme.color.stroke
-            chipBorder.Transparency = active and 0.62 or 1
+            chipBorder.Transparency = active and 0 or 1
             card.frame.Visible = active
         end
 

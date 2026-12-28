@@ -44,7 +44,11 @@ return function(load)
     Library.Glyph = Glyph
     Library.Primitives = Primitives
     Library.Widgets = Widgets
-    Library.Notify = Notify
+    -- Library.Notify is also the method that posts a toast, defined further
+    -- down, and the method wins. So the module itself is exposed under a name
+    -- of its own; anything reading Library.Notify as a table was reading the
+    -- function and silently getting nothing.
+    Library.NotifyModule = Notify
     Library.config = nil
     Library.window = nil
 

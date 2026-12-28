@@ -14,47 +14,62 @@
 local Theme = {}
 
 -- ── palette ───────────────────────────────────────────────────
--- Aurora: a cool near-black ground, two light sources, one accent.
--- Alpha values are Roblox transparency (0 = opaque, 1 = invisible).
+-- A neutral near-black ground with a flat card one step above it and a
+-- sunken control one step below. The old Aurora palette put a blue cast on
+-- everything and leaned on gradients and transparency; cards read as glass
+-- floating over the game rather than as surfaces, which is most of why the
+-- hub looked busier than the references at the same spacing.
+--
+-- Alpha values are Roblox transparency (0 = opaque, 1 = invisible), and they
+-- are now near zero on the surfaces: a panel is a colour, not a veil.
 
 Theme.color = {
-    ground       = Color3.fromRGB(8, 10, 17),    -- behind everything
-    panel        = Color3.fromRGB(28, 31, 46),   -- card top of gradient
-    panelDeep    = Color3.fromRGB(16, 18, 28),   -- card bottom of gradient
-    rail         = Color3.fromRGB(12, 14, 22),   -- sidebar
-    sunken       = Color3.fromRGB(255, 255, 255), -- used at high transparency
-    stroke       = Color3.fromRGB(255, 255, 255), -- used at high transparency
-    strokeLit    = Color3.fromRGB(255, 255, 255), -- inner top highlight
+    ground       = Color3.fromRGB(11, 11, 13),   -- behind everything
+    panel        = Color3.fromRGB(20, 20, 23),   -- a card
+    panelDeep    = Color3.fromRGB(14, 14, 16),   -- rail, header, footer
+    rail         = Color3.fromRGB(14, 14, 16),
+    sunken       = Color3.fromRGB(26, 26, 30),   -- inputs, dropdowns, tracks
+    stroke       = Color3.fromRGB(35, 35, 39),   -- every border
+    strokeLit    = Color3.fromRGB(48, 48, 54),   -- a border under the pointer
 
-    text         = Color3.fromRGB(244, 245, 250),
-    textDim      = Color3.fromRGB(155, 161, 184),
-    textFaint    = Color3.fromRGB(115, 122, 148),
-    textGhost    = Color3.fromRGB(99, 106, 132),
+    text         = Color3.fromRGB(233, 233, 236),
+    textDim      = Color3.fromRGB(155, 155, 162),
+    textFaint    = Color3.fromRGB(138, 138, 146),
+    textGhost    = Color3.fromRGB(122, 122, 130),
 
-    accent       = Color3.fromRGB(143, 168, 255),
-    accentDeep   = Color3.fromRGB(91, 111, 224),
-    accentGlow   = Color3.fromRGB(124, 155, 255),
+    accent       = Color3.fromRGB(61, 220, 132),
+    accentDeep   = Color3.fromRGB(38, 170, 100),
+    accentGlow   = Color3.fromRGB(94, 236, 158),
 
-    good         = Color3.fromRGB(91, 214, 160),
-    warn         = Color3.fromRGB(232, 163, 61),
-    bad          = Color3.fromRGB(232, 92, 111),
+    good         = Color3.fromRGB(61, 220, 132),
+    warn         = Color3.fromRGB(224, 164, 88),
+    bad          = Color3.fromRGB(224, 88, 88),
 
     knob         = Color3.fromRGB(255, 255, 255),
     shadow       = Color3.fromRGB(0, 0, 0),
 }
 
--- Transparencies, kept separate so a colour can be reused at several weights.
+-- Transparencies. These are deliberately near zero now: the colours above are
+-- the real values, rather than white at 95% over whatever the game is drawing.
 Theme.alpha = {
-    panel        = 0.22,  -- cards sit over the ground, not on it
-    rail         = 0.30,
-    stroke       = 0.915,
-    strokeLit    = 0.93,
-    sunken       = 0.955, -- inputs, dropdown bodies
-    sunkenHover  = 0.93,
-    trackOff     = 0.88,
+    panel        = 0,
+    rail         = 0,
+    stroke       = 0,
+    -- The lit top edge on every panel is off. It read as a light catching the
+    -- card from above, which suited a glassy look and suits a flat one badly:
+    -- Zero Hub, Obsidian and Fluent all draw a card as one colour and one
+    -- border, nothing else. strokeLit stays as a colour for hover borders.
+    strokeLit    = 1,
+    sunken       = 0,
+    sunkenHover  = 0,
+    trackOff     = 0,
     navIdle      = 1,
-    navActive    = 0.93,
-    tileIdle     = 0.965,
+    navActive    = 0,
+    -- A chip or pill that is not selected paints nothing at all. This used to
+    -- be 0.965, which only worked because every surface colour was white; with
+    -- real colours it has to be a full 1 or an idle chip reads as a selected
+    -- one.
+    tileIdle     = 1,
     scrim        = 0.45,
 }
 
