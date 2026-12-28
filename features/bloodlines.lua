@@ -1,9 +1,36 @@
 -- ================================================================
 --  features/bloodlines.lua
---  Rebuilt against the user's dump (Game_Dump.txt, 2026-11-22 21:29:49,
---  PlaceId 10266164381, PlaceVersion 1669). Every game-specific value
---  lives in BUILD below with its source; anything marked UNVERIFIED was
---  copied from decompiled client code and has not been run in game.
+--  Re-verified against Universal_10266164381_1798425942.txt
+--  (generated 2026-12-28T02:45:42Z, PlaceId 10266164381, PlaceVersion 1695,
+--  executor Wave 1.6.6_RC6_2, 1381 script files, remote spy NOT started).
+--  Earlier builds of this file targeted PlaceVersion 1669.
+--
+--  What the 1695 dump changed, with evidence:
+--    * _G.v is the client's whole state table. The client sets it at
+--      ClientGui.LocalScript L525 ("v = PerfectGuard; _G.v = v") and the
+--      dump's env section shows all 165 fields. Everything this file used
+--      to guess about local state now reads from there.
+--    * v.Settings resolves to ReplicatedStorage.Settings.<PlayerName>
+--      (env section, field "Settings": path ReplicatedStorage.Settings.lma_Hoare).
+--      The old file marked that location UNVERIFIED.
+--    * DataFunction "Block" no longer exists. The string appears nowhere in
+--      any of the 1381 scripts; only "EndBlock" is still called
+--      (ClientGui.LocalScript L1927 and L12706). Auto Parry can end a block
+--      but can no longer raise one until the start call is recorded live.
+--    * DataEvent "PickUp" no longer exists either. Harvest items now carry
+--      their own Script named "PickUp" next to a ClickDetector named
+--      "ItemDetector" and a NumberValue "SpawnTime" (tree section:
+--      Sealing Bells, Training Bells, Seaweed, Gloweed).
+--    * UnreliableRemoteEvent:FireServer("UpdateMousePosition", Mouse.Hit.p)
+--      is sent every Heartbeat the mouse point changes (L16729-16743): the
+--      server keeps the client's aim point, so it can be rewritten in flight.
+--    * v.myFruits (18 entries) and v.myTrinkets (3) are live instance arrays
+--      the game itself maintains; the harvest code no longer has to ask the
+--      server what is nearby.
+--
+--  Every game-specific value lives in BUILD below with its source; anything
+--  marked UNVERIFIED was copied from decompiled client code and has not been
+--  run in game.
 -- ================================================================
 
 local Pure = {}
@@ -900,15 +927,8 @@ function Pure.parseQuestList(text)
     return list
 end
 
--- 'a, b ; c' -> { a = true, b = true, c = true } (lower case).
-function Pure.parseNameSet(text)
-    local set = {}
-    for token in string.gmatch(text or '', '[^,;\n]+') do
-        local name = string.match(token, '^%s*(.-)%s*$')
-        if name and name ~= '' then set[string.lower(name)] = true end
-    end
-    return set
-end
+-- Pure.parseNameSet is defined once, above: the second copy this file used to
+-- carry was identical except that it threw on a non-string argument.
 
 -- '123, 456' -> { ['123'] = true, ['456'] = true }
 function Pure.parseIdSet(text)
@@ -942,6 +962,38 @@ function Pure.pickTarget(candidates, priority, ox, oy, oz, maxDistance)
     return (Pure.pickNearest(pool, ox, oy, oz))
 end
 
+-- Angle in degrees between a look direction and the direction to a point.
+-- Both vectors are given component-wise so this needs no Roblox types.
+-- A degenerate vector answers 180: never inside a cone.
+function Pure.angleBetween(lx, ly, lz, dx, dy, dz)
+    local ll = math.sqrt(lx * lx + ly * ly + lz * lz)
+    local dl = math.sqrt(dx * dx + dy * dy + dz * dz)
+    if not (Pure.isFinite(ll) and Pure.isFinite(dl)) or ll < 1e-6 or dl < 1e-6 then return 180 end
+    local cos = (lx * dx + ly * dy + lz * dz) / (ll * dl)
+    if cos > 1 then cos = 1 elseif cos < -1 then cos = -1 end
+    return math.deg(math.acos(cos))
+end
+
+-- Picks the entry closest to the centre of the cone. candidates carry x, y, z.
+-- fovDeg is the half-angle allowed; range is in studs, measured from the eye.
+-- Returns entry, angle, distance; nil when nothing qualifies.
+function Pure.pickInCone(candidates, ex, ey, ez, lx, ly, lz, fovDeg, range)
+    local best, bestAngle, bestDist
+    for _, c in ipairs(candidates) do
+        if Pure.isFinite(c.x) and Pure.isFinite(c.y) and Pure.isFinite(c.z) then
+            local dx, dy, dz = c.x - ex, c.y - ey, c.z - ez
+            local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+            if dist <= range then
+                local angle = Pure.angleBetween(lx, ly, lz, dx, dy, dz)
+                if angle <= fovDeg and (not bestAngle or angle < bestAngle) then
+                    best, bestAngle, bestDist = c, angle, dist
+                end
+            end
+        end
+    end
+    return best, bestAngle, bestDist
+end
+
 return function(State, Tabs, Services, Library)
 
 State.BloodlinesPure = Pure
@@ -955,6 +1007,7 @@ local Lighting         = game:GetService('Lighting')
 local CoreGui          = game:GetService('CoreGui')
 local HttpService       = game:GetService('HttpService')
 
+
 -- ================================================================
 --  BUILD CONFIG
 --  Source for every entry: user dump unless stated. Instance names and
@@ -963,10 +1016,22 @@ local HttpService       = game:GetService('HttpService')
 
 local BUILD = {
     PlaceId      = 10266164381,   -- dump header; also old MAIN_PLACE_ID
-    PlaceVersion = 1669,          -- dump header; informational check only
+    PlaceVersion = 1695,          -- dump header; informational check only
 
     EventsFolder = 'Events',      -- ReplicatedStorage.Events (dump remotes section)
     DataEvent    = 'DataEvent',   -- RemoteEvent (dump remotes section)
+    UnreliableEvent = 'UnreliableRemoteEvent', -- UnreliableRemoteEvent, same folder (1695 remotes section)
+
+    -- The client's own state table and the player's data table, both in the
+    -- executor-visible global environment. CONFIRMED in the 1695 env section.
+    ClientGlobal = 'v',           -- _G.v, 165 fields, set at ClientGui.LocalScript L525
+    DataGlobal   = 'Data',        -- _G.Data, 235 fields (Bloodline, Village, Ryo, Chakra, mastery XP, ...)
+    SettingsRoot = 'Settings',    -- ReplicatedStorage.Settings.<PlayerName>, from _G.v.Settings' dumped path
+
+    -- Aim point. The client sends this every Heartbeat its mouse point moves;
+    -- the server keeps it, so skills that read the stored point follow it.
+    -- Call site: ClientGui.LocalScript L16743.
+    MouseAction = 'UpdateMousePosition',
 
     NPCValueName = 'NPC',         -- StringValue child of every NPC model (dump mobs section)
     NPCCombat    = 'Combat',      -- seen on Barbarit The Rose and Lavarossa
@@ -992,9 +1057,17 @@ local BUILD = {
     -- Block remotes, call sites L9275 and L1643/L11002 (dump 2). UNVERIFIED: the meaning of the 3,
     -- the timing of the perfect-block window, and what the server needs besides this call.
     DataFunction   = 'DataFunction',   -- RemoteFunction (dump remotes section)
-    BlockAction    = 'Block',          -- DataFunction:InvokeServer("Block", 3) == true when a block starts
-    BlockArg       = 3,
-    EndBlockAction = 'EndBlock',       -- DataFunction:InvokeServer("EndBlock")
+    -- DEAD in 1695: the literal "Block" is in none of the 1381 dumped scripts.
+    -- Kept so the parry spy can still recognise it if the name comes back, but
+    -- nothing calls it: BlockStartKnown is what gates raising a block.
+    BlockAction      = 'Block',
+    BlockArg         = 3,
+    BlockStartKnown  = false,          -- set true again only when a live recording shows the real start call
+    EndBlockAction   = 'EndBlock',     -- DataFunction:InvokeServer("EndBlock"), L1927 and L12706 (CONFIRMED 1695)
+    -- The client's own block state, for the parry logic to read instead of guessing.
+    ClientBlocking       = 'Blocking',          -- _G.v.Blocking
+    ClientBlockCooldown  = 'BlockCooldown',     -- _G.v.BlockCooldown
+    ClientBlockStartCd   = 'BlockStartCooldown',-- _G.v.BlockStartCooldown
 
     -- Replicated per-NPC state (dump 2 tree): Workspace NPC model -> Settings folder.
     SettingsFolder        = 'Settings',
@@ -1002,7 +1075,7 @@ local BUILD = {
     SettingsCurrentSkill  = 'CurrentSkill',    -- StringValue
     SettingsStatusFlags   = { 'Stunned', 'Blocking', 'Knocked', 'Invincible', 'HyperArmour', 'canPerfectBlock', 'ParryStun' }, -- BoolValues
 
-    ItemDetectorName = 'ItemDetector', -- ClickDetector on Workspace.Gloweed (x1) and Workspace.Seaweed (x4), MaxActivationDistance 12 (dump 2 interactables)
+    ItemDetectorName = 'ItemDetector', -- ClickDetector, MaxActivationDistance 12. 1695 tree: Seaweed x4, Gloweed, Sealing Bells, Training Bells, Frosty Cratos.Bracelet uses "Detector" instead
     MissionModelName = 'Mission',      -- Mission Boards.<board>.Mission, attributes Mission and Village (dump 2 tree)
     MissionAssignWait = 8,            -- seconds to wait for addMissionMarker after clicking the board (assumption; the log shows ~0.1-0.3 s)
     MissionStayRadius = 90,           -- studs from the marker before the script goes back (assumption)
@@ -1038,12 +1111,17 @@ local BUILD = {
     QuestStartArg       = 2,
     QuestStatusStart    = 'Start',
 
-    -- Loot: DataEvent:FireServer("PickUp", ID.Value, 2) L8202, inside the click handler that also sets Active.Value = false (L8201).
-    -- UNVERIFIED which objects carry ID and Active; no dropped item was loaded in either dump.
-    PickUpAction    = 'PickUp',
-    PickUpArg       = 2,
-    LootIdName      = 'ID',
-    LootActiveName  = 'Active',
+    -- Loot. DataEvent "PickUp" is DEAD in 1695: the string appears in no script.
+    -- What the 1695 tree shows instead, on every harvest item, is a Script of
+    -- its own named "PickUp" sitting next to a ClickDetector named
+    -- "ItemDetector" and a NumberValue "SpawnTime" (seen on Sealing Bells,
+    -- Training Bells, Seaweed, Gloweed). So a pickup is a click, not a call.
+    PickUpAction      = nil,
+    PickUpArg         = nil,
+    ItemPickupScript  = 'PickUp',      -- Script child; its presence marks a pickable item
+    ItemSpawnTimeName = 'SpawnTime',   -- NumberValue, os.time() when the item spawned
+    LootIdName        = 'ID',
+    LootActiveName    = 'Active',
 
     -- Player list: DataFunction:InvokeServer("GetPlayerList") with no further arguments, called by the game's own
     -- ClientGui.LocalScript about every 11 s. SEEN in recordings bl_1796469555 / bl_1796470318 (PlaceVersion 1672): the answer is a
@@ -1061,7 +1139,49 @@ local BUILD = {
     -- Boolean character attributes seen that are NOT bloodlines (probes, client script). Any other true boolean is shown as Name*.
     NonBloodlineFlags = { 'isRaining', 'Jumped', 'otsuAnimations', 'NightGuy' },
 
-    FruitsFunction = 'NearbyFruitsPlease', -- DataFunction:InvokeServer, L18525; return shape UNKNOWN (logged at run time)
+    FruitsFunction   = 'NearbyFruitsPlease',   -- DataFunction:InvokeServer, L15336 in 1695; returns instances or false
+    TrinketsFunction = 'NearbyTrinketsPlease', -- same shape, L15392 in 1695
+    -- The game keeps both answers in its own state table, so they can be read
+    -- without sending anything. CONFIRMED in the 1695 env section:
+    -- v.myFruits held 18 MeshParts (Orange, Frosty Pear, ...), v.myTrinkets 3
+    -- (Gold Ring, Workspace.Gold Bracelet, Workspace.Silver Bracelet).
+    ClientFruits   = 'myFruits',
+    ClientTrinkets = 'myTrinkets',
+
+    -- Client-side cooldown flags in _G.v (1695 env section). Clearing them only
+    -- changes what this client will let you ask for; the server keeps its own.
+    CooldownFields = { 'pickUpCooldown', 'DropCooldown', 'GripCooldown', 'DashCooldown', 'KeyCooldown',
+        'RingCooldown', 'AccessoryCooldown', 'ShortCooldown', 'AilmentCooldown', 'CarryCooldown',
+        'ExtractionCooldown', 'DebrisCooldown', 'ChakraFeetCooldown', 'commandCooldown' },
+
+    -- Multi-jump fields in _G.v, with the values the client starts them at
+    -- (L510-515): JumpInterval 0.6, DoubleJumpMultiplier 1.6, TripleJumpMultiplier 1.6.
+    JumpFields = { canDoubleJump = 'canDoubleJump', hasDoubleJumped = 'hasDoubleJumped',
+        canTripleJump = 'canTripleJump', hasTripleJumped = 'hasTripleJumped' },
+
+    -- Fall damage is computed on the client and reported with TakeDamage, so
+    -- these two fields decide whether it happens at all (1695 env section).
+    FallBeginField = 'Fall_Damage_Begin',
+    FallScaleField = 'Fall_Damage_Scale',
+
+    -- Walk speed is restored from v.OriginSpeed by the client itself in several
+    -- places (for example L3942 and L12702), which is why a speed feature has to
+    -- write that field as well as the Humanoid. OriginSpeed was 16 in the dump,
+    -- OriginJump 50.
+    OriginSpeedField = 'OriginSpeed',
+    OriginJumpField  = 'OriginJump',
+
+    -- The client's own precondition for a melee swing, copied from L4693 and
+    -- L11825. Every one of these must hold or the game itself would not swing.
+    AttackGate = { skill = 'CurrentSkill', melee = 'MeleeCooldown', heavy = 'HeavyCooldown',
+        stunned = 'Stunned', blocking = 'Blocking', gripping = 'Gripping' },
+    MeleeHeavyType = 'HeavyAttack',   -- L4718: FireServer("CheckMeleeHit", "Ground", "HeavyAttack", nil, 4)
+    MeleeStanceGround = 'Ground',
+    MeleeStanceAir    = 'Air',
+    MeditateAction      = 'meditate',      -- L13864
+    ReleaseSkillAction  = 'ReleaseSkill',  -- L12557 / L12610
+    StopChargingAction  = 'StopCharging',  -- L12700
+    StartSkillAction    = 'startSkill',    -- L4715
     FallKillAction = 'killme',             -- DataEvent:FireServer("KillMe"), single call site L7467 inside the fall damage branch
 
     StreamingMinRadius = 128,              -- StreamingEnabled true, min 128, target 1024 (dump session section)
@@ -1161,6 +1281,19 @@ if not DataFunction then
     Library:Notify('Bloodlines: ReplicatedStorage.Events.DataFunction not found; Auto Parry is disabled', 8)
 end
 
+-- The aim point goes out on its own UnreliableRemoteEvent in the same folder.
+local function resolveUnreliable()
+    local folder = ReplicatedStorage:FindFirstChild(BUILD.EventsFolder)
+    local remote = folder and folder:FindFirstChild(BUILD.UnreliableEvent)
+    if remote and remote:IsA('UnreliableRemoteEvent') then return remote end
+    return nil
+end
+
+local Unreliable = resolveUnreliable()
+if not Unreliable then
+    Library:Notify('Bloodlines: ReplicatedStorage.Events.UnreliableRemoteEvent not found; Aim Point is disabled', 8)
+end
+
 -- ================================================================
 --  CLEANUP REGISTRY (one path for failed init and Unload)
 -- ================================================================
@@ -1194,6 +1327,10 @@ if not hook then
 end
 hook.remote = DataEvent
 hook.func = DataFunction
+hook.unreliable = Unreliable
+hook.aim = nil                         -- Vector3 to send in place of the real mouse point, or nil to pass it through
+hook.aimSent = hook.aimSent or 0
+hook.aimOwner = nil                    -- which feature put that Vector3 there, so no feature clears another's
 hook.spy = nil                         -- set by the parry log; called as spy(action, ...) for the game's own InvokeServer calls
 hook.playerList, hook.playerListAt = hook.playerList, hook.playerListAt   -- last GetPlayerList answer and when it arrived
 hook.reasons = hook.reasons or {}      -- BanMe reason string -> times dropped (at most 20 distinct reasons kept)
@@ -1228,6 +1365,16 @@ local function installHook()
                     return nil
                 end
             end
+        elseif self == hook.unreliable and (method == 'FireServer' or method == 'fireServer') then
+            local action = ...
+            if action == BUILD.MouseAction and typeof(hook.aim) == 'Vector3' then
+                -- The game sends this every Heartbeat its mouse point moves; the
+                -- server keeps the last one. Replacing the argument moves the
+                -- stored point without sending anything extra.
+                hook.aimSent = hook.aimSent + 1
+                if type(setnamecallmethod) == 'function' then pcall(setnamecallmethod, method) end
+                return oldNamecall(self, action, hook.aim)
+            end
         elseif self == hook.func and (method == 'InvokeServer' or method == 'invokeServer') then
             local action = ...
             if type(action) == 'string' then
@@ -1256,6 +1403,7 @@ end
 
 onCleanup(function()
     hook.blockBan, hook.blockFall, hook.spy = false, false, nil
+    if hook.aimOwner == 'bloodlines' then hook.aim, hook.aimOwner = nil, nil end
 end)
 
 -- ================================================================
@@ -1285,6 +1433,129 @@ local function pivotOf(inst)
     local part = inst:FindFirstChildWhichIsA('BasePart', true)
     if part then return part.CFrame end
     return nil
+end
+
+-- ================================================================
+--  CLIENT STATE (_G.v and _G.Data)
+--  The game publishes both tables into the executor-visible environment:
+--  ClientGui.LocalScript L525 does "v = PerfectGuard; _G.v = v", and the
+--  data table is assigned alongside it. Reading them costs nothing and sends
+--  nothing. Everything below returns nil when a field is absent, so a build
+--  that stops publishing them only switches these features off.
+--
+--  Action inventory recovered from the 1695 client (for later work, so it does
+--  not have to be derived again). DataEvent:FireServer(<name>, ...):
+--    ActivatePoisonGlass ActivateSecretStepPlate ActivateStepPlate BanMe Carry
+--    ChatCommand CheckMeleeHit CreateClan DropItem EquipTitle Grip ImplantArm
+--    ImplantEyes InflictBlackFire InflictBlueFire InflictFire InflictGreenFire
+--    InflictPoison InflictPurpleFire Item JoinClan KillMe LeaveClan LoadedIn
+--    MainMenu Matchmaking ModCommand NewGame ReleaseSkill RemoveFireAilment
+--    Rift RollTrait SaveSlots SetLastChakraPoint SetRainAbove SetSnowAbove
+--    StopCharging StopSound SwapMasteredJutsu TakeChakra TakeDamage TestTeleport
+--    UpdateItems UpdateSettings UpgradeButterfly activateBarbarit activateLavaSnake
+--    activateLavarossa activateManda activateSamurai buyEventCollectionShopItem
+--    buyGamepass buyHalloweenShopItem buyValentineShopItem buyWipeShopItem
+--    buyXmasShopItem closeBank equipSkin meditate newArea observe playEmoteSounds
+--    queueIronline setChakraColor startBlueGatesQuest startRedGatesQuest startSkill
+--    stopEmoteSounds unequipSkin useJumpCounter voidDamage voidPath
+--  DataFunction:InvokeServer(<name>, ...):
+--    1FragmentExchange AllStarCheck AmIModerator AmITester ArmorUpgrade Awaken
+--    BloodbiteCheck BuyBasalt ChakraPointStand CheckClanName CheckInviteCode
+--    "Crate Delivery" DestroyChakraPoint EndBlock ExtractionSpoonCheck FilterClanName
+--    FlawCheck FlawReshuffle FreshwaterBowl GetData GetPlayerList GetQuestProgress
+--    GetWeapon ItachiSusanooCheck LoadedIn LockCriminal LockMeUp MasterJutsu
+--    ModShopData NearbyFruitsPlease NearbyTrinketsPlease NewFace OpenSnowGate Pay
+--    PlaceType Reanimation RequestReincarnation ResetPlayer RingUpgrade
+--    SasukeSusanooCheck SaunaLeafCheck SellFood SellTrinket SellingBulk
+--    StabilizeRift StartQuest TraitCheck TraitReshuffle TraitReshuffle2 Travel
+--    UnlockSkill WaterBowl WaterLetter WaterTorch buyFlowerBouquet depositRyo
+--    enterMirrorRealm getSkillInformation getVillageData goldDustMasteryRyo
+--    hasGoldDustMasteryRequirements hasGourdMasteryRequirements
+--    hasIronSandMasteryRequirements insertToBank joinSlotClan joinSlotClanPrompt
+--    leaveMirrorRealm loadAppearance myCodeUsage removeFromBank rollTitle
+--    showColoredBone trickOrTreat withdrawRyo
+--  Dialogue NPCs dispatch with the NPC's own type as the action name
+--  (L6471: InvokeServer(v.NPCModule.Type, v.NPCModule.ExtraInfo)), so that
+--  list is open-ended and not enumerable from the dump.
+-- ================================================================
+
+local clientEnv = (type(getgenv) == 'function' and getgenv()) or _G
+
+-- _G.v, the client's state table. nil if the game stopped publishing it.
+local function clientState()
+    local t = rawget(clientEnv, BUILD.ClientGlobal)
+    if type(t) == 'table' then return t end
+    t = rawget(_G, BUILD.ClientGlobal)
+    if type(t) == 'table' then return t end
+    return nil
+end
+
+-- _G.Data, the player's saved data as this client last read it.
+local function playerData()
+    local t = rawget(clientEnv, BUILD.DataGlobal)
+    if type(t) == 'table' then return t end
+    t = rawget(_G, BUILD.DataGlobal)
+    if type(t) == 'table' then return t end
+    return nil
+end
+
+-- Reads one field of _G.v, with a type check. Returns nil when absent.
+local function clientField(name, wanted)
+    local v = clientState()
+    if not v then return nil end
+    local value = v[name]
+    if wanted and type(value) ~= wanted then return nil end
+    return value
+end
+
+-- The local player's replicated Settings folder. _G.v.Settings is the folder
+-- itself in this build; ReplicatedStorage.Settings.<name> is the same object
+-- and is the fallback when the state table is gone.
+local function mySettingsFolder()
+    local v = clientState()
+    local folder = v and v[BUILD.SettingsRoot]
+    if typeof(folder) == 'Instance' and folder:IsA('Folder') then return folder end
+    local root = ReplicatedStorage:FindFirstChild(BUILD.SettingsRoot)
+    local mine = root and root:FindFirstChild(LocalPlayer.Name)
+    if mine then return mine end
+    local char = LocalPlayer.Character
+    return (char and char:FindFirstChild(BUILD.SettingsRoot)) or LocalPlayer:FindFirstChild(BUILD.SettingsRoot)
+end
+
+-- One value out of that folder.
+local function settingValue(name)
+    local folder = mySettingsFolder()
+    local value = folder and folder:FindFirstChild(name)
+    if value and value:IsA('ValueBase') then return value.Value end
+    return nil
+end
+
+-- The game's own precondition for a melee swing, copied from the client at
+-- L4693 and L11825. Returns true, nil when a swing would be allowed, or
+-- false and the first reason it would not. Unknown state answers true: a
+-- missing field must not silently stop the feature.
+local function canAttackNow()
+    local v = clientState()
+    if not v then return true, nil end
+    if v.Occupied == true then return false, 'occupied' end
+    if v.Knocked == true then return false, 'knocked' end
+    if v.Dashing == true then return false, 'dashing' end
+    if v.Consuming == true then return false, 'consuming' end
+    if v.Broken == true then return false, 'armour broken' end
+    if type(v.skillInUse) == 'string' and v.skillInUse ~= '' then return false, 'skill ' .. v.skillInUse end
+    if type(v.MeleeCooldown) == 'number' and (tick() - v.MeleeCooldown) <= 0.1 then return false, 'melee cooldown' end
+    local gate = BUILD.AttackGate
+    local skill = settingValue(gate.skill)
+    if type(skill) == 'string' and skill ~= '' then return false, 'casting ' .. skill end
+    if settingValue(gate.melee) == true then return false, 'Settings.MeleeCooldown' end
+    if settingValue(gate.heavy) == true then return false, 'Settings.HeavyCooldown' end
+    if settingValue(gate.stunned) == true then return false, 'stunned' end
+    if settingValue(gate.blocking) == true then return false, 'blocking' end
+    local grip = settingValue(gate.gripping)
+    if type(grip) == 'string' and grip ~= BUILD.GripNone then return false, 'gripping' end
+    local char = LocalPlayer.Character
+    if char and char:FindFirstChild('ForceField') then return false, 'forcefield' end
+    return true, nil
 end
 
 -- Shared runtime. mover: which feature currently owns character movement (one at a time).
@@ -1470,10 +1741,46 @@ local function collectPlayers()
     return list
 end
 
-local function sendMelee()
-    if not DataEvent then return false end
-    DataEvent:FireServer(BUILD.MeleeAction, nil, BUILD.MeleeType, false, BUILD.MeleeTrailing)
-    return true
+-- The game's two melee calls, exactly as the client sends them:
+--   normal: FireServer("CheckMeleeHit", nil, "NormalAttack", v.Running, 4)   (L11876, L12195)
+--   heavy : FireServer("CheckMeleeHit", "Ground", "HeavyAttack", nil, 4)     (L4718)
+-- `running` is the client's own v.Running, not a guess. The gate is the
+-- client's own precondition chain; skipGate is for when you want the call
+-- sent anyway. Returns sent, reason.
+-- Why the last swing was refused, for the status line.
+local lastMeleeReason = nil
+local function meleeRefusedReason() return lastMeleeReason end
+local function sendMelee(heavy, skipGate)
+    if not DataEvent then return false, 'no DataEvent' end
+    if not skipGate and not (Toggles.BL_IgnoreAttackGate and Toggles.BL_IgnoreAttackGate.Value) then
+        local ok, why = canAttackNow()
+        lastMeleeReason = why
+        if not ok then return false, why end
+    end
+    lastMeleeReason = nil
+    if heavy then
+        DataEvent:FireServer(BUILD.MeleeAction, BUILD.MeleeStanceGround, BUILD.MeleeHeavyType, nil, BUILD.MeleeTrailing)
+    else
+        local running = clientField('Running', 'boolean')
+        DataEvent:FireServer(BUILD.MeleeAction, nil, BUILD.MeleeType, running == true, BUILD.MeleeTrailing)
+    end
+    return true, nil
+end
+
+-- Mixes heavy attacks into the combo. The client's own heavy branch (L4693)
+-- shares the same preconditions as the normal one, so the gate is the same;
+-- what differs is only which arguments go out. `every` of 0 means never.
+local swingCount = 0
+local function swing()
+    swingCount = swingCount + 1
+    local every = (Options.BL_HeavyEvery and Options.BL_HeavyEvery.Value) or 0
+    local heavy = every > 0 and (swingCount % every == 0)
+    local sent, why = sendMelee(heavy, false)
+    if not sent and heavy then
+        -- a refused heavy should not cost the swing
+        swingCount = swingCount - 1
+    end
+    return sent, why
 end
 
 -- ================================================================
@@ -1489,6 +1796,7 @@ local UtilGrp   = ProgBox:AddTab('Harvest')
 local TargetGrp = ProgBox:AddTab('Target')
 local ParryGrp  = Tab:AddLeftGroupbox('Auto Parry')
 local InfoBox   = Tab:AddLeftTabbox('Information')
+local CharGrp   = InfoBox:AddTab('Character')
 local EspGrp    = InfoBox:AddTab('ESP')
 local VisualGrp = InfoBox:AddTab('Visual')
 local ServerGrp = InfoBox:AddTab('Server')
@@ -1501,6 +1809,7 @@ local RecGrp     = SafeBox:AddTab('Recorder')
 local GateGrp    = Tab:AddRightGroupbox('Risky Features')
 local RiskBox    = Tab:AddRightTabbox('Risky')
 local LocalGrp   = RiskBox:AddTab('Movement')
+local AimGrp     = RiskBox:AddTab('Aim')
 local TpGrp      = RiskBox:AddTab('Teleport')
 local AutoGrp    = QuestGrp
 
@@ -1514,12 +1823,12 @@ State.BloodlinesUI = { Recorder = RecGrp, Reports = DiagGrp }
 --  (quests, farm, harvest, loot, parry) are not gated; the retreat from Auto Safety pauses them when HP is low.
 -- ================================================================
 
-local RISKY_IDS = { 'BL_Speed', 'BL_Fly', 'BL_Noclip', 'BL_NoKillBricks' }
+local RISKY_IDS = { 'BL_Speed', 'BL_Fly', 'BL_Noclip', 'BL_NoKillBricks', 'BL_MultiJump', 'BL_NoCooldowns', 'BL_SilentAim' }
 State.BloodlinesRiskyIds = RISKY_IDS
 
 GateGrp:AddToggle('BL_UnlockRisky', { Text = 'Unlock risky features', Default = false,
     Tooltip = 'Speed, Fly, No Clip, No Kill Bricks and the Teleport tab stay locked until this is on. Off again turns them all off. Never saved with a config.' })
-GateGrp:AddLabel('Locked: Speed, Fly, No Clip, No Kill Bricks, Teleport tab.', true)
+GateGrp:AddLabel('Locked: Speed, Fly, No Clip, No Kill Bricks, Multi Jump, Clear client cooldowns, Aim Point, Teleport tab.', true)
 
 -- ================================================================
 --  SAFETY: BanMe gate, fall damage, instant log
@@ -1547,7 +1856,7 @@ SafeGrp:AddToggle('BL_BlockBan', {
 })
 SafeGrp:AddToggle('BL_NoFall', {
     Text = 'No Fall Damage', Default = true,
-    Tooltip = 'Drops the client-reported TakeDamage and KillMe calls from the fall branch (L7462, L7467).',
+    Tooltip = 'Two layers. The fall damage is worked out on this client, so the scale it multiplies by is set to zero and the height it starts at is pushed out of reach; the namecall hook still drops the TakeDamage and KillMe calls as a backstop.',
     Callback = function(state)
         if state and not installHook() then
             if Toggles.BL_NoFall then Toggles.BL_NoFall:SetValue(false) end
@@ -1556,6 +1865,38 @@ SafeGrp:AddToggle('BL_NoFall', {
         hook.blockFall = state
     end,
 })
+do
+    -- v.Fall_Damage_Begin is the height the client starts counting from and
+    -- v.Fall_Damage_Scale the multiplier it applies (1695 env section). With the
+    -- scale at zero nothing is reported in the first place, which is quieter
+    -- than dropping the call after the client has already decided to send it.
+    local savedBegin, savedScale
+    local function restore()
+        local v = clientState()
+        if v then
+            if savedBegin ~= nil then v[BUILD.FallBeginField] = savedBegin end
+            if savedScale ~= nil then v[BUILD.FallScaleField] = savedScale end
+        end
+        savedBegin, savedScale = nil, nil
+    end
+    connect(RunService.Heartbeat, function()
+        if not Toggles.BL_NoFall.Value then return end
+        local v = clientState()
+        if not v then return end
+        if type(v[BUILD.FallScaleField]) == 'number' then
+            if savedScale == nil then savedScale = v[BUILD.FallScaleField] end
+            v[BUILD.FallScaleField] = 0
+        end
+        if type(v[BUILD.FallBeginField]) == 'number' then
+            if savedBegin == nil then savedBegin = v[BUILD.FallBeginField] end
+            v[BUILD.FallBeginField] = 1e9
+        end
+    end)
+    Toggles.BL_NoFall:OnChanged(function()
+        if not Toggles.BL_NoFall.Value then restore() end
+    end)
+    onCleanup(restore)
+end
 local function banReasonsText()
     local keys = {}
     for key in pairs(hook.reasons) do keys[#keys + 1] = key end
@@ -1815,18 +2156,31 @@ LocalGrp:AddSlider('BL_SpeedValue', {
     Tooltip = 'Capped below ' .. BUILD.WalkSpeedBanThreshold .. ': the client reports BanMe at WalkSpeed >= ' .. BUILD.WalkSpeedBanThreshold .. '.',
 })
 do
-    local saved
+    -- The client writes Humanoid.WalkSpeed = v.OriginSpeed of its own accord
+    -- whenever a stun, a block, an animation or a page change ends (L3942,
+    -- L12702 and others), so setting the Humanoid alone gets undone within a
+    -- second. v.OriginSpeed is what it restores from, so both are written and
+    -- both are put back on the way out. OriginSpeed was 16 in the dump.
+    local saved, savedOrigin
     local function restore()
         local _, hum = getCharacter()
         if hum and saved then hum.WalkSpeed = saved end
-        saved = nil
+        local v = clientState()
+        if v and savedOrigin then v[BUILD.OriginSpeedField] = savedOrigin end
+        saved, savedOrigin = nil, nil
     end
     connect(RunService.Heartbeat, function()
         if not Toggles.BL_Speed.Value then return end
         local _, hum = getCharacter()
         if not hum then return end
         if not saved then saved = hum.WalkSpeed end
-        hum.WalkSpeed = math.min(Options.BL_SpeedValue.Value, MAX_SPEED)
+        local want = math.min(Options.BL_SpeedValue.Value, MAX_SPEED)
+        hum.WalkSpeed = want
+        local v = clientState()
+        if v and type(v[BUILD.OriginSpeedField]) == 'number' then
+            if not savedOrigin then savedOrigin = v[BUILD.OriginSpeedField] end
+            v[BUILD.OriginSpeedField] = want
+        end
     end)
     Toggles.BL_Speed:OnChanged(function()
         if not Toggles.BL_Speed.Value then restore() end
@@ -1913,6 +2267,283 @@ do
     onCleanup(restore)
 end
 
+LocalGrp:AddToggle('BL_MultiJump', { Text = 'Multi Jump', Default = false,
+    Tooltip = 'Keeps the client\'s own double and triple jump available instead of spent. Fields from the 1695 env section: canDoubleJump, hasDoubleJumped, canTripleJump, hasTripleJumped.' })
+do
+    -- The client grants a double and a triple jump and marks them spent. Holding
+    -- the two "can" flags true and the two "has" flags false leaves them unspent,
+    -- which is the same path the game itself uses rather than a new velocity.
+    local touched = false
+    local function restore()
+        local v = clientState()
+        if v and touched then
+            v[BUILD.JumpFields.hasDoubleJumped] = true
+            v[BUILD.JumpFields.hasTripleJumped] = true
+        end
+        touched = false
+    end
+    connect(RunService.Heartbeat, function()
+        if not Toggles.BL_MultiJump.Value then return end
+        local v = clientState()
+        if not v then return end
+        touched = true
+        v[BUILD.JumpFields.canDoubleJump] = true
+        v[BUILD.JumpFields.canTripleJump] = true
+        v[BUILD.JumpFields.hasDoubleJumped] = false
+        v[BUILD.JumpFields.hasTripleJumped] = false
+    end)
+    Toggles.BL_MultiJump:OnChanged(function()
+        if not Toggles.BL_MultiJump.Value then restore() end
+    end)
+    onCleanup(restore)
+end
+
+LocalGrp:AddToggle('BL_NoCooldowns', { Text = 'Clear client cooldowns', Default = false,
+    Tooltip = 'Clears the cooldown flags this client keeps for itself (pickup, drop, grip, dash, keys, rings, accessories, ailments, carry, extraction, debris, chakra feet, commands). The server keeps its own: this only stops your client refusing to ask.' })
+do
+    local snapshot = {}
+    local function restore()
+        local v = clientState()
+        if v then
+            for field, value in pairs(snapshot) do v[field] = value end
+        end
+        snapshot = {}
+    end
+    connect(RunService.Heartbeat, function()
+        if not Toggles.BL_NoCooldowns.Value then return end
+        local v = clientState()
+        if not v then return end
+        for _, field in ipairs(BUILD.CooldownFields) do
+            local current = v[field]
+            if current ~= nil and current ~= false then
+                if snapshot[field] == nil then snapshot[field] = current end
+                v[field] = false
+            end
+        end
+    end)
+    Toggles.BL_NoCooldowns:OnChanged(function()
+        if not Toggles.BL_NoCooldowns.Value then restore() end
+    end)
+    onCleanup(restore)
+end
+
+-- ================================================================
+--  CHARACTER
+--  Everything here is read out of the two tables the client publishes:
+--  _G.Data (235 fields, the player's saved data as this client last read it)
+--  and _G.v (165 fields, the client's live state). Nothing is sent and
+--  nothing is written. A field that is missing simply does not appear.
+-- ================================================================
+
+local CharStatus = CharGrp:AddLabel('No data read yet.', true)
+local CharSkills = CharGrp:AddLabel('', true)
+CharGrp:AddLabel('Read from the game\'s own _G.Data and _G.v. Nothing is sent.', true)
+
+do
+    -- field -> label, in the order they are shown. Names are as the 1695 env
+    -- section spells them; a name the build drops is skipped, not guessed at.
+    local SHOW = {
+        { 'Name', 'Name' }, { 'Bloodline', 'Bloodline' }, { 'Village', 'Village' }, { 'Clan', 'Clan' },
+        { 'Title', 'Title' }, { 'Age', 'Age' }, { 'Ryo', 'Ryo' }, { 'Chakra', 'Chakra' },
+        { 'LifeForce', 'Life Force' }, { 'Reputation', 'Reputation' }, { 'WarPoints', 'War Points' },
+        { 'BloodlineShards', 'Shards' }, { 'BloodlineTokens', 'Tokens' }, { 'Acumen', 'Acumen' },
+        { 'CurrentWeapon', 'Weapon' }, { 'AwakeningLevel', 'Awakening' }, { 'CurrentArea', 'Area' },
+    }
+    local XP = { 'FireXP', 'WaterXP', 'EarthXP', 'WindXP', 'LightningXP', 'WoodXP', 'SealingXP',
+        'GenjutsuXP', 'RinneganXP', 'ChakraXP', 'TitleXP', 'CloneXP' }
+
+    local lastMain, lastSkills = '', ''
+    local function refresh()
+        local data = playerData()
+        if not data then
+            if lastMain ~= 'none' then
+                lastMain = 'none'
+                pcall(function() CharStatus:SetText('_G.Data is not published by this build.') end)
+                pcall(function() CharSkills:SetText('') end)
+            end
+            return
+        end
+        local lines = {}
+        for _, pair in ipairs(SHOW) do
+            local value = data[pair[1]]
+            local t = type(value)
+            if t == 'string' and value ~= '' then
+                lines[#lines + 1] = pair[2] .. ': ' .. value
+            elseif t == 'number' then
+                lines[#lines + 1] = pair[2] .. ': ' .. string.format('%.0f', value)
+            elseif t == 'boolean' then
+                lines[#lines + 1] = pair[2] .. ': ' .. tostring(value)
+            end
+        end
+        local quest = clientField('CurrentQuest')
+        if type(quest) == 'string' and quest ~= '' then lines[#lines + 1] = 'Quest: ' .. quest
+        elseif type(quest) == 'table' and type(quest.Name) == 'string' then lines[#lines + 1] = 'Quest: ' .. quest.Name end
+        local allowed, why = canAttackNow()
+        lines[#lines + 1] = 'Can swing: ' .. (allowed and 'yes' or ('no - ' .. tostring(why)))
+        local main = table.concat(lines, '\n')
+        if main ~= lastMain then
+            lastMain = main
+            pcall(function() CharStatus:SetText(main) end)
+        end
+
+        local parts = {}
+        for _, field in ipairs(XP) do
+            local value = data[field]
+            if type(value) == 'number' and value > 0 then
+                parts[#parts + 1] = string.gsub(field, 'XP$', '') .. ' ' .. string.format('%.0f', value)
+            end
+        end
+        local mastered = data.MasteredJutsus
+        if type(mastered) == 'table' then
+            local count = 0
+            for _ in pairs(mastered) do count = count + 1 end
+            if count > 0 then parts[#parts + 1] = 'mastered ' .. count end
+        end
+        local unlocked = data.UnlockedSkills
+        if type(unlocked) == 'table' then
+            local count = 0
+            for _ in pairs(unlocked) do count = count + 1 end
+            if count > 0 then parts[#parts + 1] = 'skills ' .. count end
+        end
+        local skills = #parts > 0 and table.concat(parts, '  ') or ''
+        if skills ~= lastSkills then
+            lastSkills = skills
+            pcall(function() CharSkills:SetText(skills) end)
+        end
+    end
+
+    local running = true
+    onCleanup(function() running = false end)
+    task.spawn(function()
+        while running do
+            pcall(refresh)
+            task.wait(2)
+        end
+    end)
+end
+
+-- ================================================================
+--  AIM POINT
+--  The client reports where it is pointing: every Heartbeat its mouse point
+--  changes it sends UnreliableRemoteEvent:FireServer("UpdateMousePosition",
+--  Mouse.Hit.p) (ClientGui.LocalScript L16729-16743) and the server keeps the
+--  last one. Nothing extra is sent here: the argument of the call the game is
+--  already making is replaced on the way out.
+--
+--  UNVERIFIED in game: which skills read the stored point, and whether the
+--  server bounds how far it may be from the character. Nothing in the dump
+--  answers either. Watch the hit count in the status line to see whether a
+--  given skill followed the point.
+-- ================================================================
+
+AimGrp:AddToggle('BL_SilentAim', { Text = 'Aim Point', Default = false,
+    Tooltip = 'Replaces the aim point this client reports with a point on the chosen target. Your camera and cursor do not move.' })
+AimGrp:AddDropdown('BL_AimTargets', { Text = 'Aim at', Default = 'Players', Values = { 'Players', 'Combat NPCs', 'Both' } })
+AimGrp:AddDropdown('BL_AimPart', { Text = 'Aim part', Default = 'HumanoidRootPart', Values = { 'HumanoidRootPart', 'Head', 'Torso' },
+    Tooltip = 'Falls back to the root part when the chosen part is missing.' })
+AimGrp:AddSlider('BL_AimFov', { Text = 'Field of view (degrees from the camera centre)', Default = 40, Min = 5, Max = 180, Rounding = 0 })
+AimGrp:AddSlider('BL_AimRange', { Text = 'Range (studs)', Default = 150, Min = 20, Max = 600, Rounding = 0 })
+AimGrp:AddSlider('BL_AimLead', { Text = 'Lead the target (ms of its own velocity)', Default = 0, Min = 0, Max = 400, Rounding = 0,
+    Tooltip = 'Aims where the target is heading instead of where it is. 0 = no lead. Uncalibrated: the right value depends on the skill, and nothing in the dump gives projectile speeds.' })
+AimGrp:AddToggle('BL_AimKnocked', { Text = 'Skip knocked targets', Default = true,
+    Tooltip = 'Reads the target\'s own Settings.Knocked flag.' })
+local AimStatus = AimGrp:AddLabel('Aim: off', true)
+
+do
+    local function aimCandidates()
+        local which = Options.BL_AimTargets.Value
+        local list = {}
+        if which == 'Players' or which == 'Both' then
+            for _, entry in ipairs(collectPlayers()) do list[#list + 1] = entry end
+        end
+        if which == 'Combat NPCs' or which == 'Both' then
+            for _, entry in ipairs(collectTargets('')) do list[#list + 1] = entry end
+        end
+        if Toggles.BL_AimKnocked.Value then
+            local kept = {}
+            for _, entry in ipairs(list) do
+                if flagOf(entry.model, BUILD.SettingsKnocked) ~= true then kept[#kept + 1] = entry end
+            end
+            list = kept
+        end
+        return list
+    end
+
+    -- The point on the target this aims at, with the chosen part and lead.
+    local function aimPoint(entry)
+        local part = entry.root
+        local wanted = Options.BL_AimPart.Value
+        if wanted ~= 'HumanoidRootPart' then
+            local other = entry.model and entry.model:FindFirstChild(wanted)
+            if other and other:IsA('BasePart') then part = other end
+        end
+        local point = part.Position
+        local lead = Options.BL_AimLead.Value / 1000
+        if lead > 0 then
+            local ok, velocity = pcall(function() return part.AssemblyLinearVelocity end)
+            if ok and typeof(velocity) == 'Vector3' then point = point + velocity * lead end
+        end
+        return point, part.Name
+    end
+
+    local shown = ''
+    local function setStatus(text)
+        if text == shown then return end
+        shown = text
+        pcall(function() AimStatus:SetText('Aim: ' .. text) end)
+    end
+
+    connect(RunService.Heartbeat, function()
+        -- Only this feature's own aim is cleared here. features/bloodlines_combat.lua
+        -- drives the same field for jutsu casts, and clearing that would undo it
+        -- a frame after it was set.
+        local function release()
+            if hook.aimOwner == 'bloodlines' then hook.aim, hook.aimOwner = nil, nil end
+        end
+        if not Toggles.BL_SilentAim.Value then
+            release()
+            setStatus('off')
+            return
+        end
+        if not Unreliable then
+            setStatus('no UnreliableRemoteEvent')
+            return
+        end
+        if not hook.installed and not installHook() then
+            release()
+            setStatus('hook unavailable')
+            return
+        end
+        local camera = workspace.CurrentCamera
+        if not camera then
+            release()
+            setStatus('no camera')
+            return
+        end
+        local eye = camera.CFrame.Position
+        local look = camera.CFrame.LookVector
+        local entry, angle, dist = Pure.pickInCone(aimCandidates(), eye.X, eye.Y, eye.Z, look.X, look.Y, look.Z,
+            Options.BL_AimFov.Value, Options.BL_AimRange.Value)
+        if not entry then
+            release()
+            setStatus('no target in cone')
+            return
+        end
+        local point, partName = aimPoint(entry)
+        hook.aim, hook.aimOwner = point, 'bloodlines'
+        setStatus(string.format('%s %s  %.0f studs, %.0f deg, %d sent', entry.name, partName, dist or 0, angle or 0, hook.aimSent))
+    end)
+
+    Toggles.BL_SilentAim:OnChanged(function()
+        if not Toggles.BL_SilentAim.Value and hook.aimOwner == 'bloodlines' then
+            hook.aim, hook.aimOwner = nil, nil
+        end
+    end)
+    onCleanup(function()
+        if hook.aimOwner == 'bloodlines' then hook.aim, hook.aimOwner = nil, nil end
+    end)
+end
+
 -- ================================================================
 --  COMBAT: Auto Attack, Auto Farm (Combat NPCs), Auto Target (players), Auto Grip
 --  Melee call UNVERIFIED in game; timings uncalibrated. One feature moves the character at a time
@@ -1927,6 +2558,10 @@ FarmGrp:AddInput('BL_PriorityNames', { Default = '', Text = 'My quest targets (k
 FarmGrp:AddToggle('BL_PriorityOnly', { Text = 'Skip every other mob when none of mine is loaded', Default = true,
     Tooltip = 'Only used when "My quest targets" is not empty. Off = fall back to the nearest Combat NPC.' })
 FarmGrp:AddSlider('BL_AttackInterval', { Text = 'Attack / Reposition Interval (s) - uncalibrated', Default = 0.4, Min = 0.1, Max = 2, Rounding = 2 })
+FarmGrp:AddSlider('BL_HeavyEvery', { Text = 'Heavy attack every N swings (0 = never)', Default = 5, Min = 0, Max = 10, Rounding = 0,
+    Tooltip = 'A heavy swing is the same call with "Ground" and "HeavyAttack" instead of "NormalAttack" (client L4718). 0 keeps every swing normal.' })
+FarmGrp:AddToggle('BL_IgnoreAttackGate', { Text = 'Ignore the client attack gate', Default = false,
+    Tooltip = 'Off (recommended): a swing is only sent when the game itself would allow one - no skill running, no melee or heavy cooldown, not stunned, blocking, gripping, knocked, dashing or occupied. On: send regardless.' })
 FarmGrp:AddSlider('BL_StandDistance', { Text = 'Stand Distance (studs) - uncalibrated', Default = 5, Min = 2, Max = 15, Rounding = 1 })
 FarmGrp:AddSlider('BL_StandHeight', { Text = 'Stand Height Offset', Default = 0, Min = -5, Max = 10, Rounding = 1 })
 FarmGrp:AddDropdown('BL_StandMode', { Text = 'Stand Position', Default = 'Hover', Values = { 'Behind', 'Front', 'Left', 'Right', 'Orbit', 'Hover' },
@@ -2177,7 +2812,8 @@ do
             state.pickedAt = now
         end
         state.target = target
-        rt.status.farm = target and string.format('%s (%d / %d HP)', target.name, math.floor(target.hum.Health), math.floor(target.hum.MaxHealth))
+        rt.status.farm = target and string.format('%s (%d / %d HP)%s', target.name, math.floor(target.hum.Health), math.floor(target.hum.MaxHealth),
+            meleeRefusedReason() and ('  [held: ' .. meleeRefusedReason() .. ']') or '')
             or state.skipMsg or 'no target loaded'
         state.skipMsg = nil
         if not target then
@@ -2196,7 +2832,7 @@ do
             end
             local ready = swingAllowed() and not (Toggles.BL_IdleHigh.Value and targetAirborne(target))
             if ready and Toggles.BL_IdleHigh.Value then state.strikeUntil = now + 0.3 end   -- drop onto it for this swing, then back up
-            if ready and inSwingReach(tp) then sendMelee() end
+            if ready and inSwingReach(tp) then swing() end
             return interval, true
         end
         state.following = false
@@ -2205,7 +2841,7 @@ do
         local sx, sy, sz = standGoal(state.orbit, tp, look, origin)
         local dest = Vector3.new(sx, sy, sz)
         if not travelTo(owner, CFrame.new(dest, Vector3.new(tp.X, dest.Y, tp.Z))) then return interval end
-        if swingAllowed() and inSwingReach(tp) then sendMelee() end
+        if swingAllowed() and inSwingReach(tp) then swing() end
         return interval
     end
 
@@ -2356,7 +2992,7 @@ do
         end
         task.spawn(function()
             while attackRun == mine and Toggles.BL_AutoAttack.Value do
-                if getCharacter() and swingAllowed() then sendMelee() end
+                if getCharacter() and swingAllowed() then swing() end
                 task.wait(Options.BL_AttackInterval.Value)
             end
         end)
@@ -2607,8 +3243,22 @@ do
     end
 
     -- Extends the hold if a block is already up, otherwise raises one.
+    -- In PlaceVersion 1695 there is nothing to raise one with: the "Block"
+    -- action is in none of the 1381 dumped scripts, only EndBlock survives.
+    -- Until a live recording names the real start call this reports instead of
+    -- sending a call that the server will not answer.
+    local blockStartWarned = false
     local function requestBlock(duration)
         parry.holdUntil = math.max(parry.holdUntil, os.clock() + duration)
+        if not BUILD.BlockStartKnown then
+            parry.stats.refused = parry.stats.refused + 1
+            if not blockStartWarned then
+                blockStartWarned = true
+                logParry('block start unavailable on PlaceVersion ' .. tostring(game.PlaceVersion) .. ': no "Block" call in the dump')
+                Library:Notify('Bloodlines: Auto Parry detects the attack but cannot raise a block on this build - the game no longer has a Block call the client can make. Record one with the Recorder tab while you hold block and the name goes back in.', 10)
+            end
+            return
+        end
         if parry.blocking or not DataFunction or not getCharacter() or os.clock() < parry.noBlockUntil then return end
         parry.blocking = true
         task.spawn(function()
@@ -3708,7 +4358,7 @@ do
     end })
 end
 
-local BUILD_ID = 'bl-2026-12-06-j'   -- shown in the ESP tab and the console, so a screenshot tells which upload is running
+local BUILD_ID = 'bl-2026-12-28-pv1695'   -- shown in the ESP tab and the console, so a screenshot tells which upload is running
 pcall(function() EspGrp:AddLabel('Build ' .. BUILD_ID) end)
 print('[Bloodlines] build ' .. BUILD_ID)
 local ESP_ALWAYS = { 'BL_EspPlayers', 'BL_EspSmart', 'BL_EspClan', 'BL_EspVillage', 'BL_EspChakraBar', 'BL_EspBlood', 'BL_EspBloodline' }
@@ -4079,20 +4729,27 @@ end
 -- Builds a function that triggers whatever the object offers: ClickDetector, ProximityPrompt, or the PickUp
 -- remote when it carries ID and Active values. Returns nil, 'nothing to activate' when none exists.
 local function makeActivator(inst)
-    local click, prompt, idValue
+    -- In 1695 a harvest item carries its own Script named PickUp next to a
+    -- ClickDetector named ItemDetector; the DataEvent "PickUp" action this used
+    -- to call is gone from every script in the dump. So the click is the pickup,
+    -- and the named detector is preferred over any other one on the model.
+    local click, named, prompt, idValue, script
     local function inspect(node)
-        if node:IsA('ClickDetector') then click = click or node
+        if node:IsA('ClickDetector') then
+            click = click or node
+            if node.Name == BUILD.ItemDetectorName then named = named or node end
         elseif node:IsA('ProximityPrompt') then prompt = prompt or node
+        elseif node.Name == BUILD.ItemPickupScript and node:IsA('BaseScript') then script = script or node
         elseif node.Name == BUILD.LootIdName and node:IsA('ValueBase') then idValue = idValue or node end
     end
     inspect(inst)
     for _, node in ipairs(inst:GetDescendants()) do inspect(node) end
-    if not (click or prompt or idValue) then return nil, 'nothing to activate' end
+    click = named or click
+    if not (click or prompt) then return nil, 'nothing to activate' end
     return function()
         if click and type(fireclickdetector) == 'function' then fireclickdetector(click) end
         if prompt and type(fireproximityprompt) == 'function' then fireproximityprompt(prompt) end
-        if idValue and DataEvent then DataEvent:FireServer(BUILD.PickUpAction, idValue.Value, BUILD.PickUpArg) end
-    end, (click and 'click ' or '') .. (prompt and 'prompt ' or '') .. (idValue and 'pickup-remote' or '')
+    end, (named and 'ItemDetector ' or (click and 'click ' or '')) .. (prompt and 'prompt ' or '') .. (script and 'PickUp script' or '')
 end
 
 -- Snapshot of an item's pickup-relevant state; `holder` is the object, `part` a BasePart of it.
@@ -4515,6 +5172,30 @@ local function parseFruits(result)
     return out
 end
 
+-- The instances the game itself is holding. v.myFruits and v.myTrinkets are
+-- the lists its own harvest code keeps (1695 env section: 18 fruits, 3
+-- trinkets), so what is nearby can be read without asking the server.
+local function clientHeldItems()
+    local v = clientState()
+    if not v then return {} end
+    local out = {}
+    for _, field in ipairs({ BUILD.ClientFruits, BUILD.ClientTrinkets }) do
+        local list = v[field]
+        if type(list) == 'table' then
+            for _, inst in ipairs(list) do
+                if typeof(inst) == 'Instance' and inst.Parent then
+                    local part = adorneeOf(inst)
+                    if part then
+                        local pos = part.Position
+                        out[#out + 1] = { inst = inst, part = part, x = pos.X, y = pos.Y, z = pos.Z, source = field }
+                    end
+                end
+            end
+        end
+    end
+    return out
+end
+
 local function fruitPass(state)
     if not DataFunction then return end
     local ok, result = pcall(function() return DataFunction:InvokeServer(BUILD.FruitsFunction) end)
@@ -4540,7 +5221,21 @@ local function fruitPass(state)
         local have = {}
         for _, fruit in ipairs(scanned) do have[fruit.inst] = true end
         for _, fruit in ipairs(list) do
-            if fruit.inst and not have[fruit.inst] then scanned[#scanned + 1] = fruit end
+            if fruit.inst and not have[fruit.inst] then scanned[#scanned + 1] = fruit; have[fruit.inst] = true end
+        end
+        -- Anything the game is already tracking and the name scan missed.
+        local held = clientHeldItems()
+        local addedFromClient = 0
+        for _, item in ipairs(held) do
+            if not have[item.inst] then
+                scanned[#scanned + 1] = item
+                have[item.inst] = true
+                addedFromClient = addedFromClient + 1
+            end
+        end
+        if addedFromClient ~= state.fromClient then
+            state.fromClient = addedFromClient
+            logCollect('fruits: ' .. addedFromClient .. ' more from the game\'s own myFruits / myTrinkets lists')
         end
         list = scanned
     end
