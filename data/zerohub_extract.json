@@ -1,0 +1,3390 @@
+{
+ "source": "Zero Hub workspace folder, supplied by the user 2026-12-28",
+ "note": "Data only. Coordinates and tables lifted out of the files; nothing here is executable.",
+ "npc_spots": {
+  "Crabuto": [
+   201.5,
+   -278,
+   246.4
+  ],
+  "Hyuga Elder": [
+   -703.7,
+   238.5,
+   -694.8
+  ],
+  "The Pale Pathfinder": [
+   -3367,
+   252.7,
+   -2810
+  ],
+  "Arkoromo Shadow": [
+   1808.8,
+   -30.5,
+   491.9
+  ],
+  "Training Instructor": [
+   -272.5,
+   -66.1,
+   817.5
+  ],
+  "Rain Sensei": [
+   -2474.1,
+   -87.5,
+   309.5
+  ],
+  "Shukaku2": [
+   5916.8,
+   -142.1,
+   699.9
+  ],
+  "Rogue Chef": [
+   -2471.9,
+   -188.8,
+   -1645.7
+  ],
+  "Uzumaki Heirloom": [
+   -639.3,
+   -169.2,
+   351.9
+  ],
+  "The True Sharkman": [
+   -1178.4,
+   -301,
+   634.7
+  ],
+  "The Mysterious Man": [
+   -756.5,
+   189.3,
+   -786.1
+  ],
+  "Rogue Food Merchant": [
+   -2468.3,
+   -188.7,
+   -1436.4
+  ],
+  "Rogue Medic": [
+   -2443.7,
+   -188.8,
+   -1645.7
+  ],
+  "Isobu": [
+   -3456,
+   -372.2,
+   -788.5
+  ],
+  "Ice Mirror": [
+   -2474.9,
+   163,
+   -3073.1
+  ],
+  "Rasa": [
+   2207.2,
+   -123.6,
+   904.4
+  ],
+  "Chef": [
+   2079.9,
+   -108.3,
+   1026.6
+  ],
+  "Sami": [
+   1842,
+   -87.6,
+   1348.3
+  ],
+  "The Judicious Jailor": [
+   542,
+   -48.6,
+   -347.6
+  ],
+  "Choji": [
+   554,
+   -48.6,
+   -297.3
+  ],
+  "Chieftess Kushina Lanadelreyy, Durana's Protector": [
+   2077.4,
+   -9.6,
+   1225.1
+  ],
+  "The Spinebreaker": [
+   -703,
+   -246,
+   -214.3
+  ],
+  "Eldest Elder": [
+   -671.5,
+   -101.4,
+   -669.4
+  ],
+  "The Stranded Sharkman": [
+   -93.4,
+   -38.8,
+   -234.2
+  ],
+  "Ringo": [
+   2836,
+   132.5,
+   -11240.3
+  ],
+  "Matatabi": [
+   308.2,
+   -122.5,
+   -2710
+  ],
+  "OutKeeper": [
+   -3850.1,
+   68.4,
+   -2712.9
+  ],
+  "Food Merchant": [
+   1887.4,
+   -36.3,
+   1312.9
+  ],
+  "Haku Boss": [
+   -3827.5,
+   -228,
+   -9704
+  ],
+  "Combat Instructor": [
+   -243.5,
+   -66.1,
+   817.5
+  ],
+  "Third Kazekage": [
+   4019.2,
+   -128,
+   -154.2
+  ],
+  "Merchant": [
+   1956.6,
+   -35.3,
+   1290
+  ],
+  "The Nonchalant Ninja": [
+   -4664.9,
+   323,
+   -3120.7
+  ],
+  "Sword Of Mello": [
+   -49,
+   142.6,
+   -2399
+  ],
+  "Mizuli": [
+   -2383.9,
+   -87.6,
+   547.3
+  ],
+  "Rooted Man": [
+   -4762.1,
+   343.4,
+   -2931.4
+  ],
+  "Ino": [
+   -320,
+   91,
+   -475.5
+  ],
+  "The Blacksmith": [
+   -26.4,
+   210.7,
+   -2495.5
+  ],
+  "Avalanche": [
+   -2652.9,
+   -4.4,
+   -2595.2
+  ],
+  "Kurenai": [
+   34.9,
+   -42,
+   -130.2
+  ],
+  "The Poorly Traveller": [
+   -158.1,
+   85.8,
+   -808
+  ],
+  "Sauna Accountant": [
+   -4019.5,
+   72.4,
+   -2776.6
+  ],
+  "Temari sims, Former Akatsuki Leader": [
+   -2608.7,
+   -188.7,
+   -1427.2
+  ],
+  "The Useless Kunoichi": [
+   -580.8,
+   -216,
+   336
+  ],
+  "Bob": [
+   119.7,
+   -15.4,
+   -1308.5
+  ],
+  "The Jobless Farmer": [
+   1804.4,
+   -125.3,
+   1113
+  ],
+  "The Summoner": [
+   -549.4,
+   -223.7,
+   -689.6
+  ],
+  "The Exiled Kunoichi": [
+   -358.5,
+   32.3,
+   -1669
+  ],
+  "Danzo": [
+   3847.3,
+   51.5,
+   -11098.5
+  ],
+  "The Stunning Stylist": [
+   103.4,
+   -45.2,
+   -902.5
+  ],
+  "InnKeeper": [
+   -2463.3,
+   -141.3,
+   -1425.2
+  ],
+  "Snow Sensei": [
+   -3213.7,
+   -41.3,
+   -5037.4
+  ],
+  "The 3rd Zetsu": [
+   2601.6,
+   -82.3,
+   -768.4
+  ],
+  "Aki": [
+   1883.7,
+   -36.3,
+   1265.5
+  ],
+  "Chino": [
+   -3722.3,
+   84.2,
+   -3834
+  ],
+  "Ay": [
+   2898.8,
+   197.2,
+   -714.1
+  ],
+  "Julian Hawkemdownboi, Rain's Protector": [
+   -2531.9,
+   -85.3,
+   354.4
+  ],
+  "The Fashioneer": [
+   2213.6,
+   4.5,
+   1048
+  ],
+  "Meditating Monk": [
+   152.1,
+   -68.7,
+   -1618.3
+  ],
+  "Tairock": [
+   -121,
+   -207,
+   -1071.4
+  ],
+  "The Iron Spirit": [
+   8801,
+   -305.5,
+   -79.8
+  ],
+  "Beast Tamer": [
+   644.5,
+   -78.5,
+   -329.5
+  ],
+  "Might Guy": [
+   -4586.7,
+   376,
+   -4543
+  ],
+  "Durana Kage": [
+   2077.4,
+   -9.6,
+   1225.1
+  ],
+  "The Bitter Brewer": [
+   -3353.5,
+   251.8,
+   -2808.5
+  ],
+  "Sorythia Sensei": [
+   -1.6,
+   2,
+   -394
+  ],
+  "Chakra Knight": [
+   2659.5,
+   -118.7,
+   -1057.8
+  ],
+  "Chief Xavier Td, Rain's Protector": [
+   -2531.9,
+   -85.3,
+   354.4
+  ],
+  "The Deprived Damsel": [
+   -893.8,
+   -41,
+   381.4
+  ],
+  "The Frozen Specialist": [
+   -2482.2,
+   157.7,
+   -3073.4
+  ],
+  "The Scarlet Slowcoach": [
+   217.1,
+   -45.1,
+   -809.8
+  ],
+  "Medic": [
+   1968.1,
+   -121.5,
+   1002.8
+  ],
+  "The Bedouin": [
+   1475.1,
+   -125.3,
+   119
+  ],
+  "The 2nd Zetsu": [
+   -2113.2,
+   -170,
+   -1381.8
+  ],
+  "Hyuga Boss": [
+   -674.9,
+   -359,
+   -773
+  ],
+  "Bugs Specialist": [
+   -121.4,
+   210.9,
+   -2115.2
+  ],
+  "The Whispering Defector": [
+   -4689.8,
+   323,
+   -3138
+  ],
+  "The Waning Kimono": [
+   3781.8,
+   170.3,
+   -11094.6
+  ],
+  "Gai Redhood, Rain's Protector": [
+   -2531.9,
+   -85.3,
+   354.4
+  ],
+  "Snow Gate Guard": [
+   -2570.1,
+   -93.7,
+   -2337.8
+  ],
+  "Rain Kage": [
+   -2531.9,
+   -85.3,
+   354.4
+  ],
+  "Mei, Sorythia's Protector": [
+   7.5,
+   4.2,
+   -395
+  ],
+  "Cratos": [
+   -624.8,
+   -218.1,
+   889
+  ],
+  "The Reanimated Reaver": [
+   2646.5,
+   2.8,
+   -10547.3
+  ],
+  "Undead Cook": [
+   35.7,
+   -41.9,
+   -249.8
+  ],
+  "Durana Sensei": [
+   2079.7,
+   -11.8,
+   1172.5
+  ],
+  "The Wise Tree": [
+   -3124.4,
+   213.6,
+   -3471.5
+  ],
+  "Rogue Accountant": [
+   -2439,
+   -184.7,
+   -1515.2
+  ],
+  "The Frosty Facilitator": [
+   -3537.8,
+   -14.9,
+   -3643.1
+  ],
+  "Temari sims": [
+   -2608.7,
+   -188.7,
+   -1427.2
+  ],
+  "The Frosted Barbarian": [
+   -600.6,
+   -128,
+   -92.6
+  ],
+  "The Tempest Tutor": [
+   -634,
+   -120.5,
+   -1155
+  ],
+  "Snow Kage": [
+   -3229.1,
+   -39.1,
+   -5029
+  ],
+  "Sai, Guardian of Durana": [
+   2077.4,
+   -9.6,
+   1225.1
+  ],
+  "Chief Ian Trapp, Former Kage": [
+   -3229.1,
+   -39.1,
+   -5029
+  ],
+  "Arkoromo": [
+   8801.5,
+   -308.6,
+   -5.3
+  ],
+  "The Precocious Portalhopper": [
+   -1531.7,
+   30.2,
+   -1752.4
+  ],
+  "Silent Lotus": [
+   -4689.7,
+   323,
+   -3172.8
+  ],
+  "The Banker": [
+   1880,
+   -123.6,
+   924.3
+  ],
+  "Lady Chef": [
+   -323.5,
+   107.6,
+   203
+  ],
+  "The Sacrificial Seer": [
+   -3944,
+   27.9,
+   -3169.4
+  ],
+  "The Lavasmith": [
+   3728.7,
+   139.4,
+   -11304.3
+  ],
+  "Rogue Mello Guard": [
+   -2123.6,
+   -32,
+   -2191.3
+  ],
+  "The Skills Specialist": [
+   329.3,
+   130.8,
+   -1966.6
+  ],
+  "The Stray Shepherd": [
+   -4088.2,
+   247.6,
+   -2703.3
+  ],
+  "Gamastuck": [
+   -360.7,
+   -210.7,
+   -838.5
+  ],
+  "Frosty Cratos": [
+   -624.8,
+   -218.1,
+   889
+  ],
+  "The 4th Zetsu": [
+   -2423.8,
+   -173.4,
+   485.2
+  ],
+  "Basalt Prisoner": [
+   -815.1,
+   -126.3,
+   -501.2
+  ],
+  "Lavaroldy": [
+   -143.4,
+   -115.6,
+   209.6
+  ],
+  "The Ramen Ronin": [
+   -3373.7,
+   252.5,
+   -2836.2
+  ],
+  "Sauna Keeper": [
+   -3999,
+   53.9,
+   -2767.1
+  ],
+  "Sorythia Kage": [
+   7.5,
+   4.2,
+   -395
+  ],
+  "Wooden Golem": [
+   -4679.5,
+   364.2,
+   -2935.5
+  ],
+  "Rock Out": [
+   7.5,
+   4.2,
+   -395
+  ],
+  "Stone Tablet": [
+   93.9,
+   -83.3,
+   -517.6
+  ],
+  "The Earthly Explorer": [
+   1152.1,
+   -124.1,
+   322.8
+  ],
+  "The Slithering Sannin": [
+   87,
+   -246,
+   352.7
+  ],
+  "The Dazzling Dyer": [
+   103.5,
+   -45.2,
+   -761.6
+  ],
+  "The Cunning Collector": [
+   -630.6,
+   -173.8,
+   -427.6
+  ],
+  "Gaara": [
+   5886.7,
+   -172.2,
+   699
+  ],
+  "The Swordsman": [
+   -273.5,
+   -219,
+   856.5
+  ],
+  "Keytora": [
+   -523.8,
+   -222.8,
+   -777.4
+  ],
+  "Arena Totem": [
+   1585.4,
+   -275.8,
+   281.4
+  ],
+  "Chakra Man": [
+   468.4,
+   27.4,
+   -314.7
+  ],
+  "The Redsmith": [
+   -29.2,
+   101.5,
+   -2152.1
+  ],
+  "Rock Out, Guardian of Sorythia": [
+   7.5,
+   4.2,
+   -395
+  ],
+  "The Barbarian": [
+   -600.6,
+   -128,
+   -92.6
+  ],
+  "The Notorious Negotiator": [
+   715.9,
+   53.4,
+   -348.5
+  ],
+  "Lightning Tablet": [
+   1151.6,
+   -174.8,
+   434
+  ],
+  "Rinnekyou": [
+   2659.5,
+   187.9,
+   -9889.6
+  ],
+  "Temari sims, The Feared One": [
+   -2608.7,
+   -188.7,
+   -1427.2
+  ],
+  "Chief Ian Trapp, Snow's Protector": [
+   -3229.1,
+   -39.1,
+   -5029
+  ],
+  "Rogue Merchant": [
+   -2442.8,
+   -188.8,
+   -1436.6
+  ],
+  "Akatsuki Leader": [
+   -2608.7,
+   -188.7,
+   -1427.2
+  ],
+  "The 1st Zetsu": [
+   621.9,
+   32.4,
+   -1504.6
+  ],
+  "Frostrock": [
+   -121,
+   -207,
+   -1071.4
+  ]
+ },
+ "fruit_trees": [
+  [
+   -1665,
+   98,
+   -1520
+  ],
+  [
+   -1362,
+   45,
+   -1836
+  ],
+  [
+   -1752,
+   94,
+   -1929
+  ],
+  [
+   -1544,
+   45,
+   -1911
+  ],
+  [
+   -1232,
+   118,
+   -1780
+  ],
+  [
+   -1159,
+   89,
+   -2005
+  ],
+  [
+   -2081,
+   -141,
+   -1673
+  ],
+  [
+   -839,
+   -121,
+   82
+  ],
+  [
+   -1953,
+   -145,
+   -1396
+  ],
+  [
+   -1351,
+   44,
+   -2081
+  ],
+  [
+   -490,
+   -100,
+   43
+  ],
+  [
+   -638,
+   17,
+   66
+  ],
+  [
+   -896,
+   342,
+   -2126
+  ],
+  [
+   -2064,
+   134,
+   -2319
+  ],
+  [
+   -1435,
+   125,
+   -2319
+  ],
+  [
+   -2476,
+   -126,
+   -2344
+  ],
+  [
+   -1894,
+   125,
+   -2431
+  ],
+  [
+   -674,
+   152,
+   -1567
+  ],
+  [
+   -744,
+   278,
+   -726
+  ],
+  [
+   -1286,
+   125,
+   -2492
+  ],
+  [
+   -677,
+   342,
+   -2104
+  ],
+  [
+   -690,
+   58,
+   -1996
+  ],
+  [
+   125,
+   7,
+   9
+  ],
+  [
+   -63,
+   48,
+   1
+  ],
+  [
+   -808,
+   85,
+   292
+  ],
+  [
+   -684,
+   -129,
+   769
+  ],
+  [
+   -794,
+   147,
+   266
+  ],
+  [
+   -628,
+   40,
+   213
+  ],
+  [
+   -607,
+   75,
+   336
+  ],
+  [
+   369,
+   -75,
+   668
+  ],
+  [
+   -616,
+   12,
+   219
+  ],
+  [
+   -619,
+   17,
+   361
+  ],
+  [
+   -402,
+   -79,
+   588
+  ],
+  [
+   -308,
+   19,
+   12
+  ],
+  [
+   -708,
+   -187,
+   756
+  ],
+  [
+   -513,
+   -200,
+   731
+  ],
+  [
+   -277,
+   22,
+   -184
+  ],
+  [
+   -388,
+   -205,
+   792
+  ],
+  [
+   -528,
+   -116,
+   -281
+  ],
+  [
+   -192,
+   -32,
+   870
+  ],
+  [
+   -157,
+   55,
+   -136
+  ],
+  [
+   -166,
+   48,
+   3
+  ],
+  [
+   -314,
+   48,
+   -378
+  ],
+  [
+   -320,
+   65,
+   -425
+  ],
+  [
+   -139,
+   118,
+   -451
+  ],
+  [
+   -117,
+   -10,
+   -281
+  ],
+  [
+   -105,
+   -18,
+   -221
+  ],
+  [
+   -56,
+   -192,
+   382
+  ],
+  [
+   -142,
+   -158,
+   592
+  ],
+  [
+   -78,
+   -11,
+   -413
+  ],
+  [
+   -71,
+   12,
+   16
+  ],
+  [
+   -59,
+   -199,
+   925
+  ],
+  [
+   -42,
+   -33,
+   -283
+  ],
+  [
+   -570,
+   101,
+   -592
+  ],
+  [
+   -14,
+   120,
+   -581
+  ],
+  [
+   96,
+   -23,
+   -377
+  ],
+  [
+   47,
+   -32,
+   -203
+  ],
+  [
+   100,
+   32,
+   225
+  ],
+  [
+   168,
+   109,
+   -560
+  ],
+  [
+   126,
+   -24,
+   -177
+  ],
+  [
+   165,
+   44,
+   -148
+  ],
+  [
+   -89,
+   -118,
+   -694
+  ],
+  [
+   -627,
+   -93,
+   -720
+  ],
+  [
+   -222,
+   90,
+   -717
+  ],
+  [
+   238,
+   92,
+   -234
+  ],
+  [
+   208,
+   74,
+   -74
+  ],
+  [
+   241,
+   -192,
+   1003
+  ],
+  [
+   351,
+   -157,
+   703
+  ],
+  [
+   28,
+   121,
+   -888
+  ],
+  [
+   -532,
+   141,
+   -945
+  ],
+  [
+   382,
+   -206,
+   928
+  ],
+  [
+   -520,
+   196,
+   -968
+  ],
+  [
+   -651,
+   78,
+   92
+  ],
+  [
+   1761,
+   -115,
+   154
+  ],
+  [
+   1559,
+   -117,
+   6
+  ],
+  [
+   -36,
+   172,
+   -593
+  ],
+  [
+   160,
+   146,
+   -544
+  ],
+  [
+   -572,
+   57,
+   -1364
+  ],
+  [
+   -394,
+   -176,
+   804
+  ],
+  [
+   -1555,
+   94,
+   -1891
+  ],
+  [
+   -303,
+   57,
+   -1791
+  ],
+  [
+   -74,
+   59,
+   -1571
+  ],
+  [
+   -1731,
+   142,
+   -1918
+  ],
+  [
+   328,
+   149,
+   -1732
+  ],
+  [
+   100,
+   342,
+   -1931
+  ],
+  [
+   -120,
+   64,
+   -1351
+  ],
+  [
+   -427,
+   158,
+   -2227
+  ],
+  [
+   -476,
+   -39,
+   17
+  ],
+  [
+   -334,
+   81,
+   -1
+  ],
+  [
+   -469,
+   301,
+   -2138
+  ],
+  [
+   399,
+   102,
+   -2077
+  ],
+  [
+   95,
+   58,
+   236
+  ],
+  [
+   -120,
+   216,
+   -2037
+  ],
+  [
+   347,
+   105,
+   -1723
+  ],
+  [
+   82,
+   260,
+   -1896
+  ],
+  [
+   -306,
+   187,
+   -456
+  ],
+  [
+   159,
+   73,
+   -136
+  ],
+  [
+   418,
+   89,
+   -2066
+  ],
+  [
+   452,
+   57,
+   -1521
+  ],
+  [
+   -2050,
+   196,
+   -2344
+  ],
+  [
+   -2093,
+   -89,
+   -1651
+  ],
+  [
+   -2214,
+   -11,
+   -3144
+  ],
+  [
+   250,
+   121,
+   -227
+  ],
+  [
+   12,
+   158,
+   -896
+  ],
+  [
+   -2475,
+   -105,
+   -2536
+  ],
+  [
+   85,
+   3,
+   -383
+  ],
+  [
+   -108,
+   120,
+   -1375
+  ],
+  [
+   -2052,
+   -11,
+   -3264
+  ],
+  [
+   -2928,
+   65,
+   -3118
+  ],
+  [
+   -591,
+   101,
+   -1373
+  ],
+  [
+   -403,
+   -109,
+   588
+  ],
+  [
+   214,
+   103,
+   -86
+  ],
+  [
+   230,
+   -144,
+   1023
+  ],
+  [
+   462,
+   101,
+   -1539
+  ],
+  [
+   -693,
+   235,
+   -1532
+  ],
+  [
+   -1676,
+   146,
+   -1500
+  ],
+  [
+   -51,
+   -162,
+   909
+  ],
+  [
+   -313,
+   101,
+   -1772
+  ],
+  [
+   572,
+   71,
+   -1734
+  ],
+  [
+   388,
+   -180,
+   917
+  ],
+  [
+   -106,
+   251,
+   -2029
+  ],
+  [
+   -700,
+   103,
+   -1976
+  ],
+  [
+   -528,
+   -164,
+   723
+  ],
+  [
+   -1382,
+   94,
+   -1847
+  ],
+  [
+   -137,
+   -131,
+   580
+  ],
+  [
+   -668,
+   386,
+   -2123
+  ],
+  [
+   -1341,
+   90,
+   -2101
+  ],
+  [
+   -214,
+   127,
+   -733
+  ],
+  [
+   -764,
+   331,
+   -737
+  ],
+  [
+   600,
+   138,
+   -1719
+  ],
+  [
+   135,
+   53,
+   -11
+  ],
+  [
+   -1914,
+   172,
+   -2441
+  ],
+  [
+   -147,
+   101,
+   -155
+  ],
+  [
+   -292,
+   58,
+   -192
+  ],
+  [
+   -95,
+   8,
+   -215
+  ],
+  [
+   -593,
+   155,
+   -604
+  ],
+  [
+   -1221,
+   166,
+   -1801
+  ],
+  [
+   -127,
+   170,
+   -473
+  ],
+  [
+   -309,
+   73,
+   -389
+  ],
+  [
+   -1434,
+   172,
+   -2305
+  ],
+  [
+   -94,
+   107,
+   -1581
+  ],
+  [
+   -447,
+   204,
+   -2238
+  ],
+  [
+   -494,
+   361,
+   -2151
+  ],
+  [
+   -3433,
+   242,
+   -2953
+  ],
+  [
+   -3804,
+   228,
+   -2824
+  ],
+  [
+   -3827,
+   230,
+   -3227
+  ],
+  [
+   -3598,
+   64,
+   -3083
+  ],
+  [
+   -3658,
+   -23,
+   -3425
+  ],
+  [
+   2627,
+   -25,
+   -780
+  ],
+  [
+   2745,
+   -106,
+   -694
+  ],
+  [
+   3003,
+   -106,
+   -1013
+  ],
+  [
+   3091,
+   -89,
+   -635
+  ],
+  [
+   2938,
+   -53,
+   -729
+  ],
+  [
+   -828,
+   -93,
+   88
+  ],
+  [
+   -520,
+   -80,
+   -296
+  ],
+  [
+   -89,
+   -167,
+   -694
+  ],
+  [
+   -151,
+   81,
+   10
+  ],
+  [
+   -36,
+   -143,
+   392
+  ],
+  [
+   -520,
+   -127,
+   43
+  ],
+  [
+   -179,
+   29,
+   845
+  ],
+  [
+   -1266,
+   172,
+   -2481
+  ],
+  [
+   -2231,
+   29,
+   -3152
+  ],
+  [
+   -1934,
+   -99,
+   -1386
+  ],
+  [
+   -906,
+   386,
+   -2108
+  ],
+  [
+   -1139,
+   136,
+   -1995
+  ],
+  [
+   -4265,
+   319,
+   -4409
+  ],
+  [
+   -4642,
+   472,
+   -4379
+  ],
+  [
+   -4078,
+   265,
+   -4390
+  ],
+  [
+   -428,
+   38,
+   637
+  ],
+  [
+   -3632,
+   167,
+   -4769
+  ],
+  [
+   -3768,
+   213,
+   -4733
+  ],
+  [
+   -4381,
+   355,
+   -4682
+  ],
+  [
+   -4580,
+   463,
+   -4681
+  ],
+  [
+   -3637,
+   63,
+   -3104
+  ],
+  [
+   2753,
+   -70,
+   -710
+  ]
+ ],
+ "shop_spots": {
+  "Onyx Asumai": [
+   [
+    -328,
+    -222,
+    854
+   ],
+   [
+    -2249,
+    -170,
+    581
+   ],
+   [
+    3665,
+    170,
+    -11264
+   ]
+  ],
+  "Metallic Bow": [
+   [
+    3795,
+    141,
+    -11310
+   ]
+  ],
+  "Snow Kage": [
+   [
+    -3228,
+    -42,
+    -5008
+   ]
+  ],
+  "Red Anbu Mask": [
+   [
+    -2499,
+    -39,
+    356
+   ],
+   [
+    43,
+    1,
+    -461
+   ],
+   [
+    -2957,
+    42,
+    -5066
+   ],
+   [
+    2101,
+    -53,
+    1197
+   ]
+  ],
+  "Spider Gunbai": [
+   [
+    -2437,
+    -112,
+    -1568
+   ]
+  ],
+  "Onyx Zabunagi": [
+   [
+    -98,
+    -181,
+    -700
+   ]
+  ],
+  "Gunbai": [
+   [
+    -2614,
+    -188,
+    -1427
+   ]
+  ],
+  "Thunder Cloak": [
+   [
+    39,
+    102,
+    -2382
+   ]
+  ],
+  "Durana Kage": [
+   [
+    2074,
+    -12,
+    1208
+   ]
+  ],
+  "Senju Armor": [
+   [
+    39,
+    102,
+    -2407
+   ]
+  ],
+  "Martial Artist": [
+   [
+    -683,
+    -106,
+    -626
+   ]
+  ],
+  "Biyo Armor": [
+   [
+    -722,
+    -174,
+    -435
+   ]
+  ],
+  "Wanderer's Outfit": [
+   [
+    1479,
+    -126,
+    89
+   ]
+  ],
+  "Reanimated Cloak": [
+   [
+    200,
+    -278,
+    263
+   ]
+  ],
+  "Ghostly Gunbai": [
+   [
+    6271,
+    -229,
+    -15
+   ]
+  ],
+  "Brawler's Outfit": [
+   [
+    73,
+    -42,
+    -246
+   ]
+  ],
+  "Rain Outfit": [
+   [
+    -2535,
+    -88,
+    340
+   ]
+  ],
+  "Akatsuki Hat": [
+   [
+    -2620,
+    -189,
+    -1647
+   ]
+  ],
+  "Kusanagi": [
+   [
+    232,
+    -248,
+    212
+   ]
+  ],
+  "Sorythia Kage Hat": [
+   [
+    8,
+    3,
+    -400
+   ]
+  ],
+  "Shisui Outfit": [
+   [
+    -399,
+    16,
+    -919
+   ]
+  ],
+  "Frozen Executioner's Blade": [
+   [
+    -3607,
+    -35,
+    -3064
+   ]
+  ],
+  "Onyx Resanagi": [
+   [
+    -704,
+    -189,
+    -420
+   ],
+   [
+    -714,
+    -189,
+    -421
+   ],
+   [
+    3665,
+    144,
+    -11314
+   ]
+  ],
+  "Bowl": [
+   [
+    -73,
+    -37,
+    -253
+   ],
+   [
+    -63,
+    -37,
+    -271
+   ],
+   [
+    -2247,
+    -172,
+    114
+   ],
+   [
+    2087,
+    -108,
+    1023
+   ],
+   [
+    -2528,
+    -92,
+    -2312
+   ],
+   [
+    -648,
+    -188,
+    -544
+   ],
+   [
+    3551,
+    141,
+    -11330
+   ]
+  ],
+  "Spooky Kusanagi": [
+   [
+    3089,
+    224,
+    -908
+   ]
+  ],
+  "Silver Zabunagi": [
+   [
+    -712,
+    -210,
+    -572
+   ]
+  ],
+  "Nutcracker Raijin": [
+   [
+    -2641,
+    4,
+    -2594
+   ]
+  ],
+  "Peacemaker": [
+   [
+    2164,
+    4,
+    1061
+   ]
+  ],
+  "Silver Kunai": [
+   [
+    72,
+    -42,
+    -207
+   ],
+   [
+    -699,
+    -174,
+    -419
+   ],
+   [
+    -3187,
+    -100,
+    -5002
+   ]
+  ],
+  "Durana Kage Hat": [
+   [
+    2081,
+    -11,
+    1222
+   ]
+  ],
+  "Onyx Halberd": [
+   [
+    -239,
+    -217,
+    860
+   ],
+   [
+    3659,
+    171,
+    -11273
+   ]
+  ],
+  "Samehada": [
+   [
+    -1180,
+    -304,
+    703
+   ]
+  ],
+  "Silver Halberd": [
+   [
+    1978,
+    -121,
+    1008
+   ],
+   [
+    -219,
+    -217,
+    860
+   ],
+   [
+    -3191,
+    -99,
+    -4999
+   ]
+  ],
+  "Jolly Gunbai": [
+   [
+    -4103,
+    317,
+    -2921
+   ]
+  ],
+  "Molten Executioner's Blade": [
+   [
+    3871,
+    177,
+    -11180
+   ]
+  ],
+  "Raijin Kunai": [
+   [
+    63,
+    -83,
+    -482
+   ]
+  ],
+  "Kimimaro Outfit": [
+   [
+    -689,
+    -243,
+    -200
+   ]
+  ],
+  "Snow Kage Hat": [
+   [
+    -3225,
+    -41,
+    -5029
+   ]
+  ],
+  "Torch": [
+   [
+    -2570,
+    -92,
+    -2530
+   ],
+   [
+    -709,
+    -173,
+    -440
+   ],
+   [
+    -3519,
+    -13,
+    -3628
+   ],
+   [
+    -3207,
+    -99,
+    -4999
+   ]
+  ],
+  "Fighter's Outfit": [
+   [
+    2171,
+    5,
+    1061
+   ]
+  ],
+  "Sorythia Outfit": [
+   [
+    -36,
+    2,
+    -422
+   ]
+  ],
+  "Adamantine Staff": [
+   [
+    -162,
+    -220,
+    887
+   ]
+  ],
+  "Spooky Raijin Kunai": [
+   [
+    108,
+    -85,
+    -519
+   ]
+  ],
+  "Moon Rags": [
+   [
+    -870,
+    -41,
+    390
+   ]
+  ],
+  "Spiky Adamantine Staff": [
+   [
+    -2202,
+    -43,
+    743
+   ]
+  ],
+  "Candy Cane Kusanagi": [
+   [
+    -2800,
+    -198,
+    -3908
+   ]
+  ],
+  "Executioner's Blade": [
+   [
+    1188,
+    -395,
+    1149
+   ]
+  ],
+  "Anbu": [
+   [
+    -2499,
+    -37,
+    352
+   ],
+   [
+    40,
+    2,
+    -464
+   ],
+   [
+    -2958,
+    43,
+    -5071
+   ],
+   [
+    2096,
+    -52,
+    1197
+   ]
+  ],
+  "Tree Samehada": [
+   [
+    -4227,
+    340,
+    -2932
+   ]
+  ],
+  "Durana Outfit": [
+   [
+    2111,
+    -12,
+    1167
+   ]
+  ],
+  "Chakra Bow": [
+   [
+    3780,
+    141,
+    -11310
+   ]
+  ],
+  "Sorythia Kage": [
+   [
+    18,
+    2,
+    -392
+   ]
+  ],
+  "Skeletal Adamantine Staff": [
+   [
+    -265,
+    -134,
+    965
+   ]
+  ],
+  "Onyx Kunai": [
+   [
+    -689,
+    -174,
+    -425
+   ],
+   [
+    3681,
+    141,
+    -11301
+   ]
+  ],
+  "Jingle Bell Staff": [
+   [
+    -3835,
+    76,
+    -2714
+   ]
+  ],
+  "Hallowed Kusanagi": [
+   [
+    101,
+    -247,
+    316
+   ]
+  ],
+  "Assassin's Kimono": [
+   [
+    -697,
+    -189,
+    -422
+   ],
+   [
+    68,
+    -42,
+    -246
+   ]
+  ],
+  "Golden Asumai": [
+   [
+    -2228,
+    -170,
+    581
+   ],
+   [
+    -289,
+    -219,
+    859
+   ],
+   [
+    3680,
+    170,
+    -11264
+   ]
+  ],
+  "Golden Halberd": [
+   [
+    -225,
+    -217,
+    860
+   ],
+   [
+    3686,
+    171,
+    -11273
+   ],
+   [
+    -3201,
+    -99,
+    -4999
+   ]
+  ],
+  "Snow Outfit": [
+   [
+    -3207,
+    -100,
+    -5058
+   ]
+  ],
+  "Silver Asumai": [
+   [
+    -2240,
+    -170,
+    581
+   ],
+   [
+    -296,
+    -219,
+    859
+   ]
+  ],
+  "Golden Resanagi": [
+   [
+    95,
+    -38,
+    -218
+   ],
+   [
+    -733,
+    -187,
+    -430
+   ],
+   [
+    3660,
+    144,
+    -11314
+   ],
+   [
+    -3220,
+    -95,
+    -4999
+   ]
+  ],
+  "Desert Apprentice": [
+   [
+    438,
+    27,
+    -336
+   ]
+  ],
+  "Assassin's Garments": [
+   [
+    -691,
+    -189,
+    -422
+   ]
+  ],
+  "Golden Zabunagi": [
+   [
+    -715,
+    -210,
+    -554
+   ]
+  ],
+  "Pumpkin Samehada": [
+   [
+    -1195,
+    -298,
+    641
+   ]
+  ],
+  "Bloody Raijin Kunai": [
+   [
+    121,
+    -30,
+    -1317
+   ]
+  ],
+  "Golden Kunai": [
+   [
+    64,
+    -42,
+    -207
+   ],
+   [
+    -713,
+    -174,
+    -419
+   ],
+   [
+    3681,
+    141,
+    -11301
+   ],
+   [
+    -3229,
+    -100,
+    -5002
+   ]
+  ],
+  "Slithering Outfit": [
+   [
+    71,
+    -249,
+    321
+   ]
+  ],
+  "Silver Resanagi": [
+   [
+    95,
+    -41,
+    -230
+   ],
+   [
+    -745,
+    -187,
+    -430
+   ],
+   [
+    1992,
+    -117,
+    1008
+   ],
+   [
+    -3214,
+    -96,
+    -4999
+   ]
+  ],
+  "Gingerbread Gunbai": [
+   [
+    -3393,
+    252,
+    -2805
+   ]
+  ],
+  "Rain Kage Hat": [
+   [
+    -2527,
+    -87,
+    354
+   ]
+  ],
+  "Akatsuki Cloak": [
+   [
+    -2620,
+    -189,
+    -1652
+   ]
+  ],
+  "Akatsuki Leader": [
+   [
+    -2620,
+    -189,
+    -1433
+   ]
+  ],
+  "Rain Kage": [
+   [
+    -2535,
+    -88,
+    369
+   ]
+  ],
+  "Bloody Executioner's Blade": [
+   [
+    1552,
+    -515,
+    1173
+   ]
+  ]
+ },
+ "merchants": {
+  "Food Merchant": {
+   "-2862,-134,-4761": true,
+   "-2398,-173,371": true,
+   "76,211,-2341": true,
+   "181,-30,-424": true
+  },
+  "Merchant": {
+   "3702,144,-11044": true,
+   "78,102,-2350": true,
+   "1957,-35,1290": true,
+   "-2407,-173,355": true,
+   "-2876,-134,-4766": true,
+   "93,-42,-322": true,
+   "-658,-188,-423": true
+  },
+  "Rogue Merchant": {
+   "-2443,-189,-1437": true
+  },
+  "Rogue Food Merchant": {
+   "-2468,-189,-1436": true
+  }
+ },
+ "mission_boards": {
+  "Sorythia": [
+   63,
+   -36,
+   -150
+  ],
+  "Rogue": [
+   -2456,
+   -136,
+   -1655
+  ],
+  "Rain": [
+   -2073,
+   -20,
+   373
+  ],
+  "Durana": [
+   1806,
+   -119,
+   1010
+  ],
+  "Snow": [
+   -2909,
+   -51,
+   -4912
+  ]
+ },
+ "room_spots": {
+  "LavaSnakeRewards": [
+   2396.2,
+   -549.9,
+   -13982.2
+  ],
+  "IsobuRewards": [
+   -3574.02392578125,
+   -389.4619445800781,
+   -767.1084594726562
+  ],
+  "SamuraiRewards": [
+   4609.62255859375,
+   11.740890502929688,
+   -10094.310546875
+  ],
+  "Hyuga BossRewards": [
+   -675.3931274414062,
+   -360.7646789550781,
+   -728.6500854492188
+  ],
+  "Haku BossRewards": [
+   -3787.605712890625,
+   -239.5128631591797,
+   -9720.7978515625
+  ],
+  "LavarossaRewards": [
+   -500.1799621582031,
+   -314.9658508300781,
+   -192.989990234375
+  ],
+  "GaaraRewards": [
+   5883,
+   -173,
+   761
+  ],
+  "TairockRewards": [
+   -121.5,
+   -216.988525390625,
+   -1071.5001220703125
+  ],
+  "ChakraKnightRewards": [
+   2831.305908203125,
+   -126.39453125,
+   -1153.259765625
+  ],
+  "ShukakuRewards": [
+   1945.6981201171875,
+   -126.37151336669922,
+   -1212.7169189453125
+  ],
+  "WoodenGolemRewards": [
+   -4704.296875,
+   335.2698059082031,
+   -2941.31689453125
+  ],
+  "MandaRewards": [
+   1527.234130859375,
+   -536.89453125,
+   727.3196411132812
+  ],
+  "BarbaritRewards": [
+   -1032.6082763671875,
+   259.8569030761719,
+   -1413.8033447265625
+  ],
+  "MatatabiRewards": [
+   302.87310791015625,
+   -148.48263549804688,
+   -2723.951904296875
+  ]
+ },
+ "hostage_spots": {
+  "Hostage": [
+   2225,
+   -237,
+   -832
+  ]
+ },
+ "boss_loot": {
+  "The Ringed Samurai": {
+   "items": 251,
+   "kills": 24,
+   "drops": {
+    "Silver Ring": 3,
+    "Samurai Soul": 1,
+    "Mastery Scroll": 4,
+    "Gold Ring": 3,
+    "Gold Enclosed Ring": 3,
+    "Poison Gem": 22,
+    "Trait Scroll": 3,
+    "Black Flame Gem": 21,
+    "Wind Gem": 34,
+    "Bloodbite Ring": 1,
+    "Fruit Of Forgetfulness": 3,
+    "Extraction Spoon": 1,
+    "Ring Of Vitality": 2,
+    "Gold Bracelet": 3,
+    "Summoning Scroll": 1,
+    "Flame Gem": 17,
+    "Life Up Fruit": 5,
+    "Ground Gem": 23,
+    "Progression Soul": 1,
+    "Ice Gem": 20,
+    "Chakra Fruit": 1,
+    "Lava Snakeskin": 1,
+    "Gold Necklace": 3,
+    "Silver Bracelet": 5,
+    "Candy Cane": 4,
+    "Scalpel": 5,
+    "Spark Gem": 27,
+    "Ring Of Infusion": 1,
+    "Memory Soul": 2,
+    "Silver Enclosed Ring": 5,
+    "Aqua Gem": 22,
+    "Ring Schematics": 2,
+    "Silver Necklace": 2
+   }
+  },
+  "Lava Snake": {
+   "items": 915,
+   "kills": 76,
+   "drops": {
+    "Silver Ring": 9,
+    "Raijin Schematics": 2,
+    "Gold Necklace": 3,
+    "Ground Gem": 91,
+    "Mysterious Eyes": 3,
+    "Silver Enclosed Ring": 10,
+    "Silver Bracelet": 8,
+    "Ring Of Favor": 1,
+    "Black Flame Gem": 103,
+    "Wind Gem": 86,
+    "Extraction Spoon": 6,
+    "Silver Necklace": 6,
+    "Gold Bracelet": 5,
+    "Summoning Scroll": 15,
+    "Flame Gem": 81,
+    "Gold Ring": 10,
+    "Cracked Mask": 5,
+    "Life Up Fruit": 17,
+    "Byakugan Eyes": 2,
+    "Poison Gem": 92,
+    "Ice Gem": 95,
+    "Sharingan Eyes": 1,
+    "Lava Snakeskin": 4,
+    "Mastery Scroll": 11,
+    "Trait Scroll": 3,
+    "Candy Cane": 11,
+    "Scalpel": 11,
+    "Spark Gem": 103,
+    "Staff Schematics": 2,
+    "Memory Soul": 5,
+    "Ring Of Vampirism": 1,
+    "Aqua Gem": 97,
+    "Ring Schematics": 3,
+    "Gold Enclosed Ring": 13
+   }
+  },
+  "Barbarit The Rose": {
+   "items": 91,
+   "kills": 16,
+   "drops": {
+    "Fruit Of Forgetfulness": 1,
+    "Barbarit Wraps": 16,
+    "Silver Necklace": 1,
+    "Gold Bracelet": 1,
+    "Summoning Scroll": 1,
+    "Gold Necklace": 1,
+    "Ground Gem": 7,
+    "Life Up Fruit": 1,
+    "Ice Gem": 5,
+    "Poison Gem": 17,
+    "Trait Scroll": 1,
+    "Scalpel": 1,
+    "Spark Gem": 10,
+    "Wind Gem": 6,
+    "Memory Soul": 1,
+    "Aqua Gem": 10,
+    "Black Flame Gem": 3,
+    "Flame Gem": 8
+   }
+  },
+  "Wooden Golem": {
+   "items": 319,
+   "kills": 22,
+   "drops": {
+    "Fruit Of Forgetfulness": 1,
+    "Silver Necklace": 1,
+    "Gold Bracelet": 2,
+    "Summoning Scroll": 2,
+    "Mastery Scroll": 2,
+    "Gold Ring": 2,
+    "Festive Cracker": 2,
+    "Life Up Fruit": 1,
+    "Gold Enclosed Ring": 2,
+    "Poison Gem": 40,
+    "Ice Gem": 36,
+    "Silver Enclosed Ring": 3,
+    "Silver Bracelet": 1,
+    "Progression Soul": 4,
+    "Black Flame Gem": 34,
+    "Candy Cane": 16,
+    "Scalpel": 3,
+    "Spark Gem": 30,
+    "Wind Gem": 34,
+    "Chakra Heart": 2,
+    "Flame Gem": 36,
+    "Aqua Gem": 31,
+    "Gold Necklace": 2,
+    "Ground Gem": 32
+   }
+  },
+  "Haku Boss": {
+   "items": 297,
+   "kills": 23,
+   "drops": {
+    "Fruit Of Forgetfulness": 2,
+    "Silver Ring": 1,
+    "Silver Necklace": 8,
+    "Gold Bracelet": 1,
+    "Summoning Scroll": 1,
+    "Ring Of Vitality": 1,
+    "Gold Necklace": 1,
+    "Ground Gem": 40,
+    "Gold Ring": 3,
+    "Trait Scroll": 1,
+    "Ice Wraps": 3,
+    "Gold Enclosed Ring": 3,
+    "Silver Bracelet": 1,
+    "Ice Gem": 29,
+    "Poison Gem": 19,
+    "Ice Heart": 1,
+    "Life Up Fruit": 4,
+    "Spark Gem": 35,
+    "Candy Cane": 2,
+    "Scalpel": 3,
+    "Black Flame Gem": 36,
+    "Wind Gem": 31,
+    "Memory Soul": 2,
+    "Chakra Fruit": 1,
+    "Aqua Gem": 24,
+    "Progression Soul": 6,
+    "Flame Gem": 38
+   }
+  },
+  "Tairock": {
+   "items": 36,
+   "kills": 8,
+   "drops": {
+    "Broken Leaf Armor": 7,
+    "Fighter's Wraps": 1,
+    "Progression Soul": 1,
+    "Ice Gem": 1,
+    "Poison Gem": 4,
+    "Ground Gem": 5,
+    "Spark Gem": 2,
+    "Wind Gem": 3,
+    "Mastery Scroll": 1,
+    "Flame Gem": 3,
+    "Aqua Gem": 2,
+    "Black Flame Gem": 5,
+    "Life Up Fruit": 1
+   }
+  },
+  "Manda": {
+   "items": 161,
+   "kills": 20,
+   "drops": {
+    "Silver Necklace": 2,
+    "Sharingan Eyes": 1,
+    "Mastery Scroll": 4,
+    "Flame Gem": 15,
+    "Snakeskin": 1,
+    "Gold Enclosed Ring": 1,
+    "Poison Gem": 15,
+    "Silver Bracelet": 1,
+    "Candy Cane": 14,
+    "Scalpel": 2,
+    "Black Flame Gem": 14,
+    "Wind Gem": 21,
+    "Life Up Fruit": 1,
+    "Ice Gem": 20,
+    "Aqua Gem": 11,
+    "Spark Gem": 21,
+    "Ground Gem": 17
+   }
+  },
+  "Lavarossa": {
+   "items": 110,
+   "kills": 13,
+   "drops": {
+    "Silver Ring": 1,
+    "Silver Necklace": 2,
+    "Summoning Scroll": 2,
+    "Festive Cracker": 1,
+    "Flame Gem": 13,
+    "Life Up Fruit": 1,
+    "Progression Soul": 1,
+    "Ice Gem": 12,
+    "Poison Gem": 13,
+    "Silver Bracelet": 1,
+    "Gold Enclosed Ring": 1,
+    "Black Flame Gem": 15,
+    "Candy Cane": 2,
+    "Scalpel": 3,
+    "Spark Gem": 10,
+    "Wind Gem": 8,
+    "Memory Soul": 1,
+    "Mysterious Eyes": 1,
+    "Aqua Gem": 13,
+    "Fruit Of Forgetfulness": 1,
+    "Ground Gem": 8
+   }
+  },
+  "Hyuga Boss": {
+   "items": 112,
+   "kills": 9,
+   "drops": {
+    "Ice Gem": 11,
+    "Poison Gem": 14,
+    "Progression Soul": 1,
+    "Silver Necklace": 1,
+    "Spark Gem": 15,
+    "Black Flame Gem": 13,
+    "Wind Gem": 12,
+    "Memory Soul": 4,
+    "Ground Gem": 13,
+    "Aqua Gem": 13,
+    "Flame Gem": 14,
+    "Silver Enclosed Ring": 1
+   }
+  },
+  "Chakra Knight": {
+   "items": 126,
+   "kills": 18,
+   "drops": {
+    "Fruit Of Forgetfulness": 3,
+    "Ice Gem": 7,
+    "Silver Enclosed Ring": 3,
+    "Poison Gem": 18,
+    "Spark Gem": 9,
+    "Silver Necklace": 2,
+    "Chakra Heart": 9,
+    "Summoning Scroll": 1,
+    "Wind Gem": 12,
+    "Ground Gem": 18,
+    "Flame Gem": 12,
+    "Aqua Gem": 14,
+    "Black Flame Gem": 17,
+    "Progression Soul": 1
+   }
+  }
+ },
+ "reach_heights": {
+  "Manda|Fist": {
+   "good": true,
+   "t": 1798383840,
+   "drop": 0
+  },
+  "Haku Boss|Greatsword": {
+   "good": true,
+   "t": 1798423162,
+   "drop": 0
+  },
+  "OldManda|Greatsword": {
+   "good": false,
+   "t": 1798420971,
+   "drop": 1
+  },
+  "Frostarossa|Greatsword": {
+   "good": true,
+   "t": 1798423067,
+   "drop": 0
+  },
+  "Lava Snake|Fist": {
+   "good": true,
+   "t": 1798382658,
+   "drop": 0
+  },
+  "The Ringed Samurai|Greatsword": {
+   "good": true,
+   "t": 1798402139,
+   "drop": 0
+  },
+  "The Ringed Samurai|Fist": {
+   "good": true,
+   "t": 1798384270,
+   "drop": 0
+  },
+  "Frostarossa|Fist": {
+   "good": true,
+   "t": 1798399204,
+   "drop": 0
+  },
+  "Manda|Greatsword": {
+   "good": true,
+   "t": 1798400613,
+   "drop": 0
+  },
+  "Lava Snake|Greatsword": {
+   "good": true,
+   "t": 1798399837,
+   "drop": 0
+  },
+  "OldLava Snake|Greatsword": {
+   "good": false,
+   "t": 1798422806,
+   "drop": 2
+  }
+ },
+ "staff_ids": {
+  "3736319778": "Pr1maryBlade",
+  "52953916": "Etheriox",
+  "107901778": "Reesui",
+  "172702694": "fiveflowe",
+  "1793269248": "Kudarila",
+  "3017654117": "Jorzaak",
+  "2774655371": "Dorzaak",
+  "4246655296": "Softough",
+  "3684263155": "Yorlaak",
+  "86764079": "Yokan_Yum",
+  "128315300": "ArkhamDeluxe",
+  "231759738": "maxy1221648",
+  "10165075586": "LineageJINX",
+  "57103020": "Spearess",
+  "9569182475": "6ci6s",
+  "9945560923": "Jinxanitor",
+  "304065630": "01ShadowPhantom",
+  "1164534084": "lllHope",
+  "582368205": "Pr1maryPath",
+  "1149146001": "12xkopstoot",
+  "387353353": "BIack_Samurai",
+  "241388843": "MysticProphecy",
+  "157111034": "MehuIsMe",
+  "466789345": "0js_0",
+  "538971388": "zDissy",
+  "49459780": "DaveThepro",
+  "2243013122": "Badtime879",
+  "11660813191": "pushxao",
+  "8181397058": "Bonkierr",
+  "2618049362": "lllFallen",
+  "11345793": "65835a2220",
+  "288058021": "Re_wave",
+  "1960304043": "LX3XF",
+  "4416620249": "fiveflower4",
+  "8687736640": "justdontworrywho",
+  "9843914928": "xaolegoat",
+  "7005691079": "eenee232",
+  "9574509752": "5ci6s",
+  "3956414276": "xao932",
+  "9765879493": "Pr1maryJINX",
+  "11181626207": "Gebakken_Pluis",
+  "511743391": "dezsr3",
+  "37342066": "Silverkyrem",
+  "3979760296": "Escentrc",
+  "10145574651": "6xMosui",
+  "9861780702": "howisoloprog",
+  "1160684696": "archwias",
+  "1250557708": "Wearenoobyshahaha",
+  "1720951317": "Pr1maryChocolate",
+  "3742354586": "Pr1maryKarma",
+  "4642530236": "Vorzaak",
+  "7951342136": "durrageduchiha",
+  "3017705081": "Morzaak",
+  "161042395": "Bright_Dev",
+  "508085084": "Ako_Shiba",
+  "4866996928": "ShibaBalloons",
+  "10620622946": "ZaerysV1",
+  "2710379016": "Zorlaak",
+  "5197877468": "flowers_9992",
+  "119312586": "KamXSenju",
+  "7930023797": "devmichael7",
+  "1716976846": "YubariKam",
+  "710298213": "Rank020",
+  "4292236871": "fiveflower3",
+  "3453187229": "LegendaryTimeMachine",
+  "2719338717": "KosmicXKA",
+  "5079866430": "fiveflowe_3",
+  "8399493581": "MyDreamLiesThere",
+  "1377113297": "iigokugamer31",
+  "17217582": "SheMetBlade",
+  "2758359180": "Corlaak",
+  "5195094765": "rexiduping",
+  "4642715532": "Oorlaak",
+  "1529951672": "Pr1maryPath1",
+  "1799307434": "SheMetBIade",
+  "2717696242": "Zorzaak",
+  "354683713": "JINX_O",
+  "1491875258": "Blahiren",
+  "1247894854": "Dungincwestn00by",
+  "282014468": "ZarosV1",
+  "53780332": "koginderzas",
+  "2607663329": "Korzaak",
+  "2831451017": "vKirraa",
+  "74386162": "GodVexus",
+  "520978981": "Neopryce122",
+  "4611026459": "FlawIessXV",
+  "474865453": "LazyAIex",
+  "473606392": "Xepoza",
+  "1270201958": "lllBlade",
+  "1204792364": "6xKarma",
+  "9767396672": "Pr1maryVexus",
+  "4640577493": "Aorzaak",
+  "3343130479": "Optional_skill",
+  "2736833871": "Rorlaak",
+  "4004161457": "fiveflowe_1",
+  "4642628874": "Worlaak",
+  "2596982215": "Olvaar",
+  "3996205226": "miimlkyu",
+  "673654741": "6xkopstoot",
+  "87747478": "moronaidan",
+  "1243956735": "LineageShu",
+  "31011736": "bigboyyolo3456",
+  "6080055412": "GatesLover74",
+  "1528783937": "Automailer",
+  "139781818": "bobisonic",
+  "1519697468": "KarmaWinning",
+  "60775692": "Naricorn",
+  "31629888": "LTYLumus",
+  "10660488158": "Jinxination",
+  "1711530085": "mjselites",
+  "3714958361": "OrangeCat_4",
+  "3718843861": "SaturdayLateNight",
+  "1137292572": "iXaruu",
+  "1156499953": "24xkopstoot",
+  "2758439187": "Corzaak",
+  "150892815": "Voxredon",
+  "3017612204": "Jorlaak",
+  "3715025572": "OrangeCat_14",
+  "2428461419": "YOUteebest"
+ },
+ "parry_learned": {
+  "131124422870172": {
+   "hit": 0.1507,
+   "samples": 14,
+   "weight": 3.8,
+   "name": "KunaiSlash1",
+   "length": 0.633,
+   "inGm": false
+  },
+  "110423254336688": {
+   "hit": 0.1457,
+   "samples": 51,
+   "weight": 33.8,
+   "name": "UpPunchLeftTail",
+   "length": 0.65,
+   "inGm": false
+  },
+  "7198878301": {
+   "hit": 0.1506,
+   "samples": 9,
+   "weight": 3.7,
+   "name": "GroundRipple",
+   "length": 5,
+   "inGm": false
+  },
+  "9632957414": {
+   "hit": 0.5635,
+   "samples": 365,
+   "weight": 13.3,
+   "name": "ClubSwingUp",
+   "length": 1.333,
+   "inGm": false
+  },
+  "138464822510773": {
+   "hit": 0.1252,
+   "samples": 7,
+   "weight": 4.1,
+   "name": "KunaiSlash4",
+   "length": 0.633,
+   "inGm": false
+  },
+  "10237409592": {
+   "hit": 1.8721,
+   "samples": 57,
+   "weight": 1.7,
+   "name": "ActualSlam",
+   "length": 1.167,
+   "inGm": false
+  },
+  "89021793965013": {
+   "hit": 0.5046,
+   "samples": 31,
+   "weight": 14.4,
+   "name": "TailHeavy",
+   "length": 0.733,
+   "inGm": false
+  },
+  "128260638100679": {
+   "hit": 0.213,
+   "samples": 61,
+   "weight": 19.6,
+   "name": "SwordSlashBackHand2",
+   "length": 0.75,
+   "inGm": false
+  },
+  "83963188979593": {
+   "hit": 0.2757,
+   "samples": 45,
+   "weight": 8.3,
+   "name": "SwordSlashSpinFinish",
+   "length": 0.75,
+   "inGm": false
+  },
+  "86414508786370": {
+   "hit": 0.7571,
+   "samples": 49,
+   "weight": 0.7,
+   "name": "Matatabi_Right Punch",
+   "length": 1.125,
+   "inGm": false
+  },
+  "9954860601": {
+   "hit": 0.2292,
+   "samples": 302,
+   "weight": 0.7,
+   "name": "Tail Swish",
+   "length": 2,
+   "inGm": false
+  },
+  "110338007488921": {
+   "hit": 0.41,
+   "samples": 14,
+   "weight": 3.5,
+   "name": "HalberdAttack3",
+   "length": 0.75,
+   "inGm": false
+  },
+  "131623086769423": {
+   "hit": 0.5056,
+   "samples": 105,
+   "weight": 26.8,
+   "name": "SwordHeavyAttack",
+   "length": 1,
+   "inGm": false
+  },
+  "10141181072": {
+   "hit": 0.6133,
+   "samples": 93,
+   "weight": 3.5,
+   "name": "ChakraKnightSwing",
+   "length": 1.333,
+   "inGm": false
+  },
+  "74933021051396": {
+   "hit": 0.4656,
+   "samples": 19,
+   "weight": 5.7,
+   "name": "CleaveRushWindup",
+   "length": 0.267,
+   "inGm": false
+  },
+  "7913320330": {
+   "hit": 0.1761,
+   "samples": 4,
+   "weight": 1.4,
+   "name": "RightHook",
+   "length": 0.5,
+   "inGm": false
+  },
+  "131890230584523": {
+   "hit": 0.2917,
+   "samples": 5,
+   "weight": 0.7,
+   "name": "Gourd3",
+   "length": 0.533,
+   "inGm": false
+  },
+  "114857125561966": {
+   "hit": 0.3092,
+   "samples": 153,
+   "weight": 5.4,
+   "name": "Tai1V2",
+   "length": 0.683,
+   "inGm": false
+  },
+  "118301140487990": {
+   "hit": 0.4494,
+   "samples": 61,
+   "weight": 12.9,
+   "name": "HalberdAttack1",
+   "length": 0.75,
+   "inGm": false
+  },
+  "137738911755203": {
+   "hit": 1.0859,
+   "samples": 233,
+   "weight": 7.0,
+   "name": "SamuraiKirin",
+   "length": 1.6,
+   "inGm": false
+  },
+  "135296491601767": {
+   "hit": 0.7648,
+   "samples": 7,
+   "weight": 2.7,
+   "name": "TripleSlash",
+   "length": 1.283,
+   "inGm": false
+  },
+  "6038041916": {
+   "hit": 0.8494,
+   "samples": 56,
+   "weight": 4.8,
+   "name": "BarbarianLeftSlam",
+   "length": 1.333,
+   "inGm": false
+  },
+  "89171676417669": {
+   "hit": 0.1278,
+   "samples": 90,
+   "weight": 43.9,
+   "name": "DoubleKickFinishTail",
+   "length": 0.633,
+   "inGm": false
+  },
+  "8589703627": {
+   "hit": 0.9062,
+   "samples": 4,
+   "weight": 2,
+   "name": "LeafWhirlWind",
+   "length": 1.2,
+   "inGm": false
+  },
+  "88868563870616": {
+   "hit": 0.5545,
+   "samples": 35,
+   "weight": 11.8,
+   "name": "HalberdHeavyAttack",
+   "length": 0.883,
+   "inGm": false
+  },
+  "11330795390": {
+   "hit": 0.164,
+   "samples": 4,
+   "weight": 1,
+   "name": "FistHeavyAttack",
+   "length": 0.717,
+   "inGm": false
+  },
+  "73789266586103": {
+   "hit": 0.3098,
+   "samples": 66,
+   "weight": 5.1,
+   "name": "Tai3",
+   "length": 0.683,
+   "inGm": false
+  },
+  "8580099842": {
+   "hit": 0.1733,
+   "samples": 71,
+   "weight": 7,
+   "name": "PalmRotation",
+   "length": 3.5,
+   "inGm": false
+  },
+  "138239562601170": {
+   "hit": 0.4444,
+   "samples": 89,
+   "weight": 17.3,
+   "name": "GreatswordSwing2",
+   "length": 1.183,
+   "inGm": false
+  },
+  "98245450702485": {
+   "hit": 1.7525,
+   "samples": 35,
+   "weight": 2,
+   "name": "Matatabi_Scream",
+   "length": 3.333,
+   "inGm": false
+  },
+  "6999923160": {
+   "hit": 0.9248,
+   "samples": 25,
+   "weight": 5.9,
+   "name": "CrateSpinAttack",
+   "length": 2,
+   "inGm": false
+  },
+  "79211237060180": {
+   "hit": 0.3033,
+   "samples": 61,
+   "weight": 6.4,
+   "name": "Tai4",
+   "length": 0.683,
+   "inGm": false
+  },
+  "9840824259": {
+   "hit": 0.5167,
+   "samples": 2,
+   "weight": 2,
+   "name": "KickDown",
+   "length": 0.8,
+   "inGm": false
+  },
+  "131660668156801": {
+   "hit": 0.3201,
+   "samples": 75,
+   "weight": 7.1,
+   "name": "Tai2",
+   "length": 0.683,
+   "inGm": false
+  },
+  "102638292945613": {
+   "hit": 0.3117,
+   "samples": 32,
+   "weight": 3.7,
+   "name": "Tai6",
+   "length": 1.283,
+   "inGm": false
+  },
+  "8699136208": {
+   "hit": 0.3642,
+   "samples": 8,
+   "weight": 9,
+   "name": "QuickDoublePunch",
+   "length": 1.183,
+   "inGm": false
+  },
+  "127254075235866": {
+   "hit": 0.4168,
+   "samples": 139,
+   "weight": 52.1,
+   "name": "GreatswordSwing1",
+   "length": 1.183,
+   "inGm": false
+  },
+  "8214031055": {
+   "hit": 0.4587,
+   "samples": 3,
+   "weight": 1,
+   "name": "BlindingStrike",
+   "length": 0.8,
+   "inGm": false
+  },
+  "8042376763": {
+   "hit": 1.676,
+   "samples": 43,
+   "weight": 2,
+   "name": "FootStomp",
+   "length": 2,
+   "inGm": false
+  },
+  "6329881782": {
+   "hit": 0.2651,
+   "samples": 3,
+   "weight": 2,
+   "name": "SwordAirHeavyAttack",
+   "length": 0.5,
+   "inGm": false
+  },
+  "8699113073": {
+   "hit": 0.9174,
+   "samples": 62,
+   "weight": 3,
+   "name": "PalmsSetup",
+   "length": 1,
+   "inGm": false
+  },
+  "11330785444": {
+   "hit": 0.4978,
+   "samples": 5,
+   "weight": 1.4,
+   "name": "PunchRight",
+   "length": 0.717,
+   "inGm": false
+  },
+  "140623258071248": {
+   "hit": 0.3123,
+   "samples": 5,
+   "weight": 2.4,
+   "name": "Gourd2",
+   "length": 0.583,
+   "inGm": false
+  },
+  "93012373755384": {
+   "hit": 0.781,
+   "samples": 45,
+   "weight": 2,
+   "name": "Matatabi_Left Punch",
+   "length": 1.125,
+   "inGm": false
+  },
+  "102410292129683": {
+   "hit": 0.2161,
+   "samples": 110,
+   "weight": 30.1,
+   "name": "SwordSlash2",
+   "length": 0.7,
+   "inGm": false
+  },
+  "74887912100692": {
+   "hit": 0.2509,
+   "samples": 4,
+   "weight": 2.4,
+   "name": "KunaiSlash5",
+   "length": 0.633,
+   "inGm": false
+  },
+  "103198491118010": {
+   "hit": 0.5258,
+   "samples": 56,
+   "weight": 11.1,
+   "name": "GreatswordHeavyAttack",
+   "length": 0.967,
+   "inGm": false
+  },
+  "78043788255473": {
+   "hit": 0.4602,
+   "samples": 60,
+   "weight": 26.2,
+   "name": "GreatswordSwing3",
+   "length": 1.8,
+   "inGm": false
+  },
+  "120703747916516": {
+   "hit": 0.8673,
+   "samples": 39,
+   "weight": 0.7,
+   "name": "Isobu_Tail Swipe",
+   "length": 1.667,
+   "inGm": false
+  },
+  "9950654304": {
+   "hit": 0.9195,
+   "samples": 3,
+   "weight": 2,
+   "name": "KunaiSpin",
+   "length": 1.594,
+   "inGm": false
+  },
+  "92951089964930": {
+   "hit": 0.3117,
+   "samples": 53,
+   "weight": 3.4,
+   "name": "Tai5",
+   "length": 0.683,
+   "inGm": false
+  },
+  "84919427948713": {
+   "hit": 0.2104,
+   "samples": 141,
+   "weight": 33.5,
+   "name": "SwordSlash1",
+   "length": 0.75,
+   "inGm": false
+  },
+  "112735449478961": {
+   "hit": 0.4101,
+   "samples": 7,
+   "weight": 4.9,
+   "name": "HalberdAttack4",
+   "length": 0.8,
+   "inGm": false
+  },
+  "9655732291": {
+   "hit": 0.7922,
+   "samples": 418,
+   "weight": 6.3,
+   "name": "ClubSwingUp2",
+   "length": 1.333,
+   "inGm": false
+  },
+  "137590539929720": {
+   "hit": 0.1567,
+   "samples": 11,
+   "weight": 6.2,
+   "name": "KunaiSlash2",
+   "length": 0.633,
+   "inGm": false
+  },
+  "94168204048410": {
+   "hit": 0.1337,
+   "samples": 8,
+   "weight": 4.8,
+   "name": "KunaiSlash3",
+   "length": 0.633,
+   "inGm": false
+  },
+  "6038040720": {
+   "hit": 0.8466,
+   "samples": 58,
+   "weight": 4.1,
+   "name": "BarbarianRightSlam",
+   "length": 1.333,
+   "inGm": false
+  },
+  "132542759040523": {
+   "hit": 0.4307,
+   "samples": 30,
+   "weight": 8.7,
+   "name": "HalberdAttack2",
+   "length": 0.75,
+   "inGm": false
+  },
+  "101947982238193": {
+   "hit": 0.2223,
+   "samples": 79,
+   "weight": 30.3,
+   "name": "SwordSlashBackHand1",
+   "length": 0.783,
+   "inGm": false
+  },
+  "96006917360609": {
+   "hit": 0.164,
+   "samples": 3,
+   "weight": 1,
+   "name": "GourdHeavy",
+   "length": 1,
+   "inGm": false
+  },
+  "105997354575927": {
+   "hit": 1.0038,
+   "samples": 162,
+   "weight": 1,
+   "name": "Wooden Golem Right Punch",
+   "length": 1.233,
+   "inGm": false
+  },
+  "7182296072": {
+   "hit": 0.6018,
+   "samples": 6,
+   "weight": 0.7,
+   "name": null,
+   "length": 1,
+   "inGm": false
+  },
+  "9954909571": {
+   "hit": 1.2819,
+   "samples": 434,
+   "weight": 2.1,
+   "name": "Snake Spit",
+   "length": 2.917,
+   "inGm": false
+  }
+ }
+}
