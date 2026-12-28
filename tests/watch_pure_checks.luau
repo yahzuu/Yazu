@@ -69,7 +69,65 @@ check('a small stutter stays under the floor',
 check('a fast character is given the benefit',
     Pure.looksTeleported({ x = 0, y = 0, z = 0, t = 10 }, 60, 0, 0, 10.1, 300) == false)
 
+print('watch sweep clean')
+
+print('watch: quadrants, named from the boss')
+check('front right', Pure.quadrantOf(50, 30) == 'front-right', Pure.quadrantOf(50, 30))
+check('front left', Pure.quadrantOf(50, -30) == 'front-left')
+check('back right', Pure.quadrantOf(-50, 30) == 'back-right')
+check('back left', Pure.quadrantOf(-50, -30) == 'back-left')
+check('standing on it', Pure.quadrantOf(0.2, -0.4) == 'on top')
+check('exactly ahead counts as front-right', Pure.quadrantOf(50, 0) == 'front-right')
+check('nonsense answers ?', Pure.quadrantOf('x', 1) == '?')
+
+print('watch: animation candidates')
+local ring = {
+    { t = 10.0, who = 'Manda', id = 'rbxassetid://1', d = 60 },
+    { t = 11.5, who = 'Manda', id = 'rbxassetid://2', d = 58 },
+    { t = 12.4, who = 'Manda', id = 'rbxassetid://3', d = 55 },
+    { t = 12.9, who = 'yazu',  id = 'rbxassetid://4', d = 0 },
+}
+local cands = Pure.animCandidates(ring, 13.0, 2.5, 5)
+check('newest first', cands[1].id == 'rbxassetid://4', cands[1] and cands[1].id)
+check('inside the window only', #cands == 3, #cands)
+check('ages are measured back from the event', cands[2].age == 0.6, cands[2] and cands[2].age)
+check('distance comes along', cands[2].d == 55)
+check('the limit is honoured', #Pure.animCandidates(ring, 13.0, 100, 2) == 2)
+check('nothing in the window is an empty list', #Pure.animCandidates(ring, 99, 2, 5) == 0)
+check('an animation after the event is ignored', #Pure.animCandidates(ring, 9, 2, 5) == 0)
+check('no ring is an empty list', #Pure.animCandidates(nil, 10, 2, 5) == 0)
+
+print('watch: the jump')
+-- facing +Z, lifted 120 studs straight up
+local up = Pure.jumpVector(0, 10, 0, 0, 130, 0, 0, 1)
+check('a lift is named', up.kind == 'lifted', up.kind)
+check('and measured', up.d == 120, up.d)
+check('with no flat movement', up.flat == 0, up.flat)
+
+local down = Pure.jumpVector(0, 200, 0, 0, 10, 0, 0, 1)
+check('a drop is named', down.kind == 'dropped', down.kind)
+
+local far = Pure.jumpVector(0, 10, 0, 0, 10, 900, 0, 1)
+check('a long one is a leash', far.kind == 'leashed', far.kind)
+check('and reads as straight ahead', far.ahead == 900, far.ahead)
+
+local side = Pure.jumpVector(0, 10, 0, 40, 10, 0, 0, 1)
+check('a short one is a sidestep', side.kind == 'sidestep', side.kind)
+-- same convention as Pure.relative above: facing +Z, a step onto +X is to the
+-- LEFT, so it reads as negative right.
+check('and reads as to the left', side.right == -40, side.right)
+
+local tiny = Pure.jumpVector(0, 10, 0, 3, 10, 0, 0, 1)
+check('a nudge is small', tiny.kind == 'small', tiny.kind)
+
+print('watch: the verdict')
+check('untouched is clean', Pure.dodgeOutcome(500, 500) == 'clean')
+check('rounding noise is still clean', Pure.dodgeOutcome(500, 499.7) == 'clean')
+check('real damage is a hit', Pure.dodgeOutcome(500, 380) == 'hit')
+check('zero health is death', Pure.dodgeOutcome(500, 0) == 'died')
+check('healing is clean', Pure.dodgeOutcome(400, 500) == 'clean')
+check('missing readings are unknown', Pure.dodgeOutcome(nil, 500) == 'unknown')
+
 print('')
 print(('watch checks: %d passed, %d failed'):format(pass, fail))
 if fail > 0 then error('watch sweep failed', 0) end
-print('watch sweep clean')
