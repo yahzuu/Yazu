@@ -1003,6 +1003,19 @@ end
 --  is ranked above a method that is known to lose, so it still gets a turn.
 -- ================================================================
 
+-- When to press, given the game's own ActionTime for the move, the perfect
+-- window and how long your input takes to reach the server. The press wants
+-- to land in the middle of the window, so it goes up half a window before the
+-- hit, and earlier still by the latency. Never negative: 0 means press now.
+function Pure.seedDelay(actionTime, window, latency)
+    if type(actionTime) ~= 'number' or actionTime ~= actionTime then return nil end
+    local w = (type(window) == 'number' and window > 0) and window or 0.25
+    local l = (type(latency) == 'number' and latency > 0) and latency or 0
+    local delay = actionTime - (w / 2) - l
+    if delay < 0 then return 0 end
+    return delay
+end
+
 Pure.LEDGER_PRIOR = 0.45   -- the score an untried method carries: below a winner, above a loser
 
 -- wins over tries, with the prior standing in while the sample is tiny.
@@ -1123,6 +1136,60 @@ function Pure.ledgerVerdict(feature, names, entries)
         return 'every method tried, none landed on this build', nil
     end
     return 'still finding a method', nil
+end
+
+-- ---------------- drop feed: pure parts ----------------
+-- Diff two inventory-count snapshots (item name -> total held). Returns the
+-- items whose total rose, as { name, gained, total }, biggest gain first.
+function Pure.inventoryGains(before, after)
+    local gains = {}
+    for name, now in pairs(after) do
+        local was = before[name] or 0
+        if now > was then
+            gains[#gains + 1] = { name = name, gained = now - was, total = now }
+        end
+    end
+    table.sort(gains, function(a, b) return a.gained > b.gained end)
+    return gains
+end
+
+-- Build the Discord embed for a batch of gains. info(name) -> { category, icon }
+-- or nil. ctx carries the character and server lines. Mirrors the Zero Hub
+-- layout: a title, the item lines, then Character / Server / Session fields.
+function Pure.dropEmbed(gains, info, ctx)
+    ctx = ctx or {}
+    if #gains == 0 then return nil end
+    local title
+    if #gains == 1 then
+        title = string.format('Got %s', gains[1].name)
+    else
+        local total = 0
+        for _, g in ipairs(gains) do total = total + g.gained end
+        title = string.format('Got %d items', total)
+    end
+    local lines = {}
+    for _, g in ipairs(gains) do
+        local meta = info and info(g.name) or nil
+        local cat = meta and meta.category and (' · ' .. meta.category) or ''
+        lines[#lines + 1] = string.format('**%s** x%d%s · you have %d', g.name, g.gained, cat, g.total)
+    end
+    local fields = {}
+    if ctx.character then fields[#fields + 1] = { name = 'Character', value = ctx.character, inline = false } end
+    if ctx.server then fields[#fields + 1] = { name = 'Server', value = ctx.server, inline = false } end
+    if ctx.session then fields[#fields + 1] = { name = 'Session', value = ctx.session, inline = false } end
+    -- the newest single gain carries the thumbnail, the way their feed shows the item art
+    local thumb
+    local firstMeta = info and info(gains[1].name) or nil
+    if firstMeta and firstMeta.icon then thumb = { url = firstMeta.icon } end
+    local embed = {
+        title = title,
+        description = (ctx.source and (ctx.source .. '\n\n') or '') .. table.concat(lines, '\n'),
+        color = ctx.color or 3066993,
+        fields = fields,
+    }
+    if thumb then embed.thumbnail = thumb end
+    if ctx.footer then embed.footer = { text = ctx.footer } end
+    return { embeds = { embed } }
 end
 
 return function(State, Tabs, Services, Library)
@@ -2131,6 +2198,137 @@ end
 -- Why the last swing was refused, for the status line.
 local lastMeleeReason = nil
 local function meleeRefusedReason() return lastMeleeReason end
+-- ================================================================
+--  WEAPON SELECT
+--
+--  The game maps keybind text to a KeyCode at ClientGui L3100 (Data4):
+--  "1".."9" -> One..Nine, "0" -> Zero, "-" -> Minus, "=" -> Equals, and
+--  Block = F. Your per-slot bind is Data.LoadoutKeybinds["Slot<N>"].Keybind,
+--  and _G.v.Loadout[<N>].Item is what sits in that slot. Pressing the bound
+--  key makes the game's own SlotDown run (L4391, L15147) and equip it.
+--
+--  If the weapon is not on the hotbar, SelectNewItem (L4391) scans v.Inventory
+--  and presses an InvSlot button, which is a GUI click rather than a key, so
+--  that path can only be driven by firing the slot's MouseButton1Down. The
+--  ladder tries the hotbar key first, then the inventory click, then reports
+--  which worked. Equip is only ever a convenience: a wrong or missing weapon
+--  still farms, it just does less damage.
+-- ================================================================
+
+local SLOT_KEYCODE = {
+    ['1'] = Enum.KeyCode.One,   ['2'] = Enum.KeyCode.Two,   ['3'] = Enum.KeyCode.Three,
+    ['4'] = Enum.KeyCode.Four,  ['5'] = Enum.KeyCode.Five,  ['6'] = Enum.KeyCode.Six,
+    ['7'] = Enum.KeyCode.Seven, ['8'] = Enum.KeyCode.Eight, ['9'] = Enum.KeyCode.Nine,
+    ['0'] = Enum.KeyCode.Zero,  ['-'] = Enum.KeyCode.Minus, ['='] = Enum.KeyCode.Equals,
+}
+
+local function keycodeForBind(text)
+    if type(text) ~= 'string' or text == '' then return nil end
+    if SLOT_KEYCODE[text] then return SLOT_KEYCODE[text] end
+    local ok, code = pcall(function() return Enum.KeyCode[text:upper()] end)
+    if ok then return code end
+    return nil
+end
+
+-- What is equipped right now, from Settings.CurrentWeapon (gm reads it the
+-- same way, L379587).
+local function currentWeapon()
+    local w = settingValue('CurrentWeapon')
+    if type(w) == 'string' and w ~= '' then return w end
+    return nil
+end
+
+-- { [slotKey] = itemName } from _G.v.Loadout, slotKey as a string.
+local function loadoutItems()
+    local v = clientState()
+    local out = {}
+    local loadout = v and rawget(v, 'Loadout')
+    if type(loadout) == 'table' then
+        for key, entry in pairs(loadout) do
+            local item = type(entry) == 'table' and rawget(entry, 'Item') or nil
+            if type(item) == 'string' then out[tostring(key)] = item end
+        end
+    end
+    return out
+end
+
+local function bindForSlot(slotKey)
+    local v = clientState()
+    local binds = v and rawget(v, 'LoadoutKeybinds')
+    local entry = type(binds) == 'table' and rawget(binds, 'Slot' .. slotKey) or nil
+    local bind = type(entry) == 'table' and rawget(entry, 'Keybind') or nil
+    if type(bind) == 'string' and bind ~= '' then return bind end
+    -- the slot number itself is the default bind
+    return slotKey
+end
+
+local function pressSlotKey(slotKey)
+    local code = keycodeForBind(bindForSlot(slotKey))
+    if not code then return false, 'no keycode for slot ' .. slotKey end
+    local vim = Services.VirtualInputManager
+    if not vim then pcall(function() vim = game:GetService('VirtualInputManager') end) end
+    if not vim then return false, 'no VirtualInputManager' end
+    local ok = pcall(function()
+        vim:SendKeyEvent(true, code, false, game)
+        task.wait()
+        vim:SendKeyEvent(false, code, false, game)
+    end)
+    return ok, ok and nil or 'SendKeyEvent failed'
+end
+
+-- Fire the GUI button for an inventory slot the game built, for a weapon that
+-- is not on the hotbar.
+local function clickInventorySlot(itemName)
+    local v = clientState()
+    local inv = v and rawget(v, 'Inventory')
+    if type(inv) ~= 'table' then return false, 'no inventory table' end
+    local slotKey
+    for key, entry in pairs(inv) do
+        if type(entry) == 'table' and rawget(entry, 'Item') == itemName then slotKey = tostring(key); break end
+    end
+    if not slotKey then return false, 'not in inventory' end
+    local gui = LocalPlayer:FindFirstChild('PlayerGui')
+    local frame = gui and gui:FindFirstChild('ClientGui')
+    local slot = frame and frame:FindFirstChild('InvSlot' .. slotKey, true)
+    local button = slot and (slot:FindFirstChildWhichIsA('ImageButton', true) or slot:FindFirstChildWhichIsA('TextButton', true))
+    if not button then return false, 'no InvSlot button' end
+    local fired = pcall(function()
+        for _, conn in ipairs(getconnections(button.MouseButton1Down)) do conn:Fire() end
+    end)
+    return fired, fired and nil or 'could not fire the slot button'
+end
+
+-- Equip the first weapon from `wanted` (a comma list) that exists on the
+-- hotbar or in the inventory. Returns true, itemName, method or false, reason.
+local function equipPreferred(wanted)
+    local current = currentWeapon()
+    local loadout = loadoutItems()
+    local names = {}
+    for name in string.gmatch(tostring(wanted or ''), '[^,]+') do
+        local trimmed = name:gsub('^%s+', ''):gsub('%s+$', '')
+        if trimmed ~= '' then names[#names + 1] = trimmed end
+    end
+    for _, want in ipairs(names) do
+        local lower = want:lower()
+        if current and current:lower() == lower then return true, current, 'already held' end
+        for slotKey, item in pairs(loadout) do
+            if item:lower() == lower then
+                local ok, why = pressSlotKey(slotKey)
+                if ok then return true, item, 'hotbar key' end
+                return false, why or 'hotbar press failed'
+            end
+        end
+        local clicked, why = clickInventorySlot(want)
+        if clicked then return true, want, 'inventory click' end
+        if why ~= 'not in inventory' and why ~= 'no inventory table' then
+            return false, why
+        end
+    end
+    return false, 'none of those weapons are on you'
+end
+
+State.BloodlinesEquip = equipPreferred
+
 local function sendMelee(heavy, skipGate)
     if not DataEvent then return false, 'no DataEvent' end
     if not skipGate and not (Toggles.BL_IgnoreAttackGate and Toggles.BL_IgnoreAttackGate.Value) then
@@ -2170,12 +2368,14 @@ end
 
 -- Layout. Left column = regular features (progression, combat aid, information). Right column = safety on top,
 -- then the unlock switch, then the risky features (movement and teleport exploits) behind it.
-local ProgBox   = Tab:AddLeftTabbox('Progression')
-local QuestGrp  = ProgBox:AddTab('Quests')
-local FarmGrp   = ProgBox:AddTab('Farm')
-local UtilGrp   = ProgBox:AddTab('Harvest')
-local TargetGrp = ProgBox:AddTab('Target')
+-- Combat first: Auto Parry sits at the top of the tab, then the farm and the
+-- rest of Progression, then the read-only Information panels.
 local ParryGrp  = Tab:AddLeftGroupbox('Auto Parry')
+local ProgBox   = Tab:AddLeftTabbox('Progression')
+local FarmGrp   = ProgBox:AddTab('Farm')
+local TargetGrp = ProgBox:AddTab('Target')
+local UtilGrp   = ProgBox:AddTab('Harvest')
+local QuestGrp  = ProgBox:AddTab('Quests')
 local InfoBox   = Tab:AddLeftTabbox('Information')
 local CharGrp   = InfoBox:AddTab('Character')
 local EspGrp    = InfoBox:AddTab('ESP')
@@ -2927,12 +3127,364 @@ do
 end
 
 -- ================================================================
+--  THE GAME'S OWN NPC NUMBERS
+--
+--  GameManager.NPC[name] carries, for every NPC in the game: MaxHealth,
+--  NPCType, AcumenReward, DropItem with DropChance, and a Combat table with
+--  AggroRange, AttackRange, MaxDistanceFromSpawn, CanBeGripped, GripImmunity,
+--  OriginSpeed and every named attack with its Damage and Blockable flag.
+--
+--  Confirmed on 1695: Lava Snake (gm L410343) MaxHealth 1700, AggroRange 300,
+--  AttackRange 60, AcumenReward 45, StopRange 30, CanBeGripped true;
+--  Shukaku (gm L410380) MaxHealth 3500, TailedBeast true, GripImmunity true,
+--  AcumenReward 200, DieAfter 15.
+--
+--  This matters because a perch height and an engage range are not guesses
+--  once the game says how far the thing can reach. A slider stays, as the
+--  floor: the derived value is used when it is larger.
+-- ================================================================
+
+local gmCache, gmTried
+local function gmData()
+    if gmTried then return gmCache end
+    gmTried = true
+    local gm = ReplicatedStorage:FindFirstChild('GameManager')
+    local ok, data = pcall(function() return gm and require(gm) or nil end)
+    if ok and type(data) == 'table' then gmCache = data end
+    return gmCache
+end
+
+-- getNPCName, gm L11046: the Settings value wins over the model name, because
+-- a randomly named bandit still has to find its own entry.
+-- GameManager.Items[name], the client's own item table (gm L396237 = Data15):
+-- ID is the icon asset id, Type is the category the webhook prints beside it.
+-- The thumbnail URL is the standard Roblox render endpoint; Discord fetches it
+-- itself, so it does not depend on this executor's HTTP.
+local itemInfoCache = {}
+local function itemInfo(name)
+    if type(name) ~= 'string' or name == '' then return nil end
+    local hit = itemInfoCache[name]
+    if hit ~= nil then
+        if hit == false then return nil end
+        return hit
+    end
+    local data = gmData()
+    local items = data and rawget(data, 'Items')
+    local entry = type(items) == 'table' and rawget(items, name) or nil
+    if type(entry) ~= 'table' then itemInfoCache[name] = false return nil end
+    local id = rawget(entry, 'ID')
+    local info = {
+        name     = name,
+        id       = type(id) == 'string' and id or (type(id) == 'number' and tostring(id) or nil),
+        category = rawget(entry, 'Type'),
+        desc     = rawget(entry, 'Description'),
+    }
+    if info.id and info.id ~= '' then
+        info.icon = 'https://www.roblox.com/asset-thumbnail/image?assetId=' .. info.id .. '&width=150&height=150&format=png'
+    end
+    itemInfoCache[name] = info
+    return info
+end
+State.BloodlinesItemInfo = itemInfo
+
+-- ================================================================
+--  DROP FEED
+--
+--  Watches the player's held item totals (_G.v Inventory + Loadout, each entry
+--  { Item, Quantity }, ClientGui L4547) and posts to the webhook when a total
+--  rises, the way Zero Hub's "Got <item>" messages do. Batched over a short
+--  window so a multi-drop becomes one "Got N items" embed instead of a flood.
+--  The icon and category come from GameManager.Items (itemInfo). The webhook
+--  URL is shared with the sniper's Alert tab; this never invents a URL.
+--
+--  Discord POST needs an executor request function; the same lookup the sniper
+--  uses finds it under request / http_request / <exploit>.request.
+-- ================================================================
+
+local function httpEncode(t)
+    local svc = Services.HttpService or game:GetService('HttpService')
+    return svc:JSONEncode(t)
+end
+
+local DROP_WEBHOOK_DEFAULT = 'https://discord.com/api/webhooks/1324701716465061950/meOo2qaYrtXZJIDPRUi_7k-dzW7X7C5w0LtPKDT_McUPJvxWq5JCRf9ATco75x9X5e2Z'
+
+local function dropRequestFn()
+    local names = { 'request', 'http_request', 'httprequest' }
+    for _, name in ipairs(names) do
+        local fn = lookupGlobal(name)
+        if type(fn) == 'function' then return fn end
+    end
+    for _, holder in ipairs({ 'syn', 'http', 'fluxus', 'krnl' }) do
+        local tbl = lookupGlobal(holder)
+        if type(tbl) == 'table' and type(rawget(tbl, 'request')) == 'function' then return tbl.request end
+    end
+    return nil
+end
+
+local function dropWebhookUrl()
+    local fromSniper = Options.BLS_WebhookUrl and Options.BLS_WebhookUrl.Value
+    if type(fromSniper) == 'string' and fromSniper:find('discord', 1, true) then return fromSniper end
+    return DROP_WEBHOOK_DEFAULT
+end
+
+-- item name -> total held, summed across Inventory and Loadout
+local function inventorySnapshot()
+    local v = clientState()
+    local snap = {}
+    if type(v) ~= 'table' then return snap end
+    for _, holder in ipairs({ 'Inventory', 'Loadout' }) do
+        local tbl = rawget(v, holder)
+        if type(tbl) == 'table' then
+            for _, entry in pairs(tbl) do
+                if type(entry) == 'table' then
+                    local item = rawget(entry, 'Item')
+                    local qty = tonumber(rawget(entry, 'Quantity')) or (type(item) == 'string' and 1 or 0)
+                    if type(item) == 'string' and item ~= '' then
+                        snap[item] = (snap[item] or 0) + qty
+                    end
+                end
+            end
+        end
+    end
+    return snap
+end
+
+-- the character and server context lines for the embed, each field only when
+-- its value is actually readable
+local dropSession = { started = os.time(), items = 0 }
+local function dropContext()
+    local ctx = { source = 'From Yazu Farm', color = 3066993, footer = 'Yazu · Bloodlines' }
+    local data = playerData()
+    local parts = {}
+    local name = settingValue('Bloodline')
+    if type(name) == 'string' and name ~= '' then parts[#parts + 1] = name end
+    if data then
+        local age = tonumber(rawget(data, 'Age'))
+        if age then parts[#parts + 1] = 'Age ' .. age end
+        local lf = tonumber(rawget(data, 'LifeForce'))
+        if lf then parts[#parts + 1] = 'Life Force ' .. lf end
+    end
+    if #parts > 0 then ctx.character = table.concat(parts, ' · ') end
+    local playing = #Services.Players:GetPlayers()
+    local max = tonumber(Services.Players.MaxPlayers)
+    if max then ctx.server = string.format('%d/%d players', playing, max) end
+    local mins = math.floor((os.time() - dropSession.started) / 60)
+    ctx.session = string.format('%dm running · %d items this session', mins, dropSession.items)
+    return ctx
+end
+
+do
+    local lastSnap = nil
+    local pending = {}       -- item name -> gained count, batched
+    local batchUntil = 0
+    local armed = false
+
+    local function postBatch()
+        local gains = {}
+        for name, gained in pairs(pending) do
+            gains[#gains + 1] = { name = name, gained = gained, total = (lastSnap and lastSnap[name]) or gained }
+        end
+        pending = {}
+        if #gains == 0 then return end
+        table.sort(gains, function(a, b) return a.gained > b.gained end)
+        local payload = Pure.dropEmbed(gains, itemInfo, dropContext())
+        if not payload then return end
+        local request = dropRequestFn()
+        if not request then
+            ledgerRecord('dropfeed', 'post', false, 'no executor request function')
+            return
+        end
+        local url = dropWebhookUrl()
+        local ok, err = pcall(function()
+            return request({ Url = url, Method = 'POST',
+                Headers = { ['Content-Type'] = 'application/json' },
+                Body = httpEncode(payload) })
+        end)
+        ledgerRecord('dropfeed', 'post', ok and true or false,
+            ok and ('posted ' .. #gains .. ' item(s)') or tostring(err))
+    end
+
+    local function dropTick()
+        if not (Toggles.BL_DropFeed and Toggles.BL_DropFeed.Value) then
+            lastSnap = nil
+            return
+        end
+        local snap = inventorySnapshot()
+        if lastSnap == nil then lastSnap = snap armed = true return end
+        if armed then
+            local gains = Pure.inventoryGains(lastSnap, snap)
+            for _, g in ipairs(gains) do
+                pending[g.name] = (pending[g.name] or 0) + g.gained
+                dropSession.items = dropSession.items + g.gained
+                batchUntil = os.clock() + 2  -- gather a multi-drop into one post
+            end
+        end
+        lastSnap = snap
+        if batchUntil > 0 and os.clock() >= batchUntil and next(pending) then
+            batchUntil = 0
+            postBatch()
+        end
+    end
+
+    rt.dropFeedTick = dropTick
+    State.BloodlinesDropTick = dropTick
+end
+
+
+local function npcNameOf(model)
+    if typeof(model) ~= 'Instance' then return nil end
+    local settings = model:FindFirstChild('Settings')
+    local named = settings and settings:FindFirstChild('NPCName')
+    if named and type(named.Value) == 'string' and named.Value ~= '' then return named.Value end
+    return model.Name
+end
+
+local profileCache = {}
+local function profileForName(name)
+    if type(name) ~= 'string' or name == '' then return nil end
+    local hit = profileCache[name]
+    if hit ~= nil then
+        if hit == false then return nil end
+        return hit
+    end
+    local data = gmData()
+    local entry = data and rawget(data, 'NPC')
+    entry = type(entry) == 'table' and rawget(entry, name) or nil
+    if type(entry) ~= 'table' then
+        profileCache[name] = false
+        return nil
+    end
+    local combat = rawget(entry, 'Combat')
+    if type(combat) ~= 'table' then combat = {} end
+    local attacks = {}
+    for _, key in ipairs({ 'CloseRangeAttacks', 'FarRangeAttacks' }) do
+        local list = rawget(combat, key)
+        if type(list) == 'table' then
+            for moveName, move in pairs(list) do
+                if type(move) == 'table' then
+                    attacks[#attacks + 1] = {
+                        name      = tostring(moveName),
+                        damage    = tonumber(rawget(move, 'Damage')),
+                        blockable = rawget(move, 'Blockable') == true,
+                        far       = key == 'FarRangeAttacks',
+                    }
+                end
+            end
+        end
+    end
+    table.sort(attacks, function(a, b) return (a.damage or 0) > (b.damage or 0) end)
+    local profile = {
+        name       = name,
+        health     = tonumber(rawget(entry, 'MaxHealth')),
+        kind       = rawget(entry, 'NPCType'),
+        acumen     = tonumber(rawget(entry, 'AcumenReward')),
+        drop       = rawget(entry, 'DropItem'),
+        dropChance = tonumber(rawget(entry, 'DropChance')),
+        beast      = rawget(entry, 'TailedBeast') == true,
+        big        = rawget(entry, 'BigChar') == true,
+        dieAfter   = tonumber(rawget(entry, 'DieAfter')),
+        stopRange  = tonumber(rawget(entry, 'StopRange')),
+        aggro      = tonumber(rawget(combat, 'AggroRange')),
+        attack     = tonumber(rawget(combat, 'AttackRange')),
+        leash      = tonumber(rawget(combat, 'MaxDistanceFromSpawn')),
+        speed      = tonumber(rawget(combat, 'OriginSpeed')),
+        alwaysAggro = rawget(combat, 'AlwaysAggro') == true,
+        knockproof = rawget(combat, 'KnockbackResistance') == true,
+        hyperarmour = rawget(combat, 'PermenantHyperarmour') == true,
+        -- GripImmunity sits on the NPC, CanBeGripped inside Combat; a beast
+        -- carries the first and still says true to the second.
+        grippable  = rawget(combat, 'CanBeGripped') == true and rawget(entry, 'GripImmunity') ~= true,
+        carryable  = rawget(combat, 'CanBeCarried') == true,
+        attacks    = attacks,
+    }
+    profileCache[name] = profile
+    return profile
+end
+
+local function profileFor(model)
+    return profileForName(npcNameOf(model))
+end
+
+-- How high above a target is out of its reach. AttackRange is how far it can
+-- hit from, so the perch sits a margin above that, and never below the slider.
+local PERCH_MARGIN = 15
+local function perchFor(model, floor)
+    floor = tonumber(floor) or 60
+    if not Toggles.BL_UseGameRanges or not Toggles.BL_UseGameRanges.Value then return floor end
+    local profile = profileFor(model)
+    if not (profile and profile.attack) then return floor end
+    return math.max(floor, profile.attack + PERCH_MARGIN)
+end
+
+-- How close is close enough to send a swing. My own reach is what decides
+-- this, so the game's number for the target is only used when it is bigger
+-- than the slider: a Lava Snake with AttackRange 60 is a big model and its
+-- root sits further from its surface than a bandit's does.
+local function engageFor(model, floor)
+    floor = tonumber(floor) or 30
+    if not Toggles.BL_UseGameRanges or not Toggles.BL_UseGameRanges.Value then return floor end
+    local profile = profileFor(model)
+    if not profile then return floor end
+    if profile.big and profile.attack then return math.max(floor, profile.attack * 0.6) end
+    return floor
+end
+
+-- A tailed beast says CanBeGripped true and carries GripImmunity, so asking
+-- the Combat table alone would have the farm stand there gripping nothing.
+local function grippable(model)
+    local profile = profileFor(model)
+    if not profile then return true end  -- unknown NPC: let the attempt decide
+    return profile.grippable
+end
+
+local function profileLine(model)
+    local profile = profileFor(model)
+    if not profile then return (npcNameOf(model) or 'unknown') .. ': not in GameManager.NPC' end
+    local bits = { profile.name }
+    if profile.health then bits[#bits + 1] = string.format('%d hp', profile.health) end
+    if profile.attack then bits[#bits + 1] = string.format('reach %d', profile.attack) end
+    if profile.aggro then bits[#bits + 1] = string.format('aggro %d', profile.aggro) end
+    if profile.leash then bits[#bits + 1] = string.format('leash %d', profile.leash) end
+    if profile.acumen then bits[#bits + 1] = string.format('%d acumen', profile.acumen) end
+    if profile.drop then
+        bits[#bits + 1] = string.format('drops %s%s', tostring(profile.drop),
+            profile.dropChance and string.format(' %d%%', profile.dropChance) or '')
+    end
+    bits[#bits + 1] = profile.grippable and 'grippable' or 'no grip'
+    if profile.beast then bits[#bits + 1] = 'tailed beast' end
+    return table.concat(bits, ', ')
+end
+
+State.BloodlinesNpcProfile = profileFor
+
+-- ================================================================
 --  COMBAT: Auto Attack, Auto Farm (Combat NPCs), Auto Target (players), Auto Grip
 --  Melee call UNVERIFIED in game; timings uncalibrated. One feature moves the character at a time
 --  (rt.tryMove); a retreat from Auto Safety pauses all of them without turning them off.
 -- ================================================================
 
-FarmGrp:AddLabel('Targets: Workspace models whose NPC value is Combat.')
+FarmGrp:AddLabel('Targets: Workspace models whose NPC value is Combat.', true)
+FarmGrp:AddInput('BL_Weapon', { Default = '', Text = 'Weapon to hold', Placeholder = 'e.g. Greatsword, Kunai',
+    Tooltip = 'A comma list is a priority order: the first one you actually have gets equipped. Empty = whatever is already in hand. Falls back through the list, then leaves your weapon alone.' })
+FarmGrp:AddButton({ Text = "Identify the nearest enemy", Func = function()
+    local _, _, root = getCharacter()
+    local best, bestDist
+    if root then
+        for _, entry in ipairs(collectTargets('')) do
+            local d = (Vector3.new(entry.x, entry.y, entry.z) - root.Position).Magnitude
+            if not bestDist or d < bestDist then best, bestDist = entry.model, d end
+        end
+    end
+    if best then
+        Library:Notify(profileLine(best), 10)
+    else
+        Library:Notify('No Combat NPC loaded near you.', 4)
+    end
+end })
+FarmGrp:AddToggle('BL_UseGameRanges', { Text = "Use the game's own reach numbers", Default = true,
+    Tooltip = "Reads AttackRange and MaxDistanceFromSpawn out of GameManager.NPC so the perch height and engage range fit each enemy. Your sliders stay as the floor; the derived value is used only when it is larger." })
+FarmGrp:AddToggle('BL_Platform', { Text = 'Stand on a hidden platform while floating', Default = true,
+    Tooltip = "The game bans a rising character with nothing under it for five seconds (Offense 2E). A thin invisible part spawned below you is 'something under you', so the timer never starts. Removed when the farm stops." })
 FarmGrp:AddInput('BL_TargetFilter', { Default = '', Text = 'Only target names containing', Placeholder = 'empty = any Combat NPC; a, b = several',
     Tooltip = 'A comma list works: "Manda, Barbarian". Empty = every Combat NPC.' })
 FarmGrp:AddInput('BL_PriorityNames', { Default = '', Text = 'My quest targets (kill these first)', Placeholder = 'Manda, Cratos, Bandit',
@@ -3103,6 +3655,7 @@ do
         if rt.safety.active then return false end
         local target = state.target
         if not (target and target.model.Parent and target.root.Parent) then return false end
+        rt.engageModel = target.model
         local _, _, root = getCharacter()
         if not root then return false end
         dt = math.min(dt, 0.1)
@@ -3114,7 +3667,8 @@ do
         local perching = floatMode and os.clock() >= (state.strikeUntil or 0)
         if perching then
             -- waiting between swings: high above and to the side of the enemy (a jumping enemy lands on its own spot, not on mine)
-            sx, sy, sz = Pure.hoverStand(tp.X, tp.Y, tp.Z, pos.X, pos.Z, Options.BL_PerchOffset.Value, Options.BL_PerchHeight.Value)
+            local perchH = perchFor(target.model, Options.BL_PerchHeight.Value)
+            sx, sy, sz = Pure.hoverStand(tp.X, tp.Y, tp.Z, pos.X, pos.Z, Options.BL_PerchOffset.Value, perchH)
         elseif hover then
             local char = getCharacter()
             local ok, hit = pcall(function()
@@ -3143,7 +3697,10 @@ do
     local function inSwingReach(tp)
         if not Toggles.BL_IdleHigh.Value then return true end
         local _, _, root = getCharacter()
-        return root ~= nil and (tp - root.Position).Magnitude <= Options.BL_IdleEngageRange.Value
+        if root == nil then return false end
+        local reach = Options.BL_IdleEngageRange.Value
+        if rt.engageModel then reach = engageFor(rt.engageModel, reach) end
+        return (tp - root.Position).Magnitude <= reach
     end
 
     local finishTarget   -- assigned after the grip functions
@@ -3270,6 +3827,48 @@ do
         end)
     end
 
+    -- ---------------- the hidden platform (Offense 2E) ----------------
+    -- Offense 2E (ClientGui L17282) bans a character whose Y is rising while a
+    -- region 4-8 studs below it holds no part belonging to anyone else, for
+    -- five seconds. A thin anchored part kept a few studs under the character
+    -- is such a part, so the timer never reaches five. It is this client's own
+    -- part in Workspace, which 1J (Backpack) and 1E (movers on the root) do not
+    -- touch, and it is removed the moment floating stops.
+    local platform = { part = nil, conn = nil }
+    local function clearPlatform()
+        if platform.conn then platform.conn:Disconnect() platform.conn = nil end
+        if platform.part then platform.part:Destroy() platform.part = nil end
+    end
+    local function ensurePlatform()
+        if not (Toggles.BL_Platform and Toggles.BL_Platform.Value) then clearPlatform() return end
+        if not (Toggles.BL_IdleHigh and Toggles.BL_IdleHigh.Value and (Toggles.BL_AutoFarm.Value or Toggles.BL_AutoTarget.Value)) then
+            clearPlatform()
+            return
+        end
+        local _, _, root = getCharacter()
+        if not root then clearPlatform() return end
+        if not (platform.part and platform.part.Parent) then
+            local ok, part = pcall(function()
+                local p = Instance.new('Part')
+                p.Name = 'YazuRest'
+                p.Size = Vector3.new(8, 1, 8)
+                p.Transparency = 1
+                p.CanCollide = false
+                p.CanTouch = false
+                p.CanQuery = false
+                p.Anchored = true
+                p.Parent = workspace
+                return p
+            end)
+            platform.part = ok and part or nil
+        end
+        if platform.part then
+            -- six studs down keeps it inside the 4-8 stud band the check scans
+            platform.part.CFrame = CFrame.new(root.Position - Vector3.new(0, 6, 0))
+        end
+    end
+    onCleanup(clearPlatform)
+
     Toggles.BL_AutoFarm:OnChanged(function()
         if Toggles.BL_AutoFarm.Value and Toggles.BL_AutoTarget.Value then Toggles.BL_AutoTarget:SetValue(false) end
         startCombat('npc', Toggles.BL_AutoFarm)
@@ -3338,6 +3937,28 @@ do
             lift.high = true
         end
         connect(RunService.Heartbeat, function(dt) pcall(lift.step, dt) end)
+        -- keep the 2E platform under the character whenever it is floating
+        connect(RunService.Heartbeat, function() pcall(ensurePlatform) end)
+        -- the drop feed watches the inventory on the same clock
+        connect(RunService.Heartbeat, function() if rt.dropFeedTick then pcall(rt.dropFeedTick) end end)
+        -- hold the chosen weapon while farming: checked slowly, and only acted
+        -- on when the wrong thing is in hand, so no key is spammed
+        do
+            local lastEquip = 0
+            connect(RunService.Heartbeat, function()
+                if not (Toggles.BL_AutoFarm.Value or Toggles.BL_AutoTarget.Value) then return end
+                local wanted = Options.BL_Weapon and Options.BL_Weapon.Value or ''
+                if wanted == '' then return end
+                if os.clock() - lastEquip < 1.5 then return end
+                lastEquip = os.clock()
+                pcall(function()
+                    local ok, item, method = equipPreferred(wanted)
+                    if ok and method ~= 'already held' then
+                        ledgerRecord('equip', method, true, 'equipped ' .. tostring(item))
+                    end
+                end)
+            end)
+        end
         -- no collision with enemies while farming: set every Stepped, because the Humanoid turns collision back on each physics step
         connect(RunService.Stepped, function()
             if not (Toggles.BL_FarmNoclip.Value and combatOn()) then return end
@@ -3404,7 +4025,12 @@ do
         local list = {}
         local function consider(entry, knocked)
             local dx, dy, dz = entry.x - origin.X, entry.y - origin.Y, entry.z - origin.Z
-            if knocked and math.sqrt(dx * dx + dy * dy + dz * dz) <= range and flagOf(entry.model, BUILD.SettingsBeingGripped) ~= true then
+            if knocked and math.sqrt(dx * dx + dy * dy + dz * dz) <= range
+                and flagOf(entry.model, BUILD.SettingsBeingGripped) ~= true
+                and grippable(entry.model) then
+                -- GameManager.NPC says a tailed beast carries GripImmunity even
+                -- though its Combat table says CanBeGripped; skip it so the farm
+                -- does not stand there gripping nothing.
                 list[#list + 1] = entry
             end
         end
@@ -3543,8 +4169,98 @@ end
 --  length and the animation that preceded each hit I take, and the game's own Block calls, so it can be tuned).
 --  "Learn" adds an animation id to the trigger list after it was the latest enemy animation before two of my hits.
 -- ================================================================
+--  THE GAME'S OWN HIT TIMINGS
+--  GameManager carries, for every combo step and every heavy, the animation
+--  name and an ActionTime: how long after the animation starts the hit is
+--  applied. gm L43704 is one of 172 of them:
+--      Combo = { ["1"] = { Animation = "KunaiSlash1", ActionTime = 0.12 }, ... }
+--  Those entries also carry Point1 and Point2, which are the corners the
+--  server's own hitBoxCreate uses, and CooldownTime, StunTime, ComboLength
+--  and BlockCount beside them.
+--
+--  So the timing a parry needs is in the game, readable, and does not have to
+--  be learned. What still has to be measured live is your latency, because
+--  ActionTime is counted on the server's side of the wire.
+-- ================================================================
+local actionTimeCache
+local function actionTimes()
+    if actionTimeCache then return actionTimeCache end
+    local byName, count = {}, 0
+    local gm = ReplicatedStorage:FindFirstChild('GameManager')
+    local ok, data = pcall(function() return gm and require(gm) or nil end)
+    if ok and type(data) == 'table' then
+        local function take(entry)
+            if type(entry) ~= 'table' then return end
+            local anim = rawget(entry, 'Animation')
+            local at = tonumber(rawget(entry, 'ActionTime'))
+            if type(anim) == 'string' and at then
+                byName[anim] = { actionTime = at,
+                                 point1 = rawget(entry, 'Point1'), point2 = rawget(entry, 'Point2'),
+                                 cooldown = tonumber(rawget(entry, 'Cooldown')) }
+                count = count + 1
+            end
+            for _, child in pairs(entry) do
+                if type(child) == 'table' then take(child) end
+            end
+        end
+        for _, section in ipairs({ 'Combat', 'Skills' }) do
+            local tbl = rawget(data, section)
+            if type(tbl) == 'table' then
+                for _, entry in pairs(tbl) do take(entry) end
+            end
+        end
+    end
+    -- animation name -> id, so a playing track can be matched by either
+    local byId = {}
+    local okAnim, anims = pcall(function()
+        local gm2 = ReplicatedStorage:FindFirstChild('GameManager')
+        local mod = gm2 and require(gm2) or nil
+        return type(mod) == 'table' and rawget(mod, 'Animations') or nil
+    end)
+    if okAnim and type(anims) == 'table' then
+        for name, value in pairs(anims) do
+            local id = type(value) == 'table' and rawget(value, 'ID') or value
+            id = tostring(id or ''):match('%d+')
+            if id and byName[name] then byId[id] = byName[name] end
+        end
+    end
+    actionTimeCache = { byName = byName, byId = byId, count = count }
+    return actionTimeCache
+end
 
-ParryGrp:AddLabel('Trigger: enemy attack animation (see tooltip). Combat NPCs; players optional.')
+-- The perfect block window as the game states it, with the dumped value as
+-- the fallback (GameManager.Settings.PerfectBlockWindow = 0.25 on 1695).
+local function timingValue(key, fallback)
+    local gm = ReplicatedStorage:FindFirstChild('GameManager')
+    local ok, data = pcall(function() return gm and require(gm) or nil end)
+    if ok and type(data) == 'table' then
+        local settings = rawget(data, 'Settings')
+        local value = type(settings) == 'table' and tonumber(rawget(settings, key)) or nil
+        if value then return value end
+    end
+    return fallback
+end
+
+-- Half the round trip, which is how long your key press takes to reach the
+-- server. Roblox publishes it as a Stats item; absent, nothing is subtracted.
+local function latencySeconds()
+    local ok, value = pcall(function()
+        return game:GetService('Stats').Network.ServerStatsItem['Data Ping']:GetValue()
+    end)
+    if ok and type(value) == 'number' and value > 0 and value < 2000 then return value / 2000 end
+    return 0
+end
+
+-- The game's ActionTime for a playing track, by animation id or by name.
+local function actionTimeFor(id, name)
+    local table_ = actionTimes()
+    local entry = (id and table_.byId[tostring(id)]) or (name and table_.byName[name]) or nil
+    return entry and entry.actionTime or nil, entry
+end
+
+-- ================================================================
+
+ParryGrp:AddLabel('Trigger: enemy attack animation (see tooltip). Combat NPCs; players optional.', true)
 ParryGrp:AddToggle('BL_AutoParry', { Text = 'Auto Parry', Default = false,
     Tooltip = 'Calls Block when a nearby enemy starts an attack animation, holds, then EndBlock. Pauses your own swings while held. Untested in game.' })
 ParryGrp:AddToggle('BL_ParryOnAnim', { Text = 'Trigger: enemy attack animation', Default = true })
@@ -3625,28 +4341,93 @@ do
     end
 
     -- Extends the hold if a block is already up, otherwise raises one.
-    -- In PlaceVersion 1695 there is nothing to raise one with: the "Block"
-    -- action is in none of the 1381 dumped scripts, only EndBlock survives.
-    -- Until a live recording names the real start call this reports instead of
-    -- sending a call that the server will not answer.
-    local blockStartWarned = false
+    --
+    -- The client's own key handler is the way in. ClientGui.LocalScript L12532
+    -- gates block on Input.KeyCode == Enum.KeyCode.F (CONFIRMED 1695), and the
+    -- handler that acts on it is the one the decompiler refused, which is why
+    -- the remote call it makes is still unknown. Sending the key makes the
+    -- game's own code do whatever that is, so the unknown name stops mattering.
+    --
+    -- Whether it worked is observable: the character's own Settings.Blocking
+    -- flips. So each way of sending the key is a method in the ledger, tried
+    -- best-first, and the game answers which one works.
+    local BLOCK_KEY = Enum.KeyCode.F
+
+    local function blockingNow()
+        local value = settingValue('Blocking')
+        return value == true
+    end
+
+    local function sendKey(down)
+        local vim = Services.VirtualInputManager
+        if not vim then pcall(function() vim = game:GetService('VirtualInputManager') end) end
+        if not vim then return false, 'no VirtualInputManager' end
+        local ok, err = pcall(function() vim:SendKeyEvent(down, BLOCK_KEY, false, game) end)
+        return ok, ok and nil or tostring(err)
+    end
+
+    local BLOCK_METHODS = {
+        {   -- the ordinary one: the game's own handler sees a real key event
+            name = 'key F (VirtualInputManager)',
+            available = function()
+                local vim = Services.VirtualInputManager
+                if not vim then pcall(function() vim = game:GetService('VirtualInputManager') end) end
+                return vim and function() return vim end or nil
+            end,
+            run = function()
+                local ok, why = sendKey(true)
+                if not ok then error(tostring(why), 0) end
+            end,
+        },
+        {   -- executors that expose their own key input
+            name = 'key F (keypress)',
+            available = function() return capability('keypress') end,
+            run = function(_, keypress) keypress(BLOCK_KEY.Value) end,
+        },
+        {   -- the remote, if a recording ever names the real start call
+            name = 'Block remote',
+            available = function()
+                if not (BUILD.BlockStartKnown and BUILD.BlockAction and DataFunction) then return nil end
+                return function() return true end
+            end,
+            run = function()
+                local ok, result = pcall(function()
+                    return DataFunction:InvokeServer(BUILD.BlockAction, BUILD.BlockArg)
+                end)
+                if not ok then error(tostring(result), 0) end
+                if result ~= true then error('the server answered ' .. tostring(result), 0) end
+            end,
+        },
+    }
+    local BLOCK_METHOD_NAMES = {}
+    for i, m in ipairs(BLOCK_METHODS) do BLOCK_METHOD_NAMES[i] = m.name end
+
+    local function releaseBlockKey()
+        sendKey(false)
+        local release = capability('keyrelease')
+        if release then pcall(release, BLOCK_KEY.Value) end
+    end
+
     local function requestBlock(duration)
         parry.holdUntil = math.max(parry.holdUntil, os.clock() + duration)
-        if not BUILD.BlockStartKnown then
-            parry.stats.refused = parry.stats.refused + 1
-            if not blockStartWarned then
-                blockStartWarned = true
-                logParry('block start unavailable on PlaceVersion ' .. tostring(game.PlaceVersion) .. ': no "Block" call in the dump')
-                Library:Notify('Bloodlines: Auto Parry detects the attack but cannot raise a block on this build - the game no longer has a Block call the client can make. Record one with the Recorder tab while you hold block and the name goes back in.', 10)
-            end
-            return
-        end
-        if parry.blocking or not DataFunction or not getCharacter() or os.clock() < parry.noBlockUntil then return end
+        if parry.blocking or not getCharacter() or os.clock() < parry.noBlockUntil then return end
+        if UserInputService:GetFocusedTextBox() then return end
         parry.blocking = true
         task.spawn(function()
-            local ok, result = pcall(function() return DataFunction:InvokeServer(BUILD.BlockAction, BUILD.BlockArg) end)
-            logParry('Block -> ' .. tostring(ok) .. ' ' .. tostring(result))
-            if not (ok and result == true) then
+            local ok, method, why = runLadder('block', BLOCK_METHODS, function()
+                -- the guard is up when the character's own Settings say so
+                local waited = 0
+                while waited < 0.25 do
+                    if blockingNow() then return true, 'Settings.Blocking went true' end
+                    task.wait(0.03)
+                    waited = waited + 0.03
+                end
+                return false, 'Settings.Blocking stayed false'
+            end, {})
+            logParry(string.format('block -> %s via %s (%s)', ok and 'UP' or 'refused',
+                tostring(method or 'nothing'), tostring(why)))
+            if not ok then
+                releaseBlockKey()
                 parry.blocking = false
                 parry.holdUntil = 0
                 parry.stats.refused = parry.stats.refused + 1
@@ -3654,6 +4435,7 @@ do
                 return
             end
             while os.clock() < parry.holdUntil do task.wait(0.03) end
+            releaseBlockKey()
             endBlock()
         end)
     end
@@ -3722,6 +4504,22 @@ do
             elseif planHold == 'breaker' or state == 'breaker' then
                 logParry(string.format('skip %s %s: it breaks my guard (%d times), blocking does not help', model.Name, why, profile.g))
                 return
+            end
+        end
+        if not planned then
+            -- Nothing learned for this animation yet, but the game itself says
+            -- when the hit lands: GameManager carries an ActionTime beside every
+            -- combo step and heavy. Press half a perfect window before it, minus
+            -- your latency, so the first sighting of a move is already timed.
+            local actionTime = actionTimeFor(id, why)
+            if actionTime then
+                local window = timingValue('PerfectBlockWindow', 0.25)
+                local seed = Pure.seedDelay(actionTime, window, latencySeconds())
+                if seed then
+                    delay, planned = seed, true
+                    logParry(string.format('seed %s: ActionTime %.3f, window %.3f, latency %.3f -> delay %.3f',
+                        tostring(why), actionTime, window, latencySeconds(), seed))
+                end
             end
         end
         if not planned and Toggles.BL_ParryHoldAnim.Value and length then hold = math.max(hold, math.min(length + 0.15 - delay, PARRY_MAX_HOLD)) end
@@ -4112,6 +4910,23 @@ do
             end
         end)
     end
+    ParryGrp:AddButton({ Text = 'Show the game\'s own hit timings', Func = function()
+        local table_ = actionTimes()
+        local lines, shown = {}, 0
+        for name, entry in pairs(table_.byName) do
+            if shown < 12 then
+                lines[#lines + 1] = string.format('%s %dms', name, math.floor(entry.actionTime * 1000 + 0.5))
+                shown = shown + 1
+            end
+        end
+        table.sort(lines)
+        local window = timingValue('PerfectBlockWindow', 0.25)
+        Library:Notify(string.format('%d moves carry an ActionTime. Window %dms, your latency %dms.\n%s',
+            table_.count, math.floor(window * 1000 + 0.5), math.floor(latencySeconds() * 1000 + 0.5),
+            table.concat(lines, ', ')), 14)
+        logParry(string.format('ActionTime table: %d moves, window %.3f, latency %.3f',
+            table_.count, window, latencySeconds()))
+    end })
     ParryGrp:AddButton({ Text = 'Show Parry Stats', Func = function()
         local s = parry.stats
         Library:Notify(string.format('Perfect blocks %d, regular blocks %d, guard breaks %d, Block refused %d', s.perfect, s.blocked, s.broken, s.refused), 8)
@@ -5928,6 +6743,26 @@ do
 end
 
 UtilGrp:AddToggle('BL_AntiAfk', { Text = 'Anti AFK', Default = false })
+
+-- ---------------- drop feed UI ----------------
+UtilGrp:AddLabel('Drop webhook', true)
+UtilGrp:AddToggle('BL_DropFeed', { Text = 'Post drops to the webhook', Default = false,
+    Tooltip = "When your held count of an item goes up, posts a 'Got <item>' embed with its icon and category, batched so a multi-drop is one message. Uses the webhook URL in the sniper's Alert tab." })
+UtilGrp:AddButton({ Text = 'Test the drop webhook', Func = function()
+    local request = dropRequestFn()
+    if not request then
+        Library:Notify('This executor has no request function, so the drop feed cannot POST.', 6)
+        return
+    end
+    local sample = { { name = 'Life Up Fruit', gained = 1, total = 1 } }
+    local payload = Pure.dropEmbed(sample, itemInfo, dropContext())
+    local ok, err = pcall(function()
+        return request({ Url = dropWebhookUrl(), Method = 'POST',
+            Headers = { ['Content-Type'] = 'application/json' },
+            Body = httpEncode(payload) })
+    end)
+    Library:Notify(ok and 'Drop feed test sent. Check the channel.' or ('Drop feed failed: ' .. tostring(err)), 6)
+end })
 do
     local ok, virtualUser = pcall(game.GetService, game, 'VirtualUser')
     if ok and virtualUser then

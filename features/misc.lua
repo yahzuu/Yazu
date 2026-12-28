@@ -4,6 +4,14 @@
 
 return function(State, Tabs, Services, Library)
 
+-- Console noise: every diagnostic line in this file went to the console on
+-- every execute and every respawn. They are kept, behind a switch that is off
+-- by default; Misc > Misc > "Print debug lines to console" turns them back on.
+local MISC_DEBUG = false
+local function dprint(...)
+    if MISC_DEBUG then print(...) end
+end
+
 local RunService  = Services.RunService
 local Players     = Services.Players
 local LocalPlayer = Services.LocalPlayer
@@ -30,14 +38,14 @@ local REPLICATOR_FLAG = 'NextGenReplicatorEnabledWrite4'
 State.replicatorCompatible = false
 
 local function runCompatCheck()
-    print('[COMPAT] Starting compatibility check for: ' .. REPLICATOR_FLAG)
+    dprint('[COMPAT] Starting compatibility check for: ' .. REPLICATOR_FLAG)
 
     if type(setfflag) ~= 'function' then
         Library:Notify('[COMPAT] setfflag not available on this executor')
-        print('[COMPAT] FAIL — setfflag is not a function')
+        dprint('[COMPAT] FAIL — setfflag is not a function')
         return false
     end
-    print('[COMPAT] setfflag exists ✓')
+    dprint('[COMPAT] setfflag exists ✓')
 
     -- Save original value for restore (optional — only if getfflag available)
     local original = 'True'
@@ -45,12 +53,12 @@ local function runCompatCheck()
         local ok, val = pcall(getfflag, REPLICATOR_FLAG)
         if ok and val ~= nil then
             original = tostring(val)
-            print('[COMPAT] Current flag value: ' .. original)
+            dprint('[COMPAT] Current flag value: ' .. original)
         else
-            print('[COMPAT] getfflag exists but read failed — using default restore value: True')
+            dprint('[COMPAT] getfflag exists but read failed — using default restore value: True')
         end
     else
-        print('[COMPAT] getfflag not available — skipping read, will restore to True')
+        dprint('[COMPAT] getfflag not available — skipping read, will restore to True')
     end
 
     -- Test write — the only real compatibility gate
@@ -58,18 +66,18 @@ local function runCompatCheck()
 
     -- Restore original immediately regardless of result
     pcall(setfflag, REPLICATOR_FLAG, original)
-    print('[COMPAT] Restored flag to: ' .. original)
+    dprint('[COMPAT] Restored flag to: ' .. original)
 
     if not writeOk then
         Library:Notify('[COMPAT] Write failed — not compatible')
-        print('[COMPAT] FAIL — setfflag call threw an error')
+        dprint('[COMPAT] FAIL — setfflag call threw an error')
         State.replicatorCompatible = false
         return false
     end
 
     State.replicatorCompatible = true
     Library:Notify('[COMPAT] Compatible ✓ — ready to use desync features')
-    print('[COMPAT] PASS — flag is writable')
+    dprint('[COMPAT] PASS — flag is writable')
     return true
 end
 
@@ -77,7 +85,7 @@ end
 local nullStrikeActive = false
 local function runNullStrike()
     if not State.replicatorCompatible then return end
-    print("[NULL STRIKE] Initializing Packet Flood...")
+    dprint("[NULL STRIKE] Initializing Packet Flood...")
     
     task.spawn(function()
         while nullStrikeActive do
@@ -94,7 +102,7 @@ local function runNullStrike()
             setReplicatorDirect(false)
             task.wait(0.05) 
         end
-        print("[NULL STRIKE] Stopped.")
+        dprint("[NULL STRIKE] Stopped.")
     end)
 end
 
@@ -116,7 +124,7 @@ end
 
 local function wantReplication(open)
     replicationTarget = open
-    print('[REPLICATOR] Target set to: ' .. (open and 'OPEN' or 'CLOSED'))
+    dprint('[REPLICATOR] Target set to: ' .. (open and 'OPEN' or 'CLOSED'))
 end
 
 local function setReplicatorDirect(enabled)
@@ -172,7 +180,7 @@ local FORCED_REPLICATION_STATES = {
 local function forceSyncServerPos()
     if syncQueued then return end
     syncQueued = true
-    print('[SYNC] Forced state sync triggered — opening replication briefly')
+    dprint('[SYNC] Forced state sync triggered — opening replication briefly')
     task.spawn(function()
         while burstWindowOpen do RunService.Heartbeat:Wait() end
         forceSyncActive = true
@@ -181,12 +189,12 @@ local function forceSyncServerPos()
         local hrp = getLocalHRP()
         if hrp then
             State.frozenServerPos = hrp.Position
-            print('[SYNC] Server pos re-snapped to: ' .. tostring(State.frozenServerPos))
+            dprint('[SYNC] Server pos re-snapped to: ' .. tostring(State.frozenServerPos))
         end
         setReplicatorDirect(replicationTarget)
         forceSyncActive = false
         syncQueued      = false
-        print('[SYNC] Force sync complete')
+        dprint('[SYNC] Force sync complete')
     end)
 end
 
@@ -206,11 +214,11 @@ local function connectCharacterStateTracking(char)
     charStateConn = hum.StateChanged:Connect(function(_, newState)
         if not State.desyncActive then return end
         if FORCED_REPLICATION_STATES[newState] then
-            print('[SYNC] State changed to ' .. tostring(newState) .. ' — triggering forced sync')
+            dprint('[SYNC] State changed to ' .. tostring(newState) .. ' — triggering forced sync')
             forceSyncServerPos()
         end
     end)
-    print('[SYNC] Character state tracking connected')
+    dprint('[SYNC] Character state tracking connected')
 end
 
 -- ================================================================
@@ -246,7 +254,7 @@ local function startViz()
     end)
 
     connectCharacterStateTracking(LocalPlayer.Character)
-    print('[VIZ] Visualizer started')
+    dprint('[VIZ] Visualizer started')
 end
 
 local function stopViz()
@@ -254,7 +262,7 @@ local function stopViz()
     clientPart.Parent = nil
     serverPart.Parent = nil
     baitPart.Parent   = nil
-    print('[VIZ] Visualizer stopped')
+    dprint('[VIZ] Visualizer stopped')
 end
 
 -- ================================================================
@@ -278,28 +286,28 @@ local delayedLoopActive = false
 local function startDelayedLoop()
     if delayedLoopActive then return end
     delayedLoopActive = true
-    print('[DESYNC] Delayed loop started')
+    dprint('[DESYNC] Delayed loop started')
 
     task.spawn(function()
         while State.desyncActive and State.desyncMode == 'delayed' do
             -- Read interval fresh each cycle so slider changes take effect immediately
             local interval = Options.DelayedDesyncInterval and Options.DelayedDesyncInterval.Value or 5
-            print('[DESYNC] Next burst in ' .. interval .. 's')
+            dprint('[DESYNC] Next burst in ' .. interval .. 's')
 
             -- Accurate wait using os.clock to compensate for task.wait drift
             local waitStart = os.clock()
             task.wait(interval)
             local actualWait = os.clock() - waitStart
-            print('[DESYNC] Waited ' .. string.format('%.3f', actualWait) .. 's (target: ' .. interval .. 's)')
+            dprint('[DESYNC] Waited ' .. string.format('%.3f', actualWait) .. 's (target: ' .. interval .. 's)')
 
             if not State.desyncActive or State.desyncMode ~= 'delayed' then
-                print('[DESYNC] Loop exiting — desync disabled or mode changed')
+                dprint('[DESYNC] Loop exiting — desync disabled or mode changed')
                 break
             end
 
             while forceSyncActive do RunService.Heartbeat:Wait() end
 
-            print('[DESYNC] Opening replication burst...')
+            dprint('[DESYNC] Opening replication burst...')
             burstWindowOpen = true
             setReplicatorDirect(true)
 
@@ -308,29 +316,29 @@ local function startDelayedLoop()
             local hrp = getLocalHRP()
             if hrp then
                 State.frozenServerPos = hrp.Position
-                print('[DESYNC] Server pos updated to: ' .. tostring(State.frozenServerPos))
+                dprint('[DESYNC] Server pos updated to: ' .. tostring(State.frozenServerPos))
             else
-                print('[DESYNC] WARNING — no HRP found during burst')
+                dprint('[DESYNC] WARNING — no HRP found during burst')
             end
 
             setReplicatorDirect(false)
             burstWindowOpen = false
-            print('[DESYNC] Burst complete — replication locked again')
+            dprint('[DESYNC] Burst complete — replication locked again')
         end
 
         delayedLoopActive = false
-        print('[DESYNC] Delayed loop stopped')
+        dprint('[DESYNC] Delayed loop stopped')
     end)
 end
 
 local function stopDelayedLoop()
     burstWindowOpen   = false
     delayedLoopActive = false
-    print('[DESYNC] Delayed loop force-stopped')
+    dprint('[DESYNC] Delayed loop force-stopped')
 end
 
 local function pauseDesync()
-    print('[DESYNC] Pausing desync')
+    dprint('[DESYNC] Pausing desync')
     State.desyncActive    = false
     State.frozenServerPos = nil
     burstWindowOpen       = false
@@ -339,20 +347,20 @@ local function pauseDesync()
     stopDelayedLoop()
     wantReplication(true)
     Library:Notify('Desync OFF — replication restored')
-    print('[DESYNC] Paused — replication open')
+    dprint('[DESYNC] Paused — replication open')
 end
 
 local function resumeDesync()
     if not State.replicatorCompatible then
         Library:Notify('Run Compat Check first!')
-        print('[DESYNC] Blocked — not compatible')
+        dprint('[DESYNC] Blocked — not compatible')
         task.defer(function() Toggles.DesyncEnabled:SetValue(false) end)
         return
     end
     local hrp = getLocalHRP()
     if not hrp then
         Library:Notify('No character!')
-        print('[DESYNC] Blocked — no HRP')
+        dprint('[DESYNC] Blocked — no HRP')
         task.defer(function() Toggles.DesyncEnabled:SetValue(false) end)
         return
     end
@@ -364,8 +372,8 @@ local function resumeDesync()
     syncQueued            = false
     wantReplication(false)
 
-    print('[DESYNC] Started in mode: ' .. State.desyncMode)
-    print('[DESYNC] Initial frozen pos: ' .. tostring(State.frozenServerPos))
+    dprint('[DESYNC] Started in mode: ' .. State.desyncMode)
+    dprint('[DESYNC] Initial frozen pos: ' .. tostring(State.frozenServerPos))
 
     if State.desyncMode == 'delayed' then
         startDelayedLoop()
@@ -379,19 +387,19 @@ end
 local function initDesync()
     if not State.replicatorCompatible then
         Library:Notify('Run Compat Check first!')
-        print('[DESYNC] Init blocked — not compatible'); return
+        dprint('[DESYNC] Init blocked — not compatible'); return
     end
     if desyncInitialized then
         Library:Notify('Already initialized')
-        print('[DESYNC] Already initialized'); return
+        dprint('[DESYNC] Already initialized'); return
     end
     if not getLocalHRP() then
         Library:Notify('No character — spawn first')
-        print('[DESYNC] Init blocked — no character'); return
+        dprint('[DESYNC] Init blocked — no character'); return
     end
     desyncInitialized = true
     Library:Notify('Desync ready — use the Enable toggle')
-    print('[DESYNC] Initialized successfully')
+    dprint('[DESYNC] Initialized successfully')
 end
 
 -- ================================================================
@@ -404,7 +412,7 @@ local HIT_CONFUSION_RANGE  = 60
 
 local function startHitConfusion()
     if hitConfusionConn then hitConfusionConn:Disconnect(); hitConfusionConn = nil end
-    print('[HIT CONFUSION] Armed — watching for players within ' .. HIT_CONFUSION_RANGE .. ' studs')
+    dprint('[HIT CONFUSION] Armed — watching for players within ' .. HIT_CONFUSION_RANGE .. ' studs')
     hitConfusionConn = RunService.Heartbeat:Connect(function()
         if not State.hitConfusionArmed then return end
         local hrp = getLocalHRP(); if not hrp then return end
@@ -421,13 +429,13 @@ local function startHitConfusion()
             if not State.desyncActive then
                 if not State.hitConfusionFrozenAt then
                     State.hitConfusionFrozenAt = hrp.Position
-                    print('[HIT CONFUSION] Player in range — freezing server pos at: ' .. tostring(State.hitConfusionFrozenAt))
+                    dprint('[HIT CONFUSION] Player in range — freezing server pos at: ' .. tostring(State.hitConfusionFrozenAt))
                 end
                 if not replicatorIsOwned() then wantReplication(false) end
             end
         else
             if State.hitConfusionFrozenAt and not State.desyncActive then
-                print('[HIT CONFUSION] Player out of range — releasing replication')
+                dprint('[HIT CONFUSION] Player out of range — releasing replication')
                 State.hitConfusionFrozenAt = nil
                 if not replicatorIsOwned() then wantReplication(true) end
             end
@@ -440,7 +448,7 @@ local function stopHitConfusion()
     State.hitConfusionArmed    = false
     State.hitConfusionFrozenAt = nil
     if not State.desyncActive then wantReplication(true) end
-    print('[HIT CONFUSION] Disarmed')
+    dprint('[HIT CONFUSION] Disarmed')
 end
 
 -- ================================================================
@@ -455,14 +463,14 @@ local function stampBaitPosition()
     end
     local hrp = getLocalHRP()
     if not hrp then Library:Notify('No character!'); return end
-    print('[BAIT] Stamping position...')
+    dprint('[BAIT] Stamping position...')
     task.spawn(function()
         burstWindowOpen = true
         setReplicatorDirect(true)
         for _ = 1, 4 do RunService.Heartbeat:Wait() end
         State.baitPos    = hrp.Position
         State.baitActive = true
-        print('[BAIT] Stamped at: ' .. tostring(State.baitPos))
+        dprint('[BAIT] Stamped at: ' .. tostring(State.baitPos))
         if Toggles.DesyncVisualizer and Toggles.DesyncVisualizer.Value then
             baitPart.Parent = workspace
         end
@@ -481,7 +489,7 @@ local function clearBait()
         wantReplication(true)
     end
     Library:Notify('Bait cleared')
-    print('[BAIT] Cleared')
+    dprint('[BAIT] Cleared')
 end
 
 -- ================================================================
@@ -496,7 +504,7 @@ local lagStats = { injected = 0, total = 0, lastReset = os.clock() }
 local function startPassiveLag()
     if passiveLagConn then passiveLagConn:Disconnect(); passiveLagConn = nil end
     State.passiveLagActive = true
-    print('[PASSIVE LAG] Started')
+    dprint('[PASSIVE LAG] Started')
 
     local snapshotPos     = nil
     local frameCount      = 0
@@ -532,7 +540,7 @@ local function startPassiveLag()
                 passiveLagLabel:SetText(
                     'Injection: ' .. pct .. '%  ' .. (pct > 2 and '| ACTIVE ✓' or '| lower throttle'))
             end
-            print('[PASSIVE LAG] Injection rate: ' .. pct .. '%')
+            dprint('[PASSIVE LAG] Injection rate: ' .. pct .. '%')
             lagStats.injected  = 0
             lagStats.total     = 0
             lagStats.lastReset = now
@@ -545,7 +553,7 @@ local function stopPassiveLag()
     if passiveLagConn then passiveLagConn:Disconnect(); passiveLagConn = nil end
     lagStats.injected = 0; lagStats.total = 0
     if passiveLagLabel then passiveLagLabel:SetText('Passive Lag OFF') end
-    print('[PASSIVE LAG] Stopped')
+    dprint('[PASSIVE LAG] Stopped')
 end
 
 -- ================================================================
@@ -573,7 +581,7 @@ local function startStateSpoof(stateName)
     end
 
     State.stateSpoofActive = true
-    print('[STATE SPOOF] Started — spoofing: ' .. stateName)
+    dprint('[STATE SPOOF] Started — spoofing: ' .. stateName)
 
     stateSpoofThread = task.spawn(function()
         while State.stateSpoofActive do
@@ -585,7 +593,7 @@ local function startStateSpoof(stateName)
                 task.wait(1 / 60)
                 local h = getLocalHum()
                 if h then pcall(function() h:ChangeState(realState) end) end
-                print('[STATE SPOOF] Pulsed ' .. stateName .. ' | restored to ' .. tostring(realState))
+                dprint('[STATE SPOOF] Pulsed ' .. stateName .. ' | restored to ' .. tostring(realState))
             end
 
             local interval = Options.StateSpoofInterval and Options.StateSpoofInterval.Value or 2
@@ -602,14 +610,14 @@ local function stopStateSpoof()
     local hum = getLocalHum()
     if hum then pcall(function() hum:ChangeState(Enum.HumanoidStateType.Running) end) end
     Library:Notify('State Spoof OFF')
-    print('[STATE SPOOF] Stopped')
+    dprint('[STATE SPOOF] Stopped')
 end
 
 -- ================================================================
 --  PANIC
 -- ================================================================
 local function triggerPanic()
-    print('[PANIC] Triggered — resetting all systems')
+    dprint('[PANIC] Triggered — resetting all systems')
     State.desyncActive         = false
     State.frozenServerPos      = nil
     State.baitActive           = false
@@ -643,7 +651,7 @@ local function triggerPanic()
     end)
 
     Library:Notify('PANIC — all systems reset')
-    print('[PANIC] Complete')
+    dprint('[PANIC] Complete')
 end
 
 -- ================================================================
@@ -662,7 +670,7 @@ local function connectTouchDetection()
             if p ~= LocalPlayer and p.Character == model then
                 task.defer(function()
                     if not State.desyncActive then return end
-                    print('[DESYNC] Auto-off triggered — touched player: ' .. p.Name)
+                    dprint('[DESYNC] Auto-off triggered — touched player: ' .. p.Name)
                     State.desyncActive    = false
                     State.frozenServerPos = nil
                     stopDelayedLoop()
@@ -680,7 +688,7 @@ end
 --  CHARACTER ADDED
 -- ================================================================
 LocalPlayer.CharacterAdded:Connect(function(char)
-    print('[CHAR] Character added — resetting all desync state')
+    dprint('[CHAR] Character added — resetting all desync state')
     desyncInitialized          = false
     State.desyncActive         = false
     State.frozenServerPos      = nil
@@ -714,13 +722,13 @@ LocalPlayer.CharacterAdded:Connect(function(char)
     connectTouchDetection()
     connectCharacterStateTracking(char)
     if State.hitConfusionArmed then startHitConfusion() end
-    print('[CHAR] Character setup complete')
+    dprint('[CHAR] Character setup complete')
 end)
 
 if LocalPlayer.Character then
     connectTouchDetection()
     connectCharacterStateTracking(LocalPlayer.Character)
-    print('[CHAR] Existing character hooked on script load')
+    dprint('[CHAR] Existing character hooked on script load')
 end
 
 -- ================================================================
@@ -733,6 +741,9 @@ local PassiveLagGrp = Tabs.Misc:AddLeftGroupbox('Passive Lag')
 local StateSpoofGrp = Tabs.Misc:AddLeftGroupbox('State Spoofing')
 local SpinGrp       = Tabs.Misc:AddLeftGroupbox('SpinBot')
 local MiscGrp       = Tabs.Misc:AddRightGroupbox('Misc')
+MiscGrp:AddToggle('MiscDebugPrint', { Text = 'Print debug lines to console', Default = false,
+    Tooltip = 'Off by default. On, this file prints what it hooks and syncs: [COMPAT], [SYNC], [CHAR], [VIZ], [DESYNC], [NULL STRIKE].',
+    Callback = function(v) MISC_DEBUG = v end })
 local NetGrp        = Tabs.Misc:AddRightGroupbox('Network/Null')
 
 -- ── Compat + Panic ────────────────────────────────────────────────
@@ -764,7 +775,7 @@ DesyncGrp:AddDropdown('DesyncMode', {
     Values = { 'Instant', 'Delayed (Lag Mimic)' },
     Callback = function(v)
         State.desyncMode = (v == 'Instant') and 'instant' or 'delayed'
-        print('[DESYNC] Mode switched to: ' .. State.desyncMode)
+        dprint('[DESYNC] Mode switched to: ' .. State.desyncMode)
         if State.desyncActive then
             if State.desyncMode == 'instant' then
                 stopDelayedLoop()
@@ -1444,7 +1455,7 @@ local function restoreMovement()
     end)
 
     Library:Notify('Movement fully restored to defaults')
-    print('[RESTORE] WalkSpeed=16 JumpPower=50 PlatformStand=false controls re-enabled')
+    dprint('[RESTORE] WalkSpeed=16 JumpPower=50 PlatformStand=false controls re-enabled')
 end
 
 -- ── Clean up movement on character reset ─────────────────────────

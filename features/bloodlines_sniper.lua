@@ -804,6 +804,8 @@ local function sweepArenas()
         record('sniper', 'arena sweep', false, 'features/bloodlines.lua did not share a travel function')
         return nil
     end
+    -- the arena parts first (where the beast stands), then the exact reward
+    -- room coordinates Zero Hub recorded (where its drops land once it dies).
     for _, name in ipairs(ARENA_PARTS) do
         local part = workspace:FindFirstChild(name)
         if part and part:IsA('BasePart') then
@@ -814,6 +816,22 @@ local function sweepArenas()
             task.wait(1.5)
             local found = checkHere()
             if found then return found end
+        end
+    end
+    local data = State.BloodlinesData
+    if type(data) == 'table' and type(data.RewardRooms) == 'table' then
+        for _, beast in ipairs({ 'Shukaku', 'Isobu', 'Matatabi' }) do
+            local room = data.rewardRoomFor and data.rewardRoomFor(beast) or data.RewardRooms[beast]
+            if typeof(room) == 'Vector3' then
+                hunt.step = 'walking to ' .. beast .. ' reward room'
+                setLabel(HuntStatus, Pure.huntLine(hunt))
+                local ok = pcall(travel, 'sniper', CFrame.new(room + Vector3.new(0, 8, 0)))
+                record('sniper', 'reward room', ok and true or false,
+                    ok and ('reached ' .. beast .. ' reward room (Zero Hub coord, unverified)') or 'travel refused')
+                task.wait(1.5)
+                local found = checkHere()
+                if found then return found end
+            end
         end
     end
     return nil

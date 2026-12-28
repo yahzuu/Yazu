@@ -23,7 +23,7 @@ local State    = load('core/state.lua')
 local RunService       = Services.RunService
 local UserInputService = Services.UserInputService
 
-local Window = Library:CreateWindow({ Title = 'Yazu 0.013 ', Center = true, AutoShow = true })
+local Window = Library:CreateWindow({ Title = 'Yazu 0.01299 ', Center = true, AutoShow = true })
 
 UserInputService.MouseIcon = ''
 RunService.RenderStepped:Connect(function()
@@ -56,10 +56,10 @@ if placeId == 6348640020 then
 end
 
 if placeId == 10266164381 then
-    Tabs.bloodlines = Window:AddTab('bloodlines')
-    -- Combat reading gets a tab of its own: the visualizer, the state HUD, the
-    -- hitboxes, the aim features and the opponent book need the room.
-    Tabs.combat = Window:AddTab('combat')
+    -- Combat first: the visualizer, state HUD, hitboxes, aim and opponent book
+    -- get the leading tab; the main Bloodlines tab (parry, farm, safety) next.
+    Tabs.combat = Window:AddTab('Combat')
+    Tabs.bloodlines = Window:AddTab('Bloodlines')
 end
 
 -- Basketball: two place ids from the user; GameId 7529591378 is the universe of
@@ -159,6 +159,13 @@ local placeFeatures = {
     [10266164381] = 'features/bloodlines.lua',
 }
 
+-- The Bloodlines world data (reward rooms, drop table, coordinates) has to be
+-- in State before bloodlines.lua builds its UI from it. It is data only, and
+-- bloodlines.lua runs without it.
+if placeId == 10266164381 then
+    safeLoad('features/bloodlines_data.lua')
+end
+
 if placeFeatures[placeId] then
     safeLoad(placeFeatures[placeId])
 end
@@ -250,6 +257,8 @@ UIGrp:AddButton({ Text = 'Unload', Func = function()
     pcall(function() local g = getgenv and getgenv() or _G if type(g.GPO_UNLOAD) == 'function' then g.GPO_UNLOAD() end end)
     Library:Unload()
 end })
+UIGrp:AddToggle('YazuAutoSave', { Text = 'Keep my settings', Default = true,
+    Tooltip = 'Writes the autoload config a second after any change, so the next execute starts where this one left off. Action toggles are still left off on purpose.' })
 UIGrp:AddLabel('Toggle Key'):AddKeyPicker('MenuKeybind', { Default = 'End', NoUI = true, Text = 'Menu Keybind' })
 Library.ToggleKeybind = Options.MenuKeybind
 
@@ -317,5 +326,84 @@ task.delay(1.5, function()
     end
 end)
 -- <<< autoload gate
+
+-- ── 7. Keep my settings between executions ────────────────────
+--  Why nothing persisted before, all three of these at once:
+--    1. Library:AttemptSave() asks Library.SaveManager to save, and
+--       SaveManager:SetLibrary() never sets Library.SaveManager, so every
+--       click went nowhere.
+--    2. AttemptSave calls Save() with no name, and SaveManager:Save(nil)
+--       returns 'no config file is selected' without writing.
+--    3. Nothing wrote settings/autoload.txt unless you pressed Create config,
+--       picked it in the list and pressed Set as autoload.
+--  So: AttemptSave now marks the config dirty, a second later it is written,
+--  and the first successful write registers it for autoload.
+local AUTO_CONFIG   = 'autosave'
+local SETTINGS_DIR  = 'Yazu/configs/settings'
+local AUTOLOAD_FILE = SETTINGS_DIR .. '/autoload.txt'
+
+-- Save into whichever config is already set to autoload, so a config you
+-- chose by hand keeps being the one that gets updated.
+local autoName = AUTO_CONFIG
+pcall(function()
+    if isfile(AUTOLOAD_FILE) then
+        local name = readfile(AUTOLOAD_FILE)
+        if type(name) == 'string' and name:gsub('%s', '') ~= '' then autoName = name end
+    end
+end)
+
+local saveDirty, lastTouch, saveArmed = false, 0, false
+Library.SaveManager = {
+    Save = function()
+        if not saveArmed then return end
+        saveDirty, lastTouch = true, os.clock()
+    end,
+}
+
+local function writeConfigNow()
+    local ok, err = SaveManager:Save(autoName)
+    if not ok then
+        warn('[Yazu] autosave failed: ' .. tostring(err))
+        return false
+    end
+    -- first successful write claims the autoload slot
+    pcall(function()
+        if not isfile(AUTOLOAD_FILE) then
+            writefile(AUTOLOAD_FILE, autoName)
+            if SaveManager.AutoloadLabel then
+                pcall(function() SaveManager.AutoloadLabel:SetText('Current autoload config: ' .. autoName) end)
+            end
+            pcall(function() Options.SaveManager_ConfigList:SetValues(SaveManager:RefreshConfigList()) end)
+        end
+    end)
+    return true
+end
+
+-- A toggle in a feature can be flipped from code (a retreat ending, a ladder
+-- giving up), and those changes are worth keeping too, so the sweep watches
+-- the dirty flag rather than hooking every control.
+task.spawn(function()
+    -- armed only after the autoload has settled, so loading a config does not
+    -- immediately rewrite it
+    task.wait(3)
+    saveArmed = true
+    while not Library.Unloaded do
+        task.wait(1)
+        if saveDirty and Toggles.YazuAutoSave and Toggles.YazuAutoSave.Value
+            and os.clock() - lastTouch >= 1 then
+            saveDirty = false
+            writeConfigNow()
+        end
+    end
+end)
+
+UIGrp:AddButton({ Text = 'Save my settings now', Func = function()
+    if writeConfigNow() then
+        Library:Notify('Saved to config ' .. autoName, 3)
+    else
+        Library:Notify('Could not write the config; this executor may have no writefile', 5)
+    end
+end })
+
 
 print("version0.0134")
