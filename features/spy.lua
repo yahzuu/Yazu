@@ -387,7 +387,7 @@ return function(State, Tabs, Services, Library)
         G.__YazuSpy = S
     end
 
-    local function notify(msg) pcall(function() Library:Notify('[Spy] ' .. msg, 5) end) end
+    local function notify(msg, seconds) pcall(function() Library:Notify('[Spy] ' .. msg, seconds or 5) end) end
 
     -- ---------- the freeze guard ----------
     -- A __namecall hook runs inside every call the game makes. In a game with
@@ -497,6 +497,19 @@ return function(State, Tabs, Services, Library)
 
     -- ---------- files ----------
     local BASE = 'YazuSpy'
+
+    -- The folder name has to be readable at a glance in the executor's file
+    -- browser, because the whole point of a capture is handing it over. A bare
+    -- PlaceId told nobody anything.
+    local PLACE_NAMES = {
+        [10266164381] = 'bloodlines',
+        [5571328985] = 'lobby',
+    }
+
+    local function sessionFolderName()
+        local label = PLACE_NAMES[game.PlaceId] or ('place' .. tostring(game.PlaceId))
+        return label .. '_' .. os.date('%Y-%m-%d_%H-%M')
+    end
     local EVENT_KEYS = { 't', 'n', 'cat', 'name', 'origin', 'args', 'ret', 'caller', 'trace', 'extra', 'shape' }
 
     local function ensureFolder(p)
@@ -1254,7 +1267,7 @@ return function(State, Tabs, Services, Library)
     end
 
     local function resetSession()
-        S.dir = BASE .. '/' .. tostring(game.PlaceId) .. '_' .. os.date('%Y%m%d_%H%M%S')
+        S.dir = BASE .. '/' .. sessionFolderName()
         S.agg, S.thr, S.buf, S.seq, S.written, S.total = Pure.newAgg(), {}, {}, 0, 0, 0
         S.chunkByHash, S.savedBytes, S.fileSeq, S.part, S.partBytes, S.mem = {}, 0, 0, 1, 0, nil
         S.seenClosure, S.seenConn = setmetatable({}, { __mode = 'k' }), setmetatable({}, { __mode = 'k' })
@@ -1290,7 +1303,10 @@ return function(State, Tabs, Services, Library)
         S.agg.hooks[#S.agg.hooks + 1] = '(spy) installed: ' .. table.concat(installed, ', ')
         S.agg.marks[#S.agg.marks + 1] = 'Start. Not installable here (function missing or hook refused): ' .. (#failed > 0 and table.concat(failed, ', ') or 'none')
         simpleRow('misc', 'spy start', 'installed ' .. #installed .. ', unavailable ' .. #failed, table.concat(failed, ','))
-        notify('Started: ' .. #installed .. ' hooks in, ' .. #failed .. ' unavailable. Now execute the other script. Folder: ' .. S.dir)
+        notify('Spy on. Now execute the other script.')
+        task.delay(1.5, function()
+            notify('Writing to  workspace/' .. S.dir .. '  -- send me that whole folder when you stop.', 10)
+        end)
     end
 
     local function stop()
@@ -1411,9 +1427,12 @@ return function(State, Tabs, Services, Library)
                     for _, c in ipairs(CAT_ORDER) do
                         if S.agg.counts[c] then parts[#parts + 1] = c .. ' ' .. S.agg.counts[c] end
                     end
-                    status:SetText('spy ON  ' .. S.total .. ' events (' .. S.written .. ' written)\n' .. table.concat(parts, '  ') .. '\n' .. tostring(S.dir))
+                    status:SetText('RECORDING  ' .. S.total .. ' events, ' .. S.written .. ' written\n'
+                        .. table.concat(parts, '  ')
+                        .. '\nFolder:  workspace/' .. tostring(S.dir))
                 else
-                    status:SetText('spy off' .. (S.dir and ('\nlast: ' .. S.dir) or ''))
+                    status:SetText('Spy is off.'
+                        .. (S.dir and ('\nLast capture:  workspace/' .. S.dir .. '\nSend me that folder.') or ''))
                 end
             end)
         end

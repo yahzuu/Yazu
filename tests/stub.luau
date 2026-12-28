@@ -106,7 +106,38 @@ local function deadSignal()
              Once = function() return { Disconnect = function() end } end,
              Wait = function() return nil end }
 end
-function Inst:GetPropertyChangedSignal() return deadSignal() end
+-- A live property signal, so a suite can set .Text and see the listener run.
+-- Fire it by hand with inst:_firePropertyChanged('Text'); nothing in the stub
+-- watches real property writes.
+function Inst:GetPropertyChangedSignal(prop)
+    self._propSignals = self._propSignals or {}
+    local bucket = self._propSignals[prop]
+    if not bucket then
+        bucket = {}
+        self._propSignals[prop] = bucket
+        bucket.signal = {
+            Connect = function(_, fn)
+                bucket[#bucket + 1] = fn
+                return { Disconnect = function()
+                    for index = #bucket, 1, -1 do
+                        if bucket[index] == fn then table.remove(bucket, index) end
+                    end
+                end }
+            end,
+            Once = function(_, fn) return bucket.signal:Connect(fn) end,
+            Wait = function() return nil end,
+        }
+    end
+    return bucket.signal
+end
+
+function Inst:_firePropertyChanged(prop)
+    local bucket = self._propSignals and self._propSignals[prop]
+    if not bucket then return end
+    for index = 1, #bucket do
+        bucket[index]()
+    end
+end
 function Inst:GetAttributeChangedSignal() return deadSignal() end
 function Inst:GetAttributeChangedSignals() return deadSignal() end
 function Inst:FireServer(...) FIRED[#FIRED + 1] = { ... } end

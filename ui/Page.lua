@@ -19,6 +19,7 @@ return function(Theme, Util, Primitives, Glyph, Card)
         local self = setmetatable({}, Page)
         self._maid = Util.maid()
         self._overlay = options.overlay
+        self._index = options.index   -- the window's search registry
         self._cards = {}
         self._tiles = {}
         self._stats = {}
@@ -361,9 +362,14 @@ return function(Theme, Util, Primitives, Glyph, Card)
     -- ── cards ─────────────────────────────────────────────────
 
     --- @param side 'left'|'right'
+    function Page:cards()
+        return self._cards
+    end
+
     function Page:addCard(side, options)
         options = Util.copy(options)
         options.overlay = options.overlay or self._overlay
+        options.index = options.index or self._index
         local column, order
         if side == 'right' then
             self._rightOrder = self._rightOrder + 1

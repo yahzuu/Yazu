@@ -35,6 +35,7 @@ return function(Theme, Util, Primitives, Glyph)
             LayoutOrder = options.order or 0,
             Parent = parent,
         })
+        self.frame = self._surface.frame
         self._maid:give(self._surface.frame)
 
         self._label = Primitives.label({

@@ -53,7 +53,7 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
         self._navButtons = {}
         self._active = nil
         self._visible = options.visible ~= false
-        self._hotkey = options.hotkey or Enum.KeyCode.Insert
+        self._hotkey = options.hotkey or Enum.KeyCode.LeftAlt
         self.kind = 'window'
 
         if options.accent then
@@ -68,6 +68,22 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
 
         self._toastGui = screenGui('YazuToasts')
         self._maid:give(self._toastGui)
+
+        -- ── scale ─────────────────────────────────────────────
+        -- One UIScale per ScreenGui, the way Obsidian does it. Nothing in the
+        -- library reads this value; every size stays in its own units and the
+        -- engine multiplies. That is what makes the whole hub resizable from
+        -- one slider without a single hardcoded number being touched.
+        self._scale = tonumber(options.scale) or 1
+        self._scalers = {}
+        local function scaler(parent)
+            local inst = Util.new('UIScale', { Scale = self._scale, Parent = parent })
+            self._scalers[#self._scalers + 1] = inst
+            self._maid:give(inst)
+            return inst
+        end
+        scaler(self._gui)
+        scaler(self._toastGui)
 
         -- ── root ──────────────────────────────────────────────
         self.frame = Util.new('Frame', {
@@ -238,7 +254,7 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
             Parent = self._chrome,
         })
 
-        local function chromeButton(offsetFromRight, glyph, onClick)
+        local function chromeButton(offsetFromRight, makeGlyph, onClick)
             local button = Util.new('TextButton', {
                 Size = UDim2.fromOffset(26, 26),
                 Position = UDim2.new(1, -offsetFromRight, 0, 5),
@@ -250,31 +266,69 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
                 Parent = self._chrome,
             })
             Util.corner(8, button)
-            local icon = Primitives.label({
-                Text = glyph,
-                TextSize = 15,
-                Font = Theme.font.bold,
-                TextColor3 = Theme.color.textDim,
-                TextXAlignment = Enum.TextXAlignment.Center,
-                Size = UDim2.fromScale(1, 1),
-                ZIndex = 42,
-                Parent = button,
-            })
+            local icon = makeGlyph(12, Theme.color.textDim)
+            icon.frame.Position = UDim2.fromScale(0.5, 0.5)
+            icon.frame.AnchorPoint = Vector2.new(0.5, 0.5)
+            icon.frame.ZIndex = 42
+            icon.frame.Parent = button
             button.MouseEnter:Connect(function()
                 Util.tween(button, Theme.motion.fast, { BackgroundTransparency = 0.86 })
-                icon.TextColor3 = Theme.color.text
+                icon.repaint(Theme.color.text)
             end)
             button.MouseLeave:Connect(function()
                 Util.tween(button, Theme.motion.fast, { BackgroundTransparency = 1 })
-                icon.TextColor3 = Theme.color.textDim
+                icon.repaint(Theme.color.textDim)
             end)
             button.Activated:Connect(onClick)
             return button, icon
         end
 
-        self._closeButton = chromeButton(32, 'X', function()
+        self._closeButton, self._closeIcon = chromeButton(32, Glyph.close, function()
             self:setVisible(false)
         end)
+
+        -- ── search ────────────────────────────────────────────
+        -- Two hundred controls across a dozen pages is more than anyone can
+        -- hold in their head. Type here and every page, card and row that
+        -- does not match disappears until you clear it.
+        self._searchIndex = {}
+
+        local searchSurface = Primitives.sunken({
+            Size = UDim2.fromOffset(188, 26),
+            Position = UDim2.new(1, -228, 0, 5),
+            Name = 'Search',
+            radius = 8,
+            Parent = self._chrome,
+        })
+        searchSurface.frame.ZIndex = 41
+        self._searchSurface = searchSurface
+
+        local searchIcon = Glyph.search(11, Theme.color.textGhost)
+        searchIcon.frame.Position = UDim2.new(0, 9, 0.5, 0)
+        searchIcon.frame.AnchorPoint = Vector2.new(0, 0.5)
+        searchIcon.frame.ZIndex = 42
+        searchIcon.frame.Parent = searchSurface.frame
+        self._searchIcon = searchIcon
+
+        self._searchBox = Util.new('TextBox', {
+            Size = UDim2.new(1, -30, 1, 0),
+            Position = UDim2.fromOffset(26, 0),
+            BackgroundTransparency = 1,
+            Text = '',
+            PlaceholderText = 'Search every tab',
+            PlaceholderColor3 = Theme.color.textGhost,
+            TextColor3 = Theme.color.text,
+            TextSize = Theme.text.small,
+            Font = Theme.font.regular,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            ClearTextOnFocus = false,
+            ZIndex = 42,
+            Parent = searchSurface.frame,
+        })
+
+        self._maid:give(self._searchBox:GetPropertyChangedSignal('Text'):Connect(function()
+            self:_applySearch(self._searchBox.Text)
+        end))
 
         -- ── overlay ───────────────────────────────────────────
         -- Dropdown popups and the tooltip live here, above every page.
@@ -299,6 +353,8 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
             local gui = screenGui('YazuMark')
             self._markGui = gui
             self._maid:give(gui)
+            scaler(gui)
+            self:_buildKeybindList(gui)
 
             local panel = Util.new('TextButton', {
                 Size = UDim2.fromOffset(238, 30),
@@ -342,7 +398,7 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
 
             local state = {
                 title = tostring(options.title or 'Yazu'),
-                key = 'End',
+                key = 'LeftAlt',
                 frames = 0,
                 clock = os.clock(),
                 fps = 0,
@@ -365,6 +421,9 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
                     state.fps = math.floor(state.frames / (now - state.clock) + 0.5)
                     state.frames, state.clock = 0, now
                     redraw()
+                    -- the keybind list rides the same once-a-second tick, so a
+                    -- held key lights its dot without a connection of its own
+                    self:refreshKeybindList()
                 end
             end))
 
@@ -372,7 +431,7 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
                 gui = gui,
                 panel = panel,
                 setKey = function(name)
-                    state.key = tostring(name or 'End')
+                    state.key = tostring(name or 'LeftAlt')
                     redraw()
                 end,
                 setText = function(text)
@@ -425,7 +484,19 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
         return self
     end
 
+    function Window:_paintChrome()
+        if self._hint then self._hint.TextColor3 = Theme.color.textGhost end
+        if self._closeIcon then self._closeIcon.repaint(Theme.color.textDim) end
+        if self._searchIcon then self._searchIcon.repaint(Theme.color.textGhost) end
+        if self._searchSurface then self._searchSurface.repaint() end
+        if self._searchBox then
+            self._searchBox.TextColor3 = Theme.color.text
+            self._searchBox.PlaceholderColor3 = Theme.color.textGhost
+        end
+    end
+
     function Window:_paint()
+        self:_paintChrome()
         self.frame.BackgroundColor3 = Theme.color.ground
         self._border.Color = Theme.color.stroke
         self._rail.BackgroundColor3 = Theme.color.rail
@@ -483,8 +554,19 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
         pageOptions.title = title
         pageOptions.section = section.name
         pageOptions.overlay = self._overlay
+        -- Every control this page builds reports itself to the window's search
+        -- index. _indexingPage is what stamps each entry with its page, and it
+        -- is set around the whole life of the page rather than only at build
+        -- time, because cards are added long after the page is created.
+        pageOptions.index = function(entry)
+            local previous = self._indexingPage
+            self._indexingPage = pageOptions._page
+            self:_register(entry)
+            self._indexingPage = previous
+        end
 
         local page = Page.new(self._content, pageOptions)
+        pageOptions._page = page
         self._pages[#self._pages + 1] = page
         section.pages[#section.pages + 1] = page
 
@@ -561,6 +643,7 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
             entry.paint()
         end))
 
+        page.navRow = row
         self._navButtons[#self._navButtons + 1] = entry
         entry.paint()
 
@@ -622,6 +705,7 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
         end
         -- the watermark says "End to hide" or "End to show" depending
         if self._watermark then self._watermark.redraw() end
+        self:refreshKeybindList()
     end
 
     function Window:setWatermark(text)
@@ -640,6 +724,238 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
         return self._visible
     end
 
+    -- ── keybind list ──────────────────────────────────────────
+    -- Obsidian's most-used feature by a distance: a small panel, away from the
+    -- menu, naming every bound key and whether it is live right now. With the
+    -- menu hidden it is the only thing on screen that says what the keys do.
+    function Window:_buildKeybindList(parent)
+        local gui = parent
+        local panel = Util.new('Frame', {
+            Size = UDim2.fromOffset(182, 40),
+            Position = UDim2.fromOffset(18, 58),
+            BackgroundColor3 = Theme.color.panelDeep,
+            BackgroundTransparency = 0.1,
+            BorderSizePixel = 0,
+            Visible = false,
+            ZIndex = 360,
+            Name = 'Keybinds',
+            AutomaticSize = Enum.AutomaticSize.Y,
+            Parent = gui,
+        })
+        Util.corner(Theme.radius.control, panel)
+        Util.stroke(Theme.color.stroke, 0.5, panel)
+        Util.padding(panel, 8, 8, 9, 9)
+        Util.list(4, panel)
+        self._maid:give(panel)
+
+        local heading = Primitives.label({
+            Text = 'KEYBINDS',
+            TextSize = Theme.text.tiny,
+            Font = Theme.font.medium,
+            TextColor3 = Theme.color.textGhost,
+            Size = UDim2.new(1, 0, 0, 12),
+            LayoutOrder = 0,
+            ZIndex = 361,
+            Parent = panel,
+        })
+
+        local rows = {}
+        self._keybindList = {
+            panel = panel,
+            heading = heading,
+            rows = rows,
+        }
+
+        --- Rebuild from the search index, which already holds every control.
+        function self._keybindList.refresh()
+            local wanted = {}
+            for _, entry in ipairs(self._searchIndex) do
+                local widget = entry.widget
+                if widget and widget.kind == 'keypicker' and widget.getValue
+                    and widget:getValue() ~= 'None' then
+                    wanted[#wanted + 1] = entry
+                end
+            end
+
+            for index = 1, #wanted do
+                local row = rows[index]
+                if not row then
+                    row = {}
+                    row.frame = Util.new('Frame', {
+                        Size = UDim2.new(1, 0, 0, 15),
+                        BackgroundTransparency = 1,
+                        LayoutOrder = index,
+                        ZIndex = 361,
+                        Parent = panel,
+                    })
+                    row.dot = Glyph.dot(5, Theme.color.textGhost, false)
+                    row.dot.frame.Position = UDim2.new(0, 1, 0.5, 0)
+                    row.dot.frame.AnchorPoint = Vector2.new(0, 0.5)
+                    row.dot.frame.ZIndex = 362
+                    row.dot.frame.Parent = row.frame
+                    row.name = Primitives.label({
+                        TextSize = Theme.text.tiny,
+                        TextColor3 = Theme.color.textDim,
+                        Position = UDim2.fromOffset(13, 0),
+                        Size = UDim2.new(1, -62, 1, 0),
+                        TextTruncate = Enum.TextTruncate.AtEnd,
+                        ZIndex = 362,
+                        Parent = row.frame,
+                    })
+                    row.key = Primitives.label({
+                        TextSize = Theme.text.tiny,
+                        Font = Theme.font.medium,
+                        TextColor3 = Theme.color.textFaint,
+                        Size = UDim2.new(0, 48, 1, 0),
+                        Position = UDim2.new(1, -48, 0, 0),
+                        TextXAlignment = Enum.TextXAlignment.Right,
+                        ZIndex = 362,
+                        Parent = row.frame,
+                    })
+                    rows[index] = row
+                    self._maid:give(row.frame)
+                end
+
+                local entry = wanted[index]
+                local widget = entry.widget
+                local live = widget.getState and widget:getState() == true
+                row.frame.Visible = true
+                row.frame.LayoutOrder = index
+                row.name.Text = tostring(entry.text ~= '' and entry.text or entry.flag or 'bind')
+                row.name.TextColor3 = live and Theme.color.text or Theme.color.textDim
+                row.key.Text = tostring(widget:getValue())
+                row.dot.repaint(live and Theme.color.accent or Theme.color.textGhost)
+            end
+
+            for index = #wanted + 1, #rows do
+                rows[index].frame.Visible = false
+            end
+
+            heading.Text = #wanted > 0 and 'KEYBINDS' or 'NO KEYS BOUND'
+            return #wanted
+        end
+
+        function self._keybindList.setVisible(on)
+            panel.Visible = on and true or false
+            if on then
+                self._keybindList.refresh()
+            end
+        end
+
+        return self._keybindList
+    end
+
+    --- Show or hide the keybind list.
+    function Window:setKeybindListVisible(on)
+        if self._keybindList then
+            self._keybindList.setVisible(on)
+        end
+    end
+
+    function Window:refreshKeybindList()
+        if self._keybindList and self._keybindList.panel.Visible then
+            return self._keybindList.refresh()
+        end
+        return nil
+    end
+
+    --- Scale the whole hub. Takes either a multiplier (1.25) or a percentage
+    --- (125); both arrive from config files in the wild, so both are accepted.
+    --- Clamped to 50%-200%, because past that the window leaves the screen.
+    function Window:setScale(value)
+        value = tonumber(value) or 1
+        if value > 5 then
+            value = value / 100
+        end
+        value = math.clamp(value, 0.5, 2)
+        self._scale = value
+        for index = 1, #self._scalers do
+            self._scalers[index].Scale = value
+        end
+        return value
+    end
+
+    function Window:getScale()
+        return self._scale
+    end
+
+    --- Called by every card this window owns, once per control built.
+    function Window:_register(entry)
+        if type(entry) ~= 'table' then return end
+        entry.page = self._indexingPage
+        local parts = {}
+        if entry.text and entry.text ~= '' then parts[#parts + 1] = tostring(entry.text) end
+        if entry.flag then parts[#parts + 1] = tostring(entry.flag) end
+        if entry.tooltip then parts[#parts + 1] = tostring(entry.tooltip) end
+        if entry.card then parts[#parts + 1] = entry.card:titleText() end
+        if entry.page then parts[#parts + 1] = tostring(entry.page.title or '') end
+        entry.haystack = string.lower(table.concat(parts, ' '))
+        self._searchIndex[#self._searchIndex + 1] = entry
+    end
+
+    --- Show only what matches. An empty query puts everything back exactly as
+    --- it was, including which cards were collapsed, because the filter only
+    --- ever touches Visible.
+    function Window:_applySearch(query)
+        query = string.lower(tostring(query or ''))
+        query = string.match(query, '^%s*(.-)%s*$') or ''
+        local clearing = query == ''
+        self._searching = not clearing
+
+        local cardHit, pageHit = {}, {}
+
+        for _, entry in ipairs(self._searchIndex) do
+            local frame = entry.widget and entry.widget.frame
+            if frame then
+                local hit = clearing or string.find(entry.haystack, query, 1, true) ~= nil
+                frame.Visible = hit
+                if hit and not clearing then
+                    cardHit[entry.card] = true
+                    if entry.page then pageHit[entry.page] = (pageHit[entry.page] or 0) + 1 end
+                end
+            end
+        end
+
+        for _, section in ipairs(self._sections or {}) do
+            for _, page in ipairs(section.pages or {}) do
+                local pageMatches = 0
+                for _, card in ipairs(page:cards()) do
+                    local titleHit = not clearing
+                        and string.find(string.lower(card:titleText()), query, 1, true) ~= nil
+                    if titleHit then
+                        -- the whole card matched by name, so show all of it
+                        for _, child in ipairs(card._children or {}) do
+                            if child.frame then child.frame.Visible = true end
+                        end
+                        cardHit[card] = true
+                    end
+                    local show = clearing or cardHit[card] == true
+                    card:setVisible(show)
+                    if show and not clearing then pageMatches = pageMatches + 1 end
+                end
+                if page.navRow then
+                    page.navRow.Visible = clearing or (pageMatches > 0)
+                end
+                if not clearing and pageMatches > 0 then
+                    pageHit[page] = math.max(pageHit[page] or 0, pageMatches)
+                end
+            end
+        end
+
+        -- Land on a page that actually has something, so a search never shows
+        -- you an empty page while the match sits one tab over.
+        if not clearing and self._active and not pageHit[self._active] then
+            for _, section in ipairs(self._sections or {}) do
+                for _, page in ipairs(section.pages or {}) do
+                    if pageHit[page] then
+                        self:selectPage(page)
+                        return
+                    end
+                end
+            end
+        end
+    end
+
     --- Round-trip time in milliseconds, or nil when the client will not say.
     function Window:_ping()
         local ok, value = pcall(function()
@@ -655,7 +971,7 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
     function Window:keyName()
         local key = self._hotkey
         if typeof(key) == 'EnumItem' then return key.Name end
-        return 'End'
+        return 'LeftAlt'
     end
 
     function Window:_refreshHint()

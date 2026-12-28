@@ -60,22 +60,25 @@ Theme.alpha = {
 
 -- ── metrics ───────────────────────────────────────────────────
 
+-- Corner radii, tightened against the libraries: Obsidian ships CornerRadius
+-- = 4, Fluent runs 4 to 8, WindUI 8. A 20px window corner reads as a phone
+-- app rather than a tool, and it eats the corner of the first card.
 Theme.radius = {
-    window   = 20,
-    card     = 18,
-    control  = 11,
+    window   = 12,
+    card     = 10,
+    control  = 7,
     pill     = 999,
     check    = 5,
     chip     = 999,
 }
 
 Theme.size = {
-    railWidth     = 214,
-    headerHeight  = 86,
-    rowHeight     = 21,
-    controlHeight = 36,
-    navHeight     = 34,
-    tileHeight    = 33,
+    railWidth     = 186,
+    headerHeight  = 68,
+    rowHeight     = 22,
+    controlHeight = 32,
+    navHeight     = 30,
+    tileHeight    = 31,
     toggleWidth   = 36,
     toggleHeight  = 20,
     knob          = 16,
@@ -83,33 +86,42 @@ Theme.size = {
     sliderTrack   = 6,
     sliderKnob    = 14,
     scrollBar     = 3,
-    minWidth      = 760,
-    minHeight     = 440,
-    defaultWidth  = 1100,
-    defaultHeight = 720,
+    -- Obsidian opens at 720x600 and clamps to 480x360. 1100x720 was most of a
+    -- 1366x768 laptop screen, which is where the "takes up a chunk" came from.
+    minWidth      = 620,
+    minHeight     = 380,
+    defaultWidth  = 880,
+    defaultHeight = 580,
     dropdownMax   = 208,   -- open list height cap before it scrolls
 }
 
+-- Spacing, tightened the same way. Obsidian's groupboxes run 8px of padding
+-- with 6px between rows; Linoria 8 and 4. 18 and 28 left the cards floating
+-- in whitespace and pushed everything below the fold.
 Theme.pad = {
-    card      = 18,
-    cardTop   = 17,
-    page      = 28,
-    rail      = 14,
-    gap       = 15,
-    gapTight  = 10,
-    gapRow    = 12,
-    gapLabel  = 8,
+    card      = 12,
+    cardTop   = 12,
+    page      = 16,
+    rail      = 10,
+    gap       = 11,
+    gapTight  = 7,
+    gapRow    = 8,
+    gapLabel  = 6,
 }
 
+-- Every library in the reference set sets 14 as its body size: Obsidian uses
+-- TextSize 14 in 42 places, Linoria in 29, Fluent and WindUI 14 to 15. The
+-- old ladder topped out at 13 and bottomed at 10, which is why the hub read
+-- as cramped on a 1080p screen before anyone touched a setting.
 Theme.text = {
-    title     = 27,
-    heading   = 13,
-    body      = 13,
-    label     = 12,
-    small     = 11,
-    tiny      = 10,
-    stat      = 25,
-    mono      = 11,
+    title     = 22,
+    heading   = 14,
+    body      = 14,
+    label     = 13,
+    small     = 12,
+    tiny      = 11,
+    stat      = 22,
+    mono      = 12,
 }
 
 -- Built-in fonts. Gotham is the closest thing Roblox ships to Inter and is

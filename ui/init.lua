@@ -167,6 +167,22 @@ return function(load)
         if self.window then self.window:setWatermarkVisible(on) end
     end
 
+    --- The floating keybind list. Obsidian calls this the KeybindMenu.
+    function Library:SetKeybindListVisibility(on)
+        if self.window then self.window:setKeybindListVisible(on) end
+    end
+
+    --- Obsidian calls this SetDPIScale and takes a percentage; both names are
+    --- here so a config written against either one loads.
+    function Library:SetScale(value)
+        if self.window then return self.window:setScale(value) end
+        return nil
+    end
+
+    function Library:SetDPIScale(value)
+        return Library:SetScale(value)
+    end
+
     function Library:SetAccent(colour)
         if type(colour) == 'string' then
             colour = Theme.fromHex(colour)
