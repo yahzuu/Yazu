@@ -23,7 +23,7 @@ local State    = load('core/state.lua')
 local RunService       = Services.RunService
 local UserInputService = Services.UserInputService
 
-local Window = Library:CreateWindow({ Title = 'Yazu 0.01298 ', Center = true, AutoShow = true })
+local Window = Library:CreateWindow({ Title = 'Yazu 0.01299 ', Center = true, AutoShow = true })
 
 UserInputService.MouseIcon = ''
 RunService.RenderStepped:Connect(function()
@@ -232,7 +232,7 @@ if placeId == 10266164381 then
         -- on by themselves from a saved config.
         if idx == 'BLC_JutsuAim' or idx == 'BLC_AimAssist' then BloodlinesNoSaveIds[#BloodlinesNoSaveIds + 1] = idx end
         -- the hunt teleports between servers, so it never comes back on by itself
-        if idx == 'BLS_Hunt' or idx == 'BLS_SweepArenas' then BloodlinesNoSaveIds[#BloodlinesNoSaveIds + 1] = idx end
+        if idx == 'BLS_Hunt' or idx == 'BLS_SweepArenas' or idx == 'BLS_JoinOnFind' then BloodlinesNoSaveIds[#BloodlinesNoSaveIds + 1] = idx end
     end
     -- the ESP player labels are always on; never saved, and a saved "off" is ignored while the autoload runs
     for _, idx in ipairs(State.BloodlinesEspAlways or {}) do BloodlinesNoSaveIds[#BloodlinesNoSaveIds + 1] = idx end
@@ -318,4 +318,4 @@ task.delay(1.5, function()
 end)
 -- <<< autoload gate
 
-print("version0.0133")
+print("version0.0134")
