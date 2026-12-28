@@ -1600,8 +1600,27 @@ end
 -- Executor capability, recorded once per name so the log says plainly which
 -- of these the executor even has. A missing function is not a failed method.
 local capabilityState = {}
+
+-- An executor's functions are not always in this script's own environment
+-- table: some sit in getgenv(), some are only reachable through the
+-- environment's __index chain. rawget sees through none of that and would
+-- call a function missing on an executor that has it, so read the name the
+-- ordinary way and look in getgenv() and _G as well.
+local function lookupGlobal(name)
+    local value
+    pcall(function() value = (getfenv and getfenv() or _G)[name] end)
+    if value == nil and type(getgenv) == 'function' then
+        pcall(function()
+            local genv = getgenv()
+            if type(genv) == 'table' then value = genv[name] end
+        end)
+    end
+    if value == nil then pcall(function() value = _G[name] end) end
+    return value
+end
+
 local function capability(name)
-    local fn = rawget(getfenv(), name)
+    local fn = lookupGlobal(name)
     if type(fn) ~= 'function' then fn = nil end
     if capabilityState[name] == nil then
         capabilityState[name] = fn ~= nil
