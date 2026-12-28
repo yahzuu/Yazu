@@ -5343,6 +5343,15 @@ local function harvestOnce()
 end
 
 -- Nothing loaded: travel to a remembered or seeded item position so StreamingEnabled loads it.
+-- Shared with features/bloodlines_sniper.lua, so the arena sweep can move
+-- the character without carrying a second copy of the movement code.
+State.BloodlinesTravel = function(owner, cf)
+    if not rt.tryMove(owner) then return false end
+    local ok = travelTo(owner, cf)
+    rt.releaseMove(owner)
+    return ok
+end
+
 local function travelToKnownItem()
     local _, _, root = getCharacter()
     if not root then return false end
