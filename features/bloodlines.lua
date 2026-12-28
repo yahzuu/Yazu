@@ -5699,6 +5699,28 @@ local BUILD_ID = 'bl-2026-12-28-pv1695'   -- shown in the ESP tab and the consol
 pcall(function() EspGrp:AddLabel('Build ' .. BUILD_ID) end)
 print('[Bloodlines] build ' .. BUILD_ID)
 local ESP_ALWAYS = { 'BL_EspPlayers', 'BL_EspSmart', 'BL_EspClan', 'BL_EspVillage', 'BL_EspChakraBar', 'BL_EspBlood', 'BL_EspBloodline' }
+
+-- The GetPlayerList answer, for anything outside this file that needs a
+-- player's in-game name, clan, village or rank. Keeps the same refresh rule
+-- the player ESP uses: if no answer has been seen for a minute, ask once, the
+-- same way the game asks for it itself.
+-- Returns { clan, leader, village, rank, title, gameName } or nil.
+State.BloodlinesPlayerInfo = function(userId)
+    if DataFunction and (not hook.playerListAt or os.clock() - hook.playerListAt > 60)
+        and os.clock() - (hook.playerListAsked or -1e9) > 45 then
+        hook.playerListAsked = os.clock()
+        task.spawn(function()
+            if installHook() then pcall(function() return DataFunction:InvokeServer(BUILD.PlayerListAction) end) end
+        end)
+    end
+    if not hook.playerList then return nil end
+    if os.clock() - (hook.playerListAt or -1e9) > PLAYER_LIST_MAX_AGE then return nil end
+    return Pure.playerEntry(hook.playerList, userId)
+end
+
+-- The names the game marks a bloodline with, for the same reason.
+State.BloodlinesNames = { list = BUILD.Bloodlines, ignore = BUILD.NonBloodlineFlags }
+
 State.BloodlinesEspAlways = ESP_ALWAYS
 do
     local function enforce()
@@ -5842,7 +5864,9 @@ local ESP_HURT = Color3.fromRGB(255, 160, 40)
 
 -- add(key, adornee, highlightTarget or nil, text, colorOptionName or Color3, highlightOn)
 local function collectMarkers(add)
-    if Toggles.BL_EspPlayers.Value then
+    -- The box ESP in features/bloodlines_esp.lua draws players itself; when it
+    -- is on, the text label for players would sit on top of it.
+    if Toggles.BL_EspPlayers.Value and not (State.BloodlinesBoxEspOn and State.BloodlinesBoxEspOn()) then
         local _, _, myRoot = getCharacter()
         local smart = Toggles.BL_EspSmart.Value
         local list = {}
