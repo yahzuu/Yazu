@@ -278,3 +278,72 @@ assert(posted.body:find('Spark Gem', 1, true) and posted.body:find('Life Up Frui
 assert(posted.body:find('Got 4 items', 1, true), 'the batch title should sum the gains')
 Toggles.BL_DropFeed:SetValue(false)
 print('  drop feed posted a batched Got-4-items embed')
+
+-- ================================================================
+--  session report: the periodic totals post with the item tally
+-- ================================================================
+print('== session report ==')
+do
+    local Pure = State.BloodlinesPure
+    assert(type(Pure.sessionEmbed) == 'function', 'Pure.sessionEmbed is missing')
+
+    -- pure first: shape, ordering and the truncation rule
+    local payload = Pure.sessionEmbed({
+        minutes = 93.7,
+        items = 115,
+        itemsBy = { ['Candy Cane'] = 20, ['Ground Gem'] = 15, ['Ice Gem'] = 14, ['Scalpel'] = 1 },
+        deaths = 2,
+        bosses = { ['Lava Snake'] = 4, ['Manda'] = 1 },
+        ageGained = 7,
+        lifeGained = -3,
+    }, nil, { character = 'Byakugan', server = '6/20 players', footer = 'Yazu' })
+    assert(payload and payload.embeds and payload.embeds[1], 'no embed came back')
+    local embed = payload.embeds[1]
+    assert(embed.title == 'Session report', 'wrong title: ' .. tostring(embed.title))
+    local body = tostring(embed.description)
+    local candy, scalpel = body:find('Candy Cane', 1, true), body:find('Scalpel', 1, true)
+    assert(candy and scalpel, 'the tally lost an item')
+    assert(candy < scalpel, 'the tally is not ordered by count')
+
+    local function fieldValue(name)
+        for _, f in ipairs(embed.fields or {}) do
+            if f.name == name then return tostring(f.value) end
+        end
+        return nil
+    end
+    assert(fieldValue('Running') == '93m', 'minutes should floor: ' .. tostring(fieldValue('Running')))
+    assert(fieldValue('Items') == '115', 'item total wrong')
+    assert(fieldValue('Kinds') == '4', 'kind count wrong')
+    assert(fieldValue('Deaths') == '2', 'death count wrong')
+    assert(fieldValue('Age gained') == '+7', 'age delta should be signed')
+    assert(fieldValue('Life Force') == '-3', 'a loss should show as negative')
+    assert((fieldValue('Bosses') or ''):find('Lava Snake x4', 1, true), 'boss tally missing')
+    print('  pure embed: order, counters and signed deltas all correct')
+
+    -- an empty session still produces a sendable embed rather than nothing
+    local empty = Pure.sessionEmbed({ minutes = 0, items = 0, itemsBy = {} }, nil, {})
+    assert(empty and empty.embeds[1].description:find('Nothing picked up', 1, true),
+        'an empty session should say so, not return nil')
+
+    -- more than 24 kinds truncates and says how many were left out
+    local many = {}
+    for i = 1, 40 do many['Item ' .. i] = i end
+    local big = Pure.sessionEmbed({ minutes = 1, items = 820, itemsBy = many }, nil, {})
+    assert(big.embeds[1].description:find('and 16 more', 1, true),
+        'the tally should say how many it left out')
+    print('  pure embed: 40 kinds truncated to 24 with a count')
+
+    -- then live, through the exported poster
+    assert(type(State.BloodlinesSessionReport) == 'function', 'the report was not exported')
+    local before = #HTTP_LOG
+    local ok = State.BloodlinesSessionReport('harness')
+    assert(ok, 'the report did not post')
+    local sent
+    for i = before + 1, #HTTP_LOG do
+        if HTTP_LOG[i].method == 'POST' and tostring(HTTP_LOG[i].body):find('Session report', 1, true) then
+            sent = HTTP_LOG[i]
+        end
+    end
+    assert(sent, 'no Session report embed reached the webhook')
+    print('  live: session report POSTed')
+end
