@@ -72,6 +72,13 @@ if placeId == 10266164381 then
     Tabs.bloodlines = Window:AddTab('Bloodlines')
 end
 
+-- Bloodlines lobby, the menu place you land in after a failed hop:
+-- PlaceId 5571328985, GameId 1946714362 (lobby dump manifest, 2026-12-28).
+-- Same universe as the game, which is why a teleport between the two is allowed.
+if placeId == 5571328985 then
+    Tabs.lobby = Window:AddTab('Lobby')
+end
+
 -- Basketball: two place ids from the user; GameId 7529591378 is the universe of
 -- place 119587547774646 (dump manifest), so every subplace of that game matches.
 local BASKETBALL_PLACES = { [80681221431821] = true, [119587547774646] = true }
@@ -172,6 +179,10 @@ local placeFeatures = {
 -- The Bloodlines world data (reward rooms, drop table, coordinates) has to be
 -- in State before bloodlines.lua builds its UI from it. It is data only, and
 -- bloodlines.lua runs without it.
+if placeId == 5571328985 then
+    safeLoad('features/bloodlines_autoplay.lua')       -- Lobby > Autoplay: press Play on the slot you were already on
+end
+
 if placeId == 10266164381 then
     safeLoad('features/bloodlines_data.lua')
 end
@@ -188,6 +199,8 @@ if placeId == 10266164381 then
     safeLoad('features/bloodlines_recovery.lua')       -- Drop Recovery: park the reward room when sensed, come back for the drops
     safeLoad('features/bloodlines_dodge.lua')          -- Boss Dodging: watch boss animations, move out of the way, come back
     safeLoad('features/bloodlines_watch.lua')          -- Session Watch: hookless recorder, safe to run beside another hub
+    safeLoad('features/bloodlines_autoplay.lua')       -- Autoplay: Return To Lobby here; presses Play for you in the lobby
+    safeLoad('features/bloodlines_esp.lua')            -- ESP > Player Box: brackets, edge bars with true values, side text
 end
 
 if isBasketball then

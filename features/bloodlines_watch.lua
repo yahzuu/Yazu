@@ -16,6 +16,26 @@
 --  looking, so for a session recorded while another hub drives the character
 --  this is the correct tool rather than merely the quieter one.
 --
+--  WHAT IT WORKS OUT WHILE IT RECORDS. The file is not a pile of samples
+--  to decipher afterwards; the correlation is done live, at the moment it
+--  still has the context:
+--    dodge    a jump that walking cannot account for, written with the
+--             animations that preceded it (newest first, with their age and
+--             how far away the thing that played them was), the boss it was
+--             fighting, and where you stood in THAT BOSS'S OWN FRAME before
+--             and after, named as a quadrant. One of these lines is a
+--             mapping; the dodge table is read straight off them.
+--    outcome  the verdict on each dodge two seconds later: clean, hit or
+--             died. A failure is worth as much as a success, because it
+--             says the hub's answer to that attack is wrong or absent.
+--    hit      damage taken with no dodge in front of it, with its own
+--             animation candidates. These name the attacks nothing handles.
+--    mobs     everything else in range, every two seconds. Minions appear
+--             here the moment they spawn, which is the samurai's whole tell.
+--    tick     an anchor every minute: elapsed, lines, size, health, boss,
+--             how many NPCs and players. A three-hour file can be read from
+--             any point without counting from the top.
+--
 --  WHAT IT CAPTURES (all reads, no hooks):
 --    track  your position, velocity, humanoid state and health, at a rate you set
 --    npc    the boss or NPC you are fighting: position, health, distance,
@@ -109,6 +129,79 @@ return function(State, Tabs, Services, Library)
         return moved > allowed, Pure.round(moved, 1)
     end
 
+    --- Which quadrant of the boss you are standing in, named from the boss's
+    --- own facing. `ahead` and `right` are your offset in the boss's frame, as
+    --- Pure.relative returns them. The Wooden Golem's quadrant dodge is
+    --- described in exactly these four names, which is why they exist.
+    function Pure.quadrantOf(ahead, right)
+        if type(ahead) ~= 'number' or type(right) ~= 'number' then return '?' end
+        if math.abs(ahead) < 1 and math.abs(right) < 1 then return 'on top' end
+        local front = ahead >= 0 and 'front' or 'back'
+        local side = right >= 0 and 'right' or 'left'
+        return front .. '-' .. side
+    end
+
+    --- The animations that could have caused something at `at`. Newest first,
+    --- only those inside `window` seconds before it, at most `limit` of them.
+    --- This is the correlation the whole recording exists to produce: a dodge
+    --- with three candidate animations attached is a mapping you can read,
+    --- where a dodge alone is a line in a log.
+    function Pure.animCandidates(ring, at, window, limit)
+        if type(ring) ~= 'table' then return {} end
+        window = tonumber(window) or 2
+        limit = tonumber(limit) or 4
+        local out = {}
+        for index = #ring, 1, -1 do
+            local entry = ring[index]
+            if type(entry) == 'table' and type(entry.t) == 'number' then
+                local age = at - entry.t
+                if age >= 0 and age <= window then
+                    out[#out + 1] = {
+                        id = entry.id, who = entry.who,
+                        age = Pure.round(age, 2), d = entry.d,
+                    }
+                    if #out >= limit then break end
+                end
+            end
+        end
+        return out
+    end
+
+    --- A jump, described the way a dodge is described: how far, and in which
+    --- direction relative to where you were facing.
+    function Pure.jumpVector(fromX, fromY, fromZ, toX, toY, toZ, lookX, lookZ)
+        local dx, dy, dz = toX - fromX, toY - fromY, toZ - fromZ
+        local ahead, right, up = Pure.relative(lookX, lookZ, dx, dy, dz)
+        local flat = math.sqrt(dx * dx + dz * dz)
+        local kind
+        if math.abs(dy) > 40 and math.abs(dy) > flat then
+            kind = dy > 0 and 'lifted' or 'dropped'
+        elseif flat > 300 then
+            kind = 'leashed'
+        elseif flat > 15 then
+            kind = 'sidestep'
+        else
+            kind = 'small'
+        end
+        return {
+            d = Pure.round(math.sqrt(dx * dx + dy * dy + dz * dz), 1),
+            flat = Pure.round(flat, 1),
+            ahead = ahead, right = right, up = up,
+            kind = kind,
+        }
+    end
+
+    --- Did the dodge work. `before` and `after` are health readings.
+    --- Anything that took damage inside the window failed, and a failure is
+    --- worth as much as a success when the table is being built.
+    function Pure.dodgeOutcome(before, after)
+        if type(before) ~= 'number' or type(after) ~= 'number' then return 'unknown' end
+        if after <= 0 then return 'died' end
+        local lost = before - after
+        if lost <= 0.5 then return 'clean' end
+        return 'hit'
+    end
+
     State.BloodlinesWatchPure = Pure
 
     -- ── writer ────────────────────────────────────────────────
@@ -173,6 +266,18 @@ return function(State, Tabs, Services, Library)
     local lastNpc = nil
     local animConnections = setmetatable({}, { __mode = 'k' })
 
+    -- The last few animations anyone near you played, newest last. A dodge is
+    -- written out with the contents of this ring attached, which is what turns
+    -- a log into a mapping.
+    local animRing = {}
+    local ANIM_RING = 24
+    -- Dodges waiting to be judged: each holds the health you had when it
+    -- started and the time its verdict is due.
+    local pending = {}
+    local lastHealth = nil
+    local lastTick = 0
+    local lastMobs = 0
+
     local function character()
         local char = LocalPlayer.Character
         if not char then return nil end
@@ -197,9 +302,11 @@ return function(State, Tabs, Services, Library)
         return out
     end
 
-    local function nearestNpc(root)
-        local range = (Options.BLW_NpcRange and Options.BLW_NpcRange.Value) or 400
-        local best, bestDist, bestPart = nil, range, nil
+    --- Every living NPC within range, nearest first. The samurai's minions
+    --- arrive as new models, so a recording that only follows the nearest
+    --- one loses the moment that matters.
+    local function npcsNear(root, range)
+        local out = {}
         for _, model in ipairs(Workspace:GetChildren()) do
             if model:IsA('Model') and model ~= LocalPlayer.Character
                 and not Players:GetPlayerFromCharacter(model) then
@@ -207,11 +314,14 @@ return function(State, Tabs, Services, Library)
                 local part = model:FindFirstChild('HumanoidRootPart')
                 if hum and part and hum.Health > 0 then
                     local dist = (part.Position - root.Position).Magnitude
-                    if dist < bestDist then best, bestDist, bestPart = model, dist, part end
+                    if dist <= range then
+                        out[#out + 1] = { model = model, part = part, hum = hum, d = dist }
+                    end
                 end
             end
         end
-        return best, bestPart, bestDist
+        table.sort(out, function(a, b) return a.d < b.d end)
+        return out
     end
 
     local function watchAnimator(instance, who)
@@ -225,9 +335,27 @@ return function(State, Tabs, Services, Library)
         animConnections[instance] = source.AnimationPlayed:Connect(function(track)
             if not session.on then return end
             local animation = track and track.Animation
+            local id = animation and tostring(animation.AnimationId) or '?'
+            local now = os.clock() - session.started
+
+            -- How far away whatever played it was, at the moment it played.
+            -- An animation 600 studs away did not move you.
+            local distance
+            do
+                local _, _, root = character()
+                local part = root and instance:FindFirstChild('HumanoidRootPart')
+                if root and part then
+                    distance = Pure.round((part.Position - root.Position).Magnitude)
+                end
+            end
+
+            animRing[#animRing + 1] = { t = now, who = who, id = id, d = distance }
+            if #animRing > ANIM_RING then table.remove(animRing, 1) end
+
             put('anim', {
                 who = who,
-                id = animation and tostring(animation.AnimationId) or '?',
+                id = id,
+                d = distance,
                 len = Pure.round(track.Length or 0, 2),
                 prio = tostring(track.Priority),
                 loop = track.Looped == true,
@@ -252,6 +380,9 @@ return function(State, Tabs, Services, Library)
         session.buffer = {}
         session.started = os.clock()
         lastTrack, lastNpc = nil, nil
+        animRing = {}
+        pending = {}
+        lastHealth, lastTick, lastMobs = nil, 0, 0
 
         local ok = pcall(writefile, session.file, '')
         if not ok then
@@ -267,6 +398,8 @@ return function(State, Tabs, Services, Library)
             hooks = false,
             note = 'no hooks: reads and events only; outgoing remotes are not captured',
             rate = (Options.BLW_Rate and Options.BLW_Rate.Value) or 10,
+            kinds = { 'meta', 'track', 'dodge', 'outcome', 'hit', 'npc', 'mobs',
+                'anim', 'in', 'world', 'tick', 'mark', 'stop' },
         })
 
         -- animations: us, every other player, and whatever we are fighting
@@ -395,6 +528,18 @@ return function(State, Tabs, Services, Library)
         local teleported, distance = Pure.looksTeleported(lastTrack,
             position.X, position.Y, position.Z, now, hum.WalkSpeed)
 
+        local look = root.CFrame.LookVector
+        local npcRange = (Options.BLW_NpcRange and Options.BLW_NpcRange.Value) or 400
+        local near = npcsNear(root, npcRange)
+        local boss = near[1]
+
+        -- Everything in range gets its animations watched, not only the
+        -- nearest model, because the thing that moved you is often not the
+        -- thing standing closest to you.
+        for _, entry in ipairs(near) do
+            watchAnimator(entry.model, entry.model.Name)
+        end
+
         if teleported or Pure.worthWriting(lastTrack, position.X, position.Y, position.Z,
             (Options.BLW_MinMove and Options.BLW_MinMove.Value) or 0.5, now, 1) then
             local velocity = root.AssemblyLinearVelocity
@@ -408,31 +553,136 @@ return function(State, Tabs, Services, Library)
                 tp = teleported or nil,
                 moved = teleported and distance or nil,
             })
+
+            -- THE RECORD THAT MATTERS. A jump that walking cannot explain is
+            -- another hub dodging for you. Written with the animations that
+            -- preceded it, the boss it was fighting, and where you stood in
+            -- that boss's own frame before and after. Read this line and the
+            -- dodge table writes itself.
+            if teleported and lastTrack then
+                local jump = Pure.jumpVector(lastTrack.x, lastTrack.y, lastTrack.z,
+                    position.X, position.Y, position.Z, look.X, look.Z)
+                local row = {
+                    jump = jump,
+                    from = { x = Pure.round(lastTrack.x), y = Pure.round(lastTrack.y), z = Pure.round(lastTrack.z) },
+                    to = { x = Pure.round(position.X), y = Pure.round(position.Y), z = Pure.round(position.Z) },
+                    cands = Pure.animCandidates(animRing, now, 2.5, 5),
+                    hp = Pure.round(hum.Health),
+                }
+                if boss then
+                    local bossLook = boss.part.CFrame.LookVector
+                    local before = Vector3.new(lastTrack.x, lastTrack.y, lastTrack.z) - boss.part.Position
+                    local after = position - boss.part.Position
+                    local ba, br, bu = Pure.relative(bossLook.X, bossLook.Z, before.X, before.Y, before.Z)
+                    local aa, ar, au = Pure.relative(bossLook.X, bossLook.Z, after.X, after.Y, after.Z)
+                    row.boss = boss.model.Name
+                    row.bossHp = Pure.round(boss.hum.Health)
+                    row.wasAt = { ahead = ba, right = br, up = bu, q = Pure.quadrantOf(ba, br),
+                        d = Pure.round(before.Magnitude) }
+                    row.nowAt = { ahead = aa, right = ar, up = au, q = Pure.quadrantOf(aa, ar),
+                        d = Pure.round(after.Magnitude) }
+                end
+                put('dodge', row)
+
+                -- Judge it in a moment, by whether it cost you health.
+                pending[#pending + 1] = {
+                    due = now + 2,
+                    hp = hum.Health,
+                    at = Pure.round(now, 2),
+                    boss = boss and boss.model.Name or nil,
+                    cands = row.cands,
+                }
+            end
+
             lastTrack = { x = position.X, y = position.Y, z = position.Z, t = now }
         end
 
-        local model, part, dist = nearestNpc(root)
-        if model and part then
-            local look = root.CFrame.LookVector
-            local offset = part.Position - position
+        -- Damage, whether or not a dodge was attempted. A hit with no dodge in
+        -- front of it names an attack nothing is handling yet.
+        if lastHealth and hum.Health < lastHealth - 0.5 then
+            put('hit', {
+                lost = Pure.round(lastHealth - hum.Health, 1),
+                hp = Pure.round(hum.Health),
+                boss = boss and boss.model.Name or nil,
+                d = boss and Pure.round(boss.d) or nil,
+                cands = Pure.animCandidates(animRing, now, 2, 4),
+            })
+        end
+        lastHealth = hum.Health
+
+        -- Resolve the dodges whose verdict is due.
+        for index = #pending, 1, -1 do
+            local entry = pending[index]
+            if now >= entry.due then
+                put('outcome', {
+                    at = entry.at,
+                    verdict = Pure.dodgeOutcome(entry.hp, hum.Health),
+                    lost = Pure.round(math.max(0, entry.hp - hum.Health), 1),
+                    boss = entry.boss,
+                    cands = entry.cands,
+                })
+                table.remove(pending, index)
+            end
+        end
+
+        if boss then
+            local offset = boss.part.Position - position
             local ahead, right, up = Pure.relative(look.X, look.Z, offset.X, offset.Y, offset.Z)
-            local hum2 = model:FindFirstChildOfClass('Humanoid')
+            local bossLook = boss.part.CFrame.LookVector
+            local mine = position - boss.part.Position
+            local ba, br = Pure.relative(bossLook.X, bossLook.Z, mine.X, mine.Y, mine.Z)
+            local bossVel = boss.part.AssemblyLinearVelocity
             local row = {
-                name = model.Name,
-                d = Pure.round(dist),
+                name = boss.model.Name,
+                d = Pure.round(boss.d),
                 ahead = ahead, right = right, up = up,
-                hp = hum2 and Pure.round(hum2.Health) or nil,
-                max = hum2 and Pure.round(hum2.MaxHealth) or nil,
-                flags = settingsFlags(model),
+                hp = Pure.round(boss.hum.Health),
+                max = Pure.round(boss.hum.MaxHealth),
+                -- where YOU stand in the boss's frame, which is what a
+                -- quadrant dodge is actually expressed in
+                q = Pure.quadrantOf(ba, br),
+                myAhead = ba, myRight = br,
+                bv = { x = Pure.round(bossVel.X), y = Pure.round(bossVel.Y), z = Pure.round(bossVel.Z) },
+                state = tostring(boss.hum:GetState()),
+                flags = settingsFlags(boss.model),
             }
-            -- Only when something changed, so a stationary boss is one line.
-            local key = string.format('%s|%s|%s|%s|%s', row.name, row.d, row.ahead, row.right,
-                tostring(row.hp))
+            local key = string.format('%s|%s|%s|%s|%s|%s', row.name, row.d, row.ahead, row.right,
+                tostring(row.hp), row.q)
             if key ~= lastNpc then
                 lastNpc = key
                 put('npc', row)
             end
-            watchAnimator(model, model.Name)
+        end
+
+        -- Everything else in range, every two seconds. Minions appear here
+        -- the moment they spawn, which is the samurai's whole tell.
+        if #near > 1 and now - lastMobs >= 2 then
+            lastMobs = now
+            local list = {}
+            for index = 2, math.min(#near, 12) do
+                local entry = near[index]
+                list[#list + 1] = {
+                    name = entry.model.Name,
+                    d = Pure.round(entry.d),
+                    hp = Pure.round(entry.hum.Health),
+                }
+            end
+            put('mobs', { n = #near - 1, list = list })
+        end
+
+        -- An anchor every minute, so a three-hour file can be read from any
+        -- point without counting from the top.
+        if now - lastTick >= 60 then
+            lastTick = now
+            put('tick', {
+                mins = Pure.round(now / 60, 1),
+                lines = session.lines,
+                mb = Pure.round(session.bytes / 1048576, 2),
+                hp = Pure.round(hum.Health),
+                boss = boss and boss.model.Name or nil,
+                near = #near,
+                players = #Players:GetPlayers(),
+            })
         end
     end)
 
