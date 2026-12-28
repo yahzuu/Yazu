@@ -555,6 +555,12 @@ return function(Library)
             end
         end
 
+        function shim:SetMinimised(on)
+            if self._windowShim then
+                self._windowShim._window:setMinimised(on)
+            end
+        end
+
         function shim:SetKeybindListVisibility(on)
             if self._windowShim then
                 self._windowShim._window:setKeybindListVisible(on)

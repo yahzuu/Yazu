@@ -188,7 +188,10 @@ return function(Theme, Util, Primitives, Glyph)
     end
 
     function Slider:_clamp(value)
-        value = tonumber(value)
+        -- Util.finite rather than tonumber: math.clamp passes a nan through
+        -- unchanged, so one nan would stick in the value and print on the
+        -- readout for the rest of the session.
+        value = Util.finite(value, nil)
         if value == nil then
             return self._min
         end

@@ -295,10 +295,14 @@ UIGrp:AddToggle('YazuWatermark', { Text = 'Watermark', Default = true,
 UIGrp:AddToggle('YazuKeybindList', { Text = 'Keybind list on screen', Default = true,
     Tooltip = 'A small panel under the watermark naming every bound key and lighting up while one is held. It stays on screen with the menu hidden.',
     Callback = function(on) pcall(function() Library:SetKeybindListVisibility(on) end) end })
+UIGrp:AddLabel('Minimise'):AddKeyPicker('MinimiseKeybind', { Default = 'RightAlt', NoUI = false,
+    Text = 'Roll up to the title bar',
+    Callback = function() pcall(function() Library:ToggleMinimised() end) end })
 UIGrp:AddSlider('YazuScale', { Text = 'Menu size', Default = 100, Min = 50, Max = 200,
     Rounding = 0, Suffix = '%',
     Tooltip = 'Scales the whole hub, menu, toasts and watermark together. Drag it until it fits your screen.',
     Callback = function(value) pcall(function() Library:SetScale(value) end) end })
+UIGrp:AddLabel('Drag the corner at the bottom right to resize. Drag the Yazu name at the top left to move it.', true)
 UIGrp:AddLabel('Click the X at the top right, press the hide key, or click the watermark. All three do the same thing.', true)
 
 ThemeManager:SetLibrary(Library)

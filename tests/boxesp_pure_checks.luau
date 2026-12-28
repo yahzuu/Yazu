@@ -104,6 +104,21 @@ check('an empty list stays empty', #Pure.pickDrawn({}, 2000, 12) == 0)
 check('an entry with no distance is dropped',
     #Pure.pickDrawn({ { player = 'x' } }, 2000, 12) == 0)
 
+print('box: a player standing in the camera')
+do
+    local left, top, width, height = Pure.boxFrom(500, 100, 99999, 0.52)
+    check('a runaway box is capped in height', height == 1600, height)
+    check('and in width', width <= 900, width)
+    check('and stays centred on the head', left == 500 - width / 2, left)
+
+    local l2, t2, w2, h2 = Pure.boxFrom(500, 100, 0 / 0, 0.52)
+    check('a nan foot point does not make a nan box', h2 == h2 and w2 == w2, h2)
+    check('it falls back to the floor height', h2 == 6, h2)
+
+    local _, _, w3 = Pure.boxFrom(500, 100, 101, 0 / 0)
+    check('a nan ratio does not make a nan width', w3 == w3 and w3 >= 4, w3)
+end
+
 print('')
 print(string.format('box esp: %d passed, %d failed', pass, fail))
 if fail > 0 then error('box esp checks failed') end

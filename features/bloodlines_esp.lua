@@ -106,9 +106,17 @@ return function(State, Tabs, Services, Library)
     --- player still has a box rather than a line.
     function Pure.boxFrom(topX, topY, bottomY, ratio)
         local height = bottomY - topY
+        if type(height) ~= 'number' or height ~= height then height = 6 end
         if height < 6 then height = 6 end
+        -- Capped. WorldToViewportPoint reports a player standing in the camera
+        -- as on screen with a foot point thousands of pixels below the
+        -- viewport, and the box then fills the screen and hides the fight.
+        -- 1600 is taller than any monitor's usable height and still bounded.
+        if height > 1600 then height = 1600 end
         local width = height * (ratio or 0.52)
+        if type(width) ~= 'number' or width ~= width then width = 4 end
         if width < 4 then width = 4 end
+        if width > 900 then width = 900 end
         return topX - width / 2, topY, width, height
     end
 
@@ -199,18 +207,21 @@ return function(State, Tabs, Services, Library)
     local Camera = Workspace.CurrentCamera
 
     local COLOUR = {
-        bracket  = Color3.fromRGB(255, 109, 138),
-        friendly = Color3.fromRGB(143, 168, 255),
+        -- Retuned to sit with the hub's palette, which is no longer blue. The
+        -- ESP keeps its own table on purpose: it draws over the game, where
+        -- the menu's surface colours mean nothing and only contrast does.
+        bracket  = Color3.fromRGB(224, 88, 88),
+        friendly = Color3.fromRGB(61, 220, 132),
         name     = Color3.fromRGB(255, 255, 255),
-        user     = Color3.fromRGB(169, 176, 198),
-        village  = Color3.fromRGB(255, 201, 122),
-        blood    = Color3.fromRGB(201, 166, 255),
-        bottom   = Color3.fromRGB(143, 168, 255),
-        chakra   = Color3.fromRGB(143, 168, 255),
-        bloodBar = Color3.fromRGB(255, 77, 109),
-        railBg   = Color3.fromRGB(70, 74, 90),
-        urgent   = Color3.fromRGB(255, 120, 150),
-        calm     = Color3.fromRGB(158, 216, 255),
+        user     = Color3.fromRGB(176, 176, 184),
+        village  = Color3.fromRGB(224, 164, 88),
+        blood    = Color3.fromRGB(198, 150, 255),
+        bottom   = Color3.fromRGB(176, 176, 184),
+        chakra   = Color3.fromRGB(94, 166, 255),
+        bloodBar = Color3.fromRGB(224, 88, 88),
+        railBg   = Color3.fromRGB(40, 40, 46),
+        urgent   = Color3.fromRGB(255, 120, 120),
+        calm     = Color3.fromRGB(61, 220, 132),
     }
 
     local BLACK = Color3.new(0, 0, 0)

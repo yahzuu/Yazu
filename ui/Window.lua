@@ -19,6 +19,9 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
     local UserInputService = game:GetService('UserInputService')
     local RunService = game:GetService('RunService')
 
+    -- Height of the window when it is rolled up to its title bar.
+    local MIN_BAR = 40
+
     local function screenGui(name)
         local parent, how = Util.guiParent()
         local gui = Util.new('ScreenGui', {
@@ -178,6 +181,54 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
 
         self._maid:give(Util.draggable(self._brand, self.frame))
 
+        -- ── resize grip ───────────────────────────────────────
+        -- Bottom-right corner. Three stacked diagonal ticks, which is the mark
+        -- every tool uses for this, over a hit area larger than the mark so it
+        -- can actually be grabbed.
+        self._grip = Util.new('Frame', {
+            Size = UDim2.fromOffset(18, 18),
+            Position = UDim2.new(1, -3, 1, -3),
+            AnchorPoint = Vector2.new(1, 1),
+            BackgroundTransparency = 1,
+            BorderSizePixel = 0,
+            ZIndex = 45,
+            Name = 'Grip',
+            Parent = self.frame,
+        })
+        self._gripMarks = {}
+        for index = 1, 3 do
+            local tick = Util.new('Frame', {
+                Size = UDim2.fromOffset(2 + (index - 1) * 4, 2),
+                Position = UDim2.new(1, -2, 1, -2 - (index - 1) * 4),
+                AnchorPoint = Vector2.new(1, 1),
+                BackgroundColor3 = Theme.color.textGhost,
+                BorderSizePixel = 0,
+                ZIndex = 46,
+                Parent = self._grip,
+            })
+            Util.corner(1, tick)
+            self._gripMarks[index] = tick
+        end
+
+        local gripHit = Primitives.hit(self._grip, 47)
+        self._maid:give(Util.hover(gripHit, function()
+            for index = 1, #self._gripMarks do
+                self._gripMarks[index].BackgroundColor3 = Theme.color.accent
+            end
+        end, function()
+            for index = 1, #self._gripMarks do
+                self._gripMarks[index].BackgroundColor3 = Theme.color.textGhost
+            end
+        end))
+
+        self._maid:give(Util.resizable(gripHit, self.frame, {
+            minWidth = Theme.size.minWidth,
+            minHeight = Theme.size.minHeight,
+            onResize = function()
+                self:_refreshCrumb()
+            end,
+        }))
+
         -- nav list
         self._nav = Primitives.scroller({
             Size = UDim2.new(1, 0, 1, -76 - 54),
@@ -288,7 +339,7 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
             TextSize = Theme.text.small,
             TextColor3 = Theme.color.textGhost,
             TextXAlignment = Enum.TextXAlignment.Right,
-            Position = UDim2.new(1, -72, 0, 10),
+            Position = UDim2.new(1, -98, 0, 10),
             Size = UDim2.fromOffset(200, 15),
             AnchorPoint = Vector2.new(1, 0),
             ZIndex = 41,
@@ -328,6 +379,10 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
             self:setVisible(false)
         end)
 
+        self._minButton, self._minIcon = chromeButton(58, Glyph.dash, function()
+            self:setMinimised(not self:isMinimised())
+        end)
+
         -- ── search ────────────────────────────────────────────
         -- Two hundred controls across a dozen pages is more than anyone can
         -- hold in their head. Type here and every page, card and row that
@@ -336,7 +391,7 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
 
         local searchSurface = Primitives.sunken({
             Size = UDim2.fromOffset(188, 26),
-            Position = UDim2.new(1, -228, 0, 5),
+            Position = UDim2.new(1, -254, 0, 5),
             Name = 'Search',
             radius = 8,
             Parent = self._chrome,
@@ -526,6 +581,15 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
     end
 
     function Window:_paintChrome()
+        if self._gripMarks then
+            for index = 1, #self._gripMarks do
+                self._gripMarks[index].BackgroundColor3 = Theme.color.textGhost
+            end
+        end
+        if self._minIcon then
+            self._minIcon.repaint(self:isMinimised() and Theme.color.accent
+                or Theme.color.textDim)
+        end
         if self._crumbSection then
             self._crumbSection.TextColor3 = Theme.color.textDim
             self._crumbSep.TextColor3 = Theme.color.textGhost
@@ -956,11 +1020,66 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
         return nil
     end
 
+    -- ── minimise ──────────────────────────────────────────────
+    --- Roll the window up to its title bar. The rail, content and chrome are
+    --- hidden rather than destroyed, so every control keeps its state and its
+    --- connections; coming back is one property each.
+    function Window:setMinimised(on)
+        on = on and true or false
+        if self._minimised == on then
+            return on
+        end
+        self._minimised = on
+
+        if on then
+            self._restoreSize = self.frame.Size
+            self._rail.Visible = false
+            self._content.Visible = false
+            if self._grip then self._grip.Visible = false end
+            if self._searchSurface then self._searchSurface.frame.Visible = false end
+            if self._crumbSection then self._crumbSection.Visible = false end
+            if self._crumbSep then self._crumbSep.Visible = false end
+            if self._crumbPage then self._crumbPage.Visible = false end
+            if self._hint then self._hint.Visible = false end
+            -- The chrome strip is anchored to the rail's width, which is now
+            -- hidden, so it has to span the whole bar while rolled up.
+            self._chrome.Size = UDim2.new(1, 0, 0, 34)
+            self._chrome.Position = UDim2.fromOffset(0, 0)
+            -- Keep the width component as it is written, not as it measures.
+            -- AbsoluteSize is after the UIScale, so taking the width from
+            -- there would shrink the bar by the scale every time you rolled
+            -- the window up at anything but 100%.
+            local width = self._restoreSize.X
+            self.frame.Size = UDim2.new(width.Scale, width.Offset, 0, MIN_BAR)
+        else
+            self._rail.Visible = true
+            self._content.Visible = true
+            if self._grip then self._grip.Visible = true end
+            if self._searchSurface then self._searchSurface.frame.Visible = true end
+            if self._crumbPage then self._crumbPage.Visible = true end
+            if self._hint then self._hint.Visible = true end
+            self._chrome.Size = UDim2.new(1, -Theme.size.railWidth, 0, 34)
+            self._chrome.Position = UDim2.fromOffset(Theme.size.railWidth, 0)
+            self.frame.Size = self._restoreSize
+                or UDim2.fromOffset(Theme.size.defaultWidth, Theme.size.defaultHeight)
+            self:_refreshCrumb()
+        end
+
+        if self._minIcon then
+            self._minIcon.repaint(on and Theme.color.accent or Theme.color.textDim)
+        end
+        return on
+    end
+
+    function Window:isMinimised()
+        return self._minimised == true
+    end
+
     --- Scale the whole hub. Takes either a multiplier (1.25) or a percentage
     --- (125); both arrive from config files in the wild, so both are accepted.
     --- Clamped to 50%-200%, because past that the window leaves the screen.
     function Window:setScale(value)
-        value = tonumber(value) or 1
+        value = Util.finite(value, 1)
         if value > 5 then
             value = value / 100
         end

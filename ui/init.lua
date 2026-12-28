@@ -172,6 +172,17 @@ return function(load)
     end
 
     --- The floating keybind list. Obsidian calls this the KeybindMenu.
+    --- Roll the window up to its title bar, or back down.
+    function Library:SetMinimised(on)
+        if self.window then return self.window:setMinimised(on) end
+        return nil
+    end
+
+    function Library:ToggleMinimised()
+        if self.window then return self.window:setMinimised(not self.window:isMinimised()) end
+        return nil
+    end
+
     function Library:SetKeybindListVisibility(on)
         if self.window then self.window:setKeybindListVisible(on) end
     end
