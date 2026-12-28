@@ -185,6 +185,9 @@ if placeId == 10266164381 then
     safeLoad('features/bloodlines_sniper.lua')         -- Tailed Beast Sniper: find, join by Job ID, webhook
     safeLoadRetry('features/bloodlines_record.lua', 3) -- Safety > Recorder: remotes, server answers, paths, values, animations, snapshots
     safeLoad('features/bloodlines_dump.lua')           -- Safety > Reports: Full Dump (scripts, modules, remotes, world map)
+    safeLoad('features/bloodlines_recovery.lua')       -- Drop Recovery: park the reward room when sensed, come back for the drops
+    safeLoad('features/bloodlines_dodge.lua')          -- Boss Dodging: watch boss animations, move out of the way, come back
+    safeLoad('features/bloodlines_watch.lua')          -- Session Watch: hookless recorder, safe to run beside another hub
 end
 
 if isBasketball then

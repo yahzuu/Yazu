@@ -2417,11 +2417,22 @@ GateGrp:AddLabel('Locked: Speed, Fly, No Clip, No Kill Bricks, Multi Jump, Clear
 -- ================================================================
 
 local inDanger = false
+local dangerSince = nil
+local dangerSignal = nil   -- set below, once the safety block exists
 if DataEvent then
-    -- Event names 'InDanger' / 'OutOfDanger' come from the old bloodlines.lua; UNVERIFIED on this build.
+    -- CONFIRMED on 1695: both arrive on DataEvent.OnClientEvent as the first
+    -- argument, recorded in the 2026-12-28 captures. The server sends them; we
+    -- only listen, so nothing here is detectable.
     connect(DataEvent.OnClientEvent, function(eventType)
-        if eventType == 'InDanger' then inDanger = true
-        elseif eventType == 'OutOfDanger' then inDanger = false end
+        if eventType == 'InDanger' then
+            inDanger = true
+            dangerSince = os.clock()
+            if dangerSignal then dangerSignal(true) end
+        elseif eventType == 'OutOfDanger' then
+            inDanger = false
+            dangerSince = nil
+            if dangerSignal then dangerSignal(false) end
+        end
     end)
 end
 
@@ -2721,6 +2732,57 @@ do
         if safety.active then safety.manual = true end
     end })
     RetreatGrp:AddButton({ Text = 'Return Now', Func = function() task.spawn(comeBack) end })
+
+    -- Shared with features/bloodlines_recovery.lua, which drives the retreat
+    -- from the game's own danger signal and owns the pending-pickup ledger.
+    -- Everything it needs is here: force a retreat, ask whether one is running,
+    -- and be told when the character is back.
+    local returnWatchers = {}
+    State.BloodlinesSafety = {
+        force = function(why)
+            if safety.active then return false end
+            retreat()
+            if safety.active then
+                safety.manual = true   -- do not bounce back on the HP rule alone
+                if why then rt.status.safety = tostring(why) end
+                return true
+            end
+            return false
+        end,
+        release = function()
+            if not safety.active then return false end
+            safety.manual = false
+            task.spawn(comeBack)
+            return true
+        end,
+        isActive = function() return safety.active == true end,
+        isReturning = function() return safety.returning == true end,
+        returnPosition = function() return safety.returnCF end,
+        onReturn = function(fn)
+            if type(fn) == 'function' then returnWatchers[#returnWatchers + 1] = fn end
+        end,
+        inDanger = function() return inDanger end,
+        dangerSince = function() return dangerSince end,
+        onDanger = function(fn)
+            if type(fn) ~= 'function' then return end
+            local previous = dangerSignal
+            dangerSignal = function(state)
+                if previous then pcall(previous, state) end
+                pcall(fn, state)
+            end
+        end,
+    }
+
+    do
+        local wasActive = false
+        connect(RunService.Heartbeat, function()
+            local now = safety.active == true
+            if wasActive and not now then
+                for index = 1, #returnWatchers do pcall(returnWatchers[index]) end
+            end
+            wasActive = now
+        end)
+    end
 
     onCleanup(function()
         if safety.active and safety.returnCF then placeRoot('safety', safety.returnCF) end

@@ -1,0 +1,584 @@
+-- ================================================================
+--  Yazu | features/bloodlines_dodge.lua
+--  Per-boss attack dodging: watch the boss's animations, and when one is in
+--  the reaction table, move out of the way and come back.
+--
+--  THE STATE OF THE GROUND TRUTH, so nobody has to re-derive it:
+--
+--  CONFIRMED on 1695, read out of GameManager.NPC[<boss>].Combat:
+--      The Ringed Samurai  AttackRange 22  AggroRange 200  MaxDistanceFromSpawn 450
+--        close: Club Spin, Club Swing, Club Swing Vertical, HealingRing,
+--               Samurai Kirin, SpawnLavalightRing, Strafe
+--      Wooden Golem        AttackRange 45  AggroRange 500  MaxDistanceFromSpawn 1000000
+--        close: Dragon, Left/Right Punch, Left/Right Stomp, Roots, Spire
+--      Haku Boss           AttackRange 15  AggroRange 150  MaxDistanceFromSpawn 110
+--        close: Ice Dragon, Ice Flicker, Ice Floor, Ice Spikes, Tai
+--      Manda, Lava Snake   AttackRange 60  MaxDistanceFromSpawn 700
+--        close: Full Body Swish, Snake Spit, Tail Swish;  far: Snake Strike
+--      Isobu               AttackRange 80  AggroRange 500  MaxDistanceFromSpawn 450
+--        close: Bite, Dive, Jump, Pillars, Scream, TBB, Tail Hits, punches
+--
+--  UNKNOWN: which animation id each of those attacks plays. The universal
+--  dump truncates the attack tables at that depth, so no id can be taken from
+--  it, and an invented one would dodge the wrong move. Every reaction is
+--  therefore gated: the engine runs, the table starts empty, and nothing
+--  fires until an id is mapped. "Learn Attack Animations" below fills it from
+--  live play, and "Read Attack Tables" writes out what GameManager actually
+--  holds for each attack, which is where an Animation field would be if the
+--  game keeps one.
+--
+--  Why the reaction kinds are what they are: the leash column decides it. A
+--  boss with MaxDistanceFromSpawn 450 gives up if you go past it, so the
+--  minion ring can be answered with distance. The Wooden Golem's leash is
+--  effectively infinite, so distance does nothing and the answer has to be a
+--  shuffle around its spawn instead.
+-- ================================================================
+
+return function(State, Tabs, Services, Library)
+    local genv = (type(getgenv) == 'function' and getgenv()) or _G
+    local Toggles = genv.Toggles or Toggles
+    local Options = genv.Options or Options
+
+    local RunService = Services.RunService
+    local Workspace = Services.Workspace or game:GetService('Workspace')
+    local ReplicatedStorage = Services.ReplicatedStorage or game:GetService('ReplicatedStorage')
+    local HttpService = game:GetService('HttpService')
+    local LocalPlayer = Services.LocalPlayer or Services.Players.LocalPlayer
+
+    local Travel = State.BloodlinesTravel
+
+    local Tab = Tabs and (Tabs.bloodlines or Tabs.Bloodlines)
+    if not Tab then
+        warn('[Yazu] dodge: no Bloodlines tab, nothing to attach to')
+        return
+    end
+
+    local TABLE_FILE = 'Yazu/bloodlines_dodge.json'
+    local READOUT_FILE = 'Yazu/bloodlines_npc_attacks.txt'
+
+    -- ── pure geometry and decisions ───────────────────────────
+
+    local Pure = {}
+
+    function Pure.isFinite(n)
+        return type(n) == 'number' and n == n and n ~= math.huge and n ~= -math.huge
+    end
+
+    --- One of four points around a centre, at a radius. Quadrant 1 is +X/+Z
+    --- and they run clockwise from there. Used for the Wooden Golem, which
+    --- cannot be walked away from.
+    function Pure.quadrantPoint(cx, cy, cz, radius, quadrant, height)
+        if not (Pure.isFinite(cx) and Pure.isFinite(cy) and Pure.isFinite(cz)) then return nil end
+        radius = tonumber(radius) or 0
+        height = tonumber(height) or 0
+        local index = ((tonumber(quadrant) or 1) - 1) % 4
+        local signs = { { 1, 1 }, { 1, -1 }, { -1, -1 }, { -1, 1 } }
+        local sx, sz = signs[index + 1][1], signs[index + 1][2]
+        local leg = radius / math.sqrt(2)
+        return cx + sx * leg, cy + height, cz + sz * leg
+    end
+
+    --- The quadrant the boss is NOT in, farthest from it. Takes the boss's
+    --- offset from its own spawn and returns the opposite quadrant.
+    function Pure.oppositeQuadrant(cx, cz, bx, bz)
+        local dx, dz = (bx or cx) - cx, (bz or cz) - cz
+        local quadrant
+        if dx >= 0 and dz >= 0 then quadrant = 1
+        elseif dx >= 0 then quadrant = 2
+        elseif dz < 0 then quadrant = 3
+        else quadrant = 4 end
+        return ((quadrant + 1) % 4) + 1
+    end
+
+    --- Straight up from where you are. Used for anything that lands on the
+    --- ground: Ice Floor, Roots, the Kirin strike.
+    function Pure.liftPoint(x, y, z, studs)
+        if not (Pure.isFinite(x) and Pure.isFinite(y) and Pure.isFinite(z)) then return nil end
+        return x, y + (tonumber(studs) or 0), z
+    end
+
+    --- Past the boss's leash, so it drops aggro and anything it spawned is
+    --- left behind. Direction is away from the boss, and the height keeps you
+    --- off the ground rather than in it.
+    function Pure.leashPoint(bx, by, bz, px, pz, leash, margin, height)
+        if not (Pure.isFinite(bx) and Pure.isFinite(by) and Pure.isFinite(bz)) then return nil end
+        leash = tonumber(leash) or 0
+        margin = tonumber(margin) or 0
+        -- An effectively infinite leash cannot be escaped; say so rather than
+        -- teleporting a million studs.
+        if leash <= 0 or leash > 100000 then return nil end
+        local dx, dz = (px or bx) - bx, (pz or bz) - bz
+        local len = math.sqrt(dx * dx + dz * dz)
+        if len < 1 then dx, dz, len = 1, 0, 1 end
+        local reach = leash + margin
+        return bx + (dx / len) * reach, by + (tonumber(height) or 0), bz + (dz / len) * reach
+    end
+
+    --- A step to the side of the line between you and the boss. For the spits
+    --- and the straight strikes.
+    function Pure.sidestepPoint(bx, bz, px, py, pz, studs)
+        if not (Pure.isFinite(px) and Pure.isFinite(py) and Pure.isFinite(pz)) then return nil end
+        local dx, dz = px - bx, pz - bz
+        local len = math.sqrt(dx * dx + dz * dz)
+        if len < 1 then dx, dz, len = 1, 0, 1 end
+        -- perpendicular, in the plane
+        local nx, nz = -dz / len, dx / len
+        studs = tonumber(studs) or 0
+        return px + nx * studs, py, pz + nz * studs
+    end
+
+    --- Should this animation be answered at all? Keeps the cooldown and the
+    --- enable flags in one checkable place.
+    -- @return 'fire' | 'off' | 'unmapped' | 'cooldown'
+    function Pure.reactionVerdict(entry, enabled, lastAt, now, cooldown)
+        if not enabled then return 'off' end
+        if type(entry) ~= 'table' or not entry.kind then return 'unmapped' end
+        if entry.off then return 'off' end
+        if type(lastAt) == 'number' and (now - lastAt) < (tonumber(cooldown) or 0) then
+            return 'cooldown'
+        end
+        return 'fire'
+    end
+
+    --- How long to stay out of the way. Floored so a zero never turns a dodge
+    --- into a teleport loop.
+    function Pure.holdFor(entry, fallback)
+        local value = (type(entry) == 'table' and tonumber(entry.hold)) or tonumber(fallback) or 1.5
+        if value < 0.3 then return 0.3 end
+        return value
+    end
+
+    State.BloodlinesDodgePure = Pure
+
+    -- ── the reaction table ────────────────────────────────────
+    --  animationId -> { kind, boss, move, hold, studs, off }
+    --  kind: 'lift' | 'leash' | 'quadrant' | 'sidestep'
+
+    local reactions = {}
+    local learned = {}      -- animationId -> { boss, seen, lastAt }
+    local lastFired = {}    -- animationId -> os.clock()
+    local statusLabel, learnLabel
+    local busy = false
+
+    local function canWrite()
+        return type(writefile) == 'function' and type(readfile) == 'function'
+            and type(isfile) == 'function'
+    end
+
+    local function tableSave()
+        if not canWrite() then return false end
+        return pcall(function()
+            writefile(TABLE_FILE, HttpService:JSONEncode({
+                version = 1,
+                reactions = reactions,
+                learned = learned,
+            }))
+        end)
+    end
+
+    local function tableLoad()
+        if not canWrite() then return end
+        local ok, raw = pcall(function()
+            if isfile(TABLE_FILE) then return readfile(TABLE_FILE) end
+            return nil
+        end)
+        if not ok or type(raw) ~= 'string' then return end
+        local decoded, value = pcall(function() return HttpService:JSONDecode(raw) end)
+        if not decoded or type(value) ~= 'table' then return end
+        if type(value.reactions) == 'table' then reactions = value.reactions end
+        if type(value.learned) == 'table' then learned = value.learned end
+    end
+
+    local function countMapped()
+        local total = 0
+        for _ in pairs(reactions) do total = total + 1 end
+        return total
+    end
+
+    local function countLearned()
+        local total = 0
+        for _ in pairs(learned) do total = total + 1 end
+        return total
+    end
+
+    -- ── GameManager ───────────────────────────────────────────
+
+    local gmCache, gmTried
+    local function gmData()
+        if gmTried then return gmCache end
+        gmTried = true
+        local gm = ReplicatedStorage:FindFirstChild('GameManager')
+        local ok, data = pcall(function() return gm and require(gm) or nil end)
+        if ok and type(data) == 'table' then gmCache = data end
+        return gmCache
+    end
+
+    local function combatFor(name)
+        local data = gmData()
+        if not data or type(data.NPC) ~= 'table' then return nil end
+        local entry = data.NPC[name]
+        if type(entry) ~= 'table' or type(entry.Combat) ~= 'table' then return nil end
+        return entry.Combat
+    end
+
+    --- Every attack GameManager lists for a boss, with whatever each attack's
+    --- own table holds. This is the call that closes the unknown: if the game
+    --- keeps an animation beside the damage, it comes out here.
+    local function readAttackTables()
+        local data = gmData()
+        if not data or type(data.NPC) ~= 'table' then
+            return nil, 'GameManager.NPC is not readable from this client'
+        end
+        local lines = {}
+        local bosses = 0
+        for name, entry in pairs(data.NPC) do
+            if type(entry) == 'table' and type(entry.Combat) == 'table' then
+                local combat = entry.Combat
+                local groups = {
+                    CloseRangeAttacks = combat.CloseRangeAttacks,
+                    FarRangeAttacks = combat.FarRangeAttacks,
+                }
+                local any = false
+                for groupName, group in pairs(groups) do
+                    if type(group) == 'table' then
+                        for move, move_table in pairs(group) do
+                            any = true
+                            local parts = {}
+                            if type(move_table) == 'table' then
+                                for key, value in pairs(move_table) do
+                                    parts[#parts + 1] = tostring(key) .. '=' .. tostring(value)
+                                end
+                                table.sort(parts)
+                            else
+                                parts[1] = tostring(move_table)
+                            end
+                            lines[#lines + 1] = string.format('%s | %s | %s | %s',
+                                tostring(name), groupName, tostring(move),
+                                #parts > 0 and table.concat(parts, ', ') or '(empty)')
+                        end
+                    end
+                end
+                if any then
+                    bosses = bosses + 1
+                    lines[#lines + 1] = string.format('%s | ranges | AttackRange=%s AggroRange=%s MaxDistanceFromSpawn=%s OriginJump=%s',
+                        tostring(name), tostring(combat.AttackRange), tostring(combat.AggroRange),
+                        tostring(combat.MaxDistanceFromSpawn), tostring(combat.OriginJump))
+                end
+            end
+        end
+        table.sort(lines)
+        local body = table.concat(lines, '\n')
+        if canWrite() then
+            pcall(function() writefile(READOUT_FILE, body) end)
+        end
+        return bosses, #lines
+    end
+
+    -- ── the boss we are fighting ──────────────────────────────
+
+    local function rootOf()
+        local char = LocalPlayer.Character
+        if not char then return nil end
+        local root = char:FindFirstChild('HumanoidRootPart')
+        local hum = char:FindFirstChildOfClass('Humanoid')
+        if not root or not hum or hum.Health <= 0 then return nil end
+        return root
+    end
+
+    local function modelPosition(model)
+        if not model then return nil end
+        local part = model:FindFirstChild('HumanoidRootPart')
+            or model:FindFirstChildWhichIsA('BasePart', true)
+        return part and part.Position or nil
+    end
+
+    --- The nearest model within range that GameManager knows as a combat NPC
+    --- with named attacks. No name list is hard-coded: the game decides.
+    local function currentBoss()
+        local root = rootOf()
+        if not root then return nil end
+        local range = (Options.BLD_Range and Options.BLD_Range.Value) or 400
+        local best, bestDist, bestCombat = nil, range, nil
+        for _, model in ipairs(Workspace:GetChildren()) do
+            if model:IsA('Model') and model ~= LocalPlayer.Character then
+                local combat = combatFor(model.Name)
+                if combat and type(combat.CloseRangeAttacks) == 'table' then
+                    local position = modelPosition(model)
+                    if position then
+                        local dist = (position - root.Position).Magnitude
+                        if dist < bestDist then
+                            best, bestDist, bestCombat = model, dist, combat
+                        end
+                    end
+                end
+            end
+        end
+        return best, bestCombat, bestDist
+    end
+
+    -- ── reacting ──────────────────────────────────────────────
+
+    local function spawnOf(model)
+        -- OriginPos is what the game itself keeps for a boss's spawn; without
+        -- it the model's current position is the best available centre.
+        local value = model and model:FindFirstChild('OriginPos')
+        if value and typeof(value.Value) == 'Vector3' then return value.Value end
+        return modelPosition(model)
+    end
+
+    local function react(animationId, entry, model, combat)
+        if busy or not Travel then return false end
+        local root = rootOf()
+        if not root then return false end
+        local bossPos = modelPosition(model)
+        if not bossPos then return false end
+
+        local kind = tostring(entry.kind)
+        local here = root.Position
+        local returnCF = root.CFrame
+        local tx, ty, tz
+
+        if kind == 'lift' then
+            tx, ty, tz = Pure.liftPoint(here.X, here.Y, here.Z,
+                entry.studs or (Options.BLD_LiftStuds and Options.BLD_LiftStuds.Value) or 120)
+        elseif kind == 'leash' then
+            tx, ty, tz = Pure.leashPoint(bossPos.X, bossPos.Y, bossPos.Z, here.X, here.Z,
+                combat.MaxDistanceFromSpawn,
+                (Options.BLD_LeashMargin and Options.BLD_LeashMargin.Value) or 80,
+                entry.studs or (Options.BLD_LiftStuds and Options.BLD_LiftStuds.Value) or 120)
+            if not tx then
+                -- No escapable leash. A lift is the honest fallback rather
+                -- than pretending the dodge worked.
+                tx, ty, tz = Pure.liftPoint(here.X, here.Y, here.Z,
+                    (Options.BLD_LiftStuds and Options.BLD_LiftStuds.Value) or 120)
+            end
+        elseif kind == 'quadrant' then
+            local centre = spawnOf(model)
+            if not centre then return false end
+            local quadrant = Pure.oppositeQuadrant(centre.X, centre.Z, bossPos.X, bossPos.Z)
+            tx, ty, tz = Pure.quadrantPoint(centre.X, centre.Y, centre.Z,
+                entry.studs or (tonumber(combat.AttackRange) or 45) * 2,
+                quadrant,
+                (Options.BLD_QuadrantHeight and Options.BLD_QuadrantHeight.Value) or 12)
+        elseif kind == 'sidestep' then
+            tx, ty, tz = Pure.sidestepPoint(bossPos.X, bossPos.Z, here.X, here.Y, here.Z,
+                entry.studs or (tonumber(combat.AttackRange) or 30) * 0.8)
+        else
+            return false
+        end
+
+        if not (tx and Pure.isFinite(tx) and Pure.isFinite(ty) and Pure.isFinite(tz)) then
+            return false
+        end
+
+        busy = true
+        lastFired[animationId] = os.clock()
+        task.spawn(function()
+            local moved = Travel('dodge', CFrame.new(Vector3.new(tx, ty, tz)))
+            if not moved then
+                busy = false
+                return
+            end
+            if statusLabel then
+                statusLabel:SetText(string.format('Dodging %s with a %s.',
+                    tostring(entry.move or animationId), kind))
+            end
+            task.wait(Pure.holdFor(entry,
+                (Options.BLD_HoldSeconds and Options.BLD_HoldSeconds.Value) or 1.5))
+            if Toggles.BLD_ReturnAfter and Toggles.BLD_ReturnAfter.Value then
+                Travel('dodge', returnCF)
+            end
+            busy = false
+        end)
+        return true
+    end
+
+    -- ── animation watching ────────────────────────────────────
+
+    local watched = setmetatable({}, { __mode = 'k' })
+
+    local function onAnimation(model, track)
+        local animation = track and track.Animation
+        local id = animation and tostring(animation.AnimationId) or nil
+        if not id or id == '' then return end
+
+        local combat = combatFor(model.Name)
+        if not combat then return end
+
+        -- Always learn, whether or not a reaction exists: that is how the
+        -- table gets filled without a second dump.
+        if Toggles.BLD_Learn and Toggles.BLD_Learn.Value then
+            local row = learned[id]
+            if not row then
+                row = { boss = model.Name, seen = 0 }
+                learned[id] = row
+            end
+            row.seen = (row.seen or 0) + 1
+            row.lastAt = os.time()
+            row.length = track.Length
+            if learnLabel then
+                learnLabel:SetText(string.format('Learned %d animation id(s) across bosses.',
+                    countLearned()))
+            end
+            if row.seen == 1 then tableSave() end
+        end
+
+        local entry = reactions[id]
+        local verdict = Pure.reactionVerdict(entry,
+            Toggles.BLD_Enabled and Toggles.BLD_Enabled.Value,
+            lastFired[id], os.clock(),
+            (Options.BLD_Cooldown and Options.BLD_Cooldown.Value) or 1)
+        if verdict ~= 'fire' then return end
+        react(id, entry, model, combat)
+    end
+
+    local function watch(model)
+        if watched[model] then return end
+        local humanoid = model:FindFirstChildOfClass('Humanoid')
+        local controller = model:FindFirstChildOfClass('AnimationController')
+        local animator = (humanoid and humanoid:FindFirstChildOfClass('Animator'))
+            or (controller and controller:FindFirstChildOfClass('Animator'))
+        local source = animator or humanoid or controller
+        if not source then return end
+        watched[model] = true
+        local connection = source.AnimationPlayed:Connect(function(track)
+            local ok, err = pcall(onAnimation, model, track)
+            if not ok then warn('[Yazu] dodge: ' .. tostring(err)) end
+        end)
+        model.AncestryChanged:Connect(function(_, parent)
+            if not parent then
+                connection:Disconnect()
+                watched[model] = nil
+            end
+        end)
+    end
+
+    -- ── UI ────────────────────────────────────────────────────
+
+    local Grp = Tab:AddRightGroupbox('Boss Dodging')
+
+    Grp:AddToggle('BLD_Enabled', {
+        Text = 'Dodge boss attacks',
+        Default = false,
+        Tooltip = 'Does nothing until an animation id is mapped to a move below. The engine runs, the table starts empty.',
+    })
+    Grp:AddToggle('BLD_Learn', {
+        Text = 'Learn attack animations',
+        Default = true,
+        Tooltip = 'Records every animation id each boss plays, with how often and how long. This is what fills the table.',
+    })
+    Grp:AddToggle('BLD_ReturnAfter', {
+        Text = 'Go back after the dodge',
+        Default = true,
+    })
+    Grp:AddSlider('BLD_Range', {
+        Text = 'Watch Bosses Within (studs)', Default = 400, Min = 50, Max = 2000, Rounding = 0,
+    })
+    Grp:AddSlider('BLD_LiftStuds', {
+        Text = 'Lift Height (studs)', Default = 120, Min = 10, Max = 800, Rounding = 0,
+        Tooltip = 'Uncalibrated. Enough to clear a ground attack, not so much that streaming unloads the boss.',
+    })
+    Grp:AddSlider('BLD_LeashMargin', {
+        Text = 'Past The Leash By (studs)', Default = 80, Min = 10, Max = 600, Rounding = 0,
+        Tooltip = 'Added to the boss\'s own MaxDistanceFromSpawn, which is why this works per boss without a guess.',
+    })
+    Grp:AddSlider('BLD_QuadrantHeight', {
+        Text = 'Quadrant Height (studs)', Default = 12, Min = 0, Max = 200, Rounding = 0,
+    })
+    Grp:AddSlider('BLD_HoldSeconds', {
+        Text = 'Stay Out Of The Way (s)', Default = 1.5, Min = 0.3, Max = 15, Rounding = 1,
+    })
+    Grp:AddSlider('BLD_Cooldown', {
+        Text = 'Minimum Between Dodges (s)', Default = 1, Min = 0, Max = 10, Rounding = 1,
+    })
+    Grp:AddDivider()
+
+    statusLabel = Grp:AddLabel('Idle.', true)
+    learnLabel = Grp:AddLabel('Learned 0 animation id(s) across bosses.', true)
+
+    Grp:AddButton({ Text = 'Read Attack Tables', Func = function()
+        local bosses, rows = readAttackTables()
+        if not bosses then
+            Library:Notify('Dodge: ' .. tostring(rows), 6)
+            return
+        end
+        Library:Notify(string.format('Dodge: %d bosses, %d attack rows written to %s',
+            bosses, rows, READOUT_FILE), 8)
+    end })
+
+    Grp:AddButton({ Text = 'Print Learned Animations', Func = function()
+        local rows = {}
+        for id, row in pairs(learned) do
+            rows[#rows + 1] = string.format('%s | %s | seen %d | %.2fs',
+                tostring(row.boss), tostring(id), tonumber(row.seen) or 0, tonumber(row.length) or 0)
+        end
+        table.sort(rows)
+        if #rows == 0 then
+            Library:Notify('Dodge: nothing learned yet. Stand near a boss with learning on.', 6)
+            return
+        end
+        for _, line in ipairs(rows) do print('[Yazu dodge] ' .. line) end
+        Library:Notify(string.format('Dodge: printed %d learned animation(s) to the console', #rows), 6)
+    end })
+
+    Grp:AddInput('BLD_MapId', {
+        Text = 'Map: animation id',
+        Placeholder = 'rbxassetid://101674984466406',
+    })
+    Grp:AddDropdown('BLD_MapKind', {
+        Text = 'Map: reaction',
+        Default = 'lift',
+        Values = { 'lift', 'leash', 'quadrant', 'sidestep' },
+    })
+    Grp:AddInput('BLD_MapMove', {
+        Text = 'Map: move name (yours, for the log)',
+        Placeholder = 'Samurai Kirin',
+    })
+
+    Grp:AddButton({ Text = 'Add Mapping', Func = function()
+        local id = Options.BLD_MapId and Options.BLD_MapId.Value or ''
+        if type(id) ~= 'string' or id == '' then
+            Library:Notify('Dodge: paste an animation id first', 4)
+            return
+        end
+        reactions[id] = {
+            kind = Options.BLD_MapKind and Options.BLD_MapKind.Value or 'lift',
+            move = Options.BLD_MapMove and Options.BLD_MapMove.Value or nil,
+            boss = (learned[id] and learned[id].boss) or nil,
+        }
+        tableSave()
+        statusLabel:SetText(string.format('%d mapping(s), %d learned.', countMapped(), countLearned()))
+        Library:Notify('Dodge: mapped ' .. id, 4)
+    end })
+
+    Grp:AddButton({ Text = 'Clear All Mappings', Func = function()
+        reactions = {}
+        tableSave()
+        statusLabel:SetText(string.format('%d mapping(s), %d learned.', countMapped(), countLearned()))
+        Library:Notify('Dodge: mappings cleared', 3)
+    end })
+
+    -- ── wiring ────────────────────────────────────────────────
+
+    tableLoad()
+    statusLabel:SetText(string.format('%d mapping(s), %d learned.', countMapped(), countLearned()))
+    learnLabel:SetText(string.format('Learned %d animation id(s) across bosses.', countLearned()))
+
+    if not Travel then
+        Grp:AddLabel('No mover available: bloodlines.lua did not export '
+            .. 'State.BloodlinesTravel, so learning works but dodging cannot move you.', true)
+    end
+
+    local lastScan = 0
+    RunService.Heartbeat:Connect(function()
+        if not (Toggles.BLD_Enabled and Toggles.BLD_Enabled.Value)
+            and not (Toggles.BLD_Learn and Toggles.BLD_Learn.Value) then
+            return
+        end
+        local now = os.clock()
+        if now - lastScan < 1 then return end
+        lastScan = now
+        local model = currentBoss()
+        if model then watch(model) end
+    end)
+end
