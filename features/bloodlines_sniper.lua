@@ -268,6 +268,47 @@ local function setLabel(label, text)
 end
 
 -- ---------------------------------------------------------------
+--  Finding what the executor gives you
+--
+--  An executor's functions are not always in this script's own environment
+--  table. Some put them in getgenv(), some only expose them through the
+--  environment's __index chain. rawget sees through none of that, so a check
+--  written with rawget reports "missing" on an executor that has the
+--  function. Read the name the ordinary way instead, in a pcall, and look in
+--  getgenv() and _G as well.
+-- ---------------------------------------------------------------
+local function lookup(name)
+    local value
+    pcall(function() value = (getfenv and getfenv() or _G)[name] end)
+    if value == nil and type(getgenv) == 'function' then
+        pcall(function()
+            local genv = getgenv()
+            if type(genv) == 'table' then value = genv[name] end
+        end)
+    end
+    if value == nil then pcall(function() value = _G[name] end) end
+    return value
+end
+
+-- The request function, whatever this executor calls it. Returns the
+-- function and the name it was found under, so the status line can say.
+local function requestFunction()
+    for _, name in ipairs({ 'request', 'http_request' }) do
+        local fn = lookup(name)
+        if type(fn) == 'function' then return fn, name end
+    end
+    for _, holder in ipairs({ 'syn', 'http', 'fluxus', 'krnl', 'getgenv' }) do
+        if holder ~= 'getgenv' then
+            local tbl = lookup(holder)
+            if type(tbl) == 'table' and type(tbl.request) == 'function' then
+                return tbl.request, holder .. '.request'
+            end
+        end
+    end
+    return nil, nil
+end
+
+-- ---------------------------------------------------------------
 --  the shared method ledger from features/bloodlines.lua, when it is loaded
 -- ---------------------------------------------------------------
 local share = State.BloodlinesLedger
@@ -365,7 +406,7 @@ local function areaNear(position)
         end
     end
     if bestDist < 1200 then return best end
-    local v = rawget(getgenv(), 'v')
+    local v = lookup('v')
     if type(v) == 'table' and type(rawget(v, 'currentLocation')) == 'string' then
         return v.currentLocation
     end
@@ -373,24 +414,14 @@ local function areaNear(position)
 end
 
 -- ---------------------------------------------------------------
---  HTTP, as a ladder: executors spell this four different ways
+--  HTTP, as a ladder: executors spell this several different ways
 -- ---------------------------------------------------------------
 local function httpMethods()
-    local env = getfenv()
     local out = {}
-    local req = rawget(env, 'request') or rawget(env, 'http_request')
+    local req, reqName = requestFunction()
     if type(req) == 'function' then
-        out[#out + 1] = { name = 'request', run = function(url)
+        out[#out + 1] = { name = reqName or 'request', run = function(url)
             local res = req({ Url = url, Method = 'GET' })
-            if type(res) ~= 'table' then return nil, 'no response table' end
-            if res.StatusCode and res.StatusCode >= 400 then return nil, 'status ' .. tostring(res.StatusCode) end
-            return res.Body, nil
-        end }
-    end
-    local syn = rawget(env, 'syn')
-    if type(syn) == 'table' and type(syn.request) == 'function' then
-        out[#out + 1] = { name = 'syn.request', run = function(url)
-            local res = syn.request({ Url = url, Method = 'GET' })
             if type(res) ~= 'table' then return nil, 'no response table' end
             if res.StatusCode and res.StatusCode >= 400 then return nil, 'status ' .. tostring(res.StatusCode) end
             return res.Body, nil
@@ -420,13 +451,10 @@ local function httpGet(url)
 end
 
 local function httpPost(url, bodyTable)
-    local env = getfenv()
-    local req = rawget(env, 'request') or rawget(env, 'http_request')
-    local syn = rawget(env, 'syn')
-    if type(req) ~= 'function' and type(syn) == 'table' then req = syn.request end
+    local req, reqName = requestFunction()
     if type(req) ~= 'function' then
-        record('http', 'post', false, 'no request function on this executor')
-        return false, 'this executor has no request function, so it cannot POST'
+        record('http', 'post', false, 'no request function found')
+        return false, 'no request function found under request, http_request, syn.request, http.request, fluxus.request or krnl.request'
     end
     local okJson, body = pcall(function() return HttpService:JSONEncode(bodyTable) end)
     if not okJson then
@@ -443,10 +471,13 @@ local function httpPost(url, bodyTable)
         record('http', 'post', false, tostring(res))
         return false, tostring(res)
     end
-    local status = type(res) == 'table' and res.StatusCode or nil
+    local status = type(res) == 'table' and (res.StatusCode or res.status_code) or nil
     local good = status == nil or (status >= 200 and status < 300)
-    record('http', 'post', good, 'status ' .. tostring(status))
-    return good, good and 'sent' or ('status ' .. tostring(status))
+    local detail = string.format('%s -> status %s', tostring(reqName), tostring(status))
+    record('http', 'post', good, detail)
+    if good then return true, 'sent through ' .. tostring(reqName) end
+    local answer = type(res) == 'table' and tostring(res.Body or ''):sub(1, 120) or ''
+    return false, detail .. (answer ~= '' and (' ' .. answer) or '')
 end
 
 -- ---------------------------------------------------------------
@@ -973,7 +1004,7 @@ end
 
 JoinGrp:AddButton({ Text = 'Join', Func = function() joinJobId(Options.BLS_JobId.Value) end })
 JoinGrp:AddButton({ Text = 'Join from clipboard', Func = function()
-    local getter = rawget(getfenv(), 'getclipboard') or rawget(getfenv(), 'toclipboard')
+    local getter = lookup('getclipboard') or lookup('toclipboard') or lookup('getclipboardtext')
     if type(getter) ~= 'function' then
         setLabel(JoinStatus, 'this executor cannot read the clipboard; paste into the box instead')
         record('sniper', 'getclipboard', false, 'not on this executor')
@@ -1002,6 +1033,26 @@ JoinGrp:AddButton({ Text = 'Rejoin this server', Func = function()
     if not ok then setLabel(JoinStatus, 'rejoin refused: ' .. tostring(err)) end
 end })
 
+AlertGrp:AddButton({ Text = 'What this executor has for HTTP', Func = function()
+    local names = { 'request', 'http_request', 'syn.request', 'http.request', 'fluxus.request', 'krnl.request' }
+    local have = {}
+    for _, name in ipairs(names) do
+        local holder, field = string.match(name, '(%w+)%.(%w+)')
+        local fn
+        if holder then
+            local tbl = lookup(holder)
+            fn = type(tbl) == 'table' and tbl[field] or nil
+        else
+            fn = lookup(name)
+        end
+        if type(fn) == 'function' then have[#have + 1] = name end
+    end
+    local chosen = select(2, requestFunction())
+    local text = (#have > 0 and ('found: ' .. table.concat(have, ', ')) or 'found none of them')
+        .. '  |  using: ' .. tostring(chosen or 'nothing')
+    setLabel(AlertStatus, text)
+    Library:Notify(text, 12)
+end })
 AlertGrp:AddButton({ Text = 'Test the webhook', Func = function()
     local url = Options.BLS_WebhookUrl.Value
     if type(url) ~= 'string' or not string.find(url, '^https://') then
