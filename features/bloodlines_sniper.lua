@@ -135,15 +135,76 @@ end
 -- The line the hunt shows while it runs.
 function Pure.huntLine(state)
     if type(state) ~= 'table' then return 'idle' end
-    if state.found then
+    if state.found and not state.running then
         return string.format('FOUND %s - stopped here', tostring(state.found))
     end
     if not state.running then return 'idle' end
     local checked = tonumber(state.checked) or 0
     local hopped = tonumber(state.hopped) or 0
     local pool = tonumber(state.pool) or 0
-    return string.format('hunting: %d server(s) checked, %d hop(s), %d in the pool  |  %s',
-        checked, hopped, pool, tostring(state.step or 'working'))
+    return string.format('scanning: %d server(s) checked, %d hop(s), %d found, %d in the pool  |  %s',
+        checked, hopped, tonumber(state.finds) or 0, pool, tostring(state.step or 'working'))
+end
+
+-- The running list of what the scan found, newest first, one row per
+-- beast per server. `rows` is the list as it stands; the answer is the new
+-- list and whether this one was new.
+function Pure.addFind(rows, beast, area, jobId, playing, maxPlayers, at, cap)
+    rows = rows or {}
+    local key = string.lower(tostring(jobId)) .. '/' .. tostring(beast)
+    for _, row in ipairs(rows) do
+        if row.key == key then
+            row.at = at
+            row.playing = playing
+            return rows, false
+        end
+    end
+    table.insert(rows, 1, { key = key, beast = tostring(beast), area = tostring(area or ''),
+                            jobId = tostring(jobId), playing = tonumber(playing) or 0,
+                            maxPlayers = tonumber(maxPlayers) or 0, at = at })
+    while #rows > (cap or 40) do table.remove(rows) end
+    return rows, true
+end
+
+-- Drops rows older than `keepSeconds`: a beast from an hour ago is gone.
+function Pure.pruneFinds(rows, now, keepSeconds)
+    local kept = {}
+    for _, row in ipairs(rows or {}) do
+        if Pure.isFinite(row.at) and Pure.isFinite(now) and (now - row.at) < (keepSeconds or 0) then
+            kept[#kept + 1] = row
+        end
+    end
+    return kept
+end
+
+-- How a row reads in the menu and in the dropdown.
+function Pure.findLabel(row)
+    if type(row) ~= 'table' then return '' end
+    local where = row.area ~= '' and (' - ' .. row.area) or ''
+    return string.format('%s%s  %d/%d  %s', row.beast, where,
+        row.playing or 0, row.maxPlayers or 0, string.sub(row.jobId, 1, 8))
+end
+
+-- The whole list as one Discord message. Discord takes 25 fields and 4096
+-- characters of description, so the list is cut to `limit` rows.
+function Pure.listEmbed(rows, limit, placeId)
+    local lines = {}
+    for i, row in ipairs(rows or {}) do
+        if i > (limit or 10) then break end
+        local where = row.area ~= '' and (' at **' .. row.area .. '**') or ''
+        lines[#lines + 1] = string.format('**%s**%s  %d/%d\n`%s`', row.beast, where,
+            row.playing or 0, row.maxPlayers or 0, row.jobId)
+    end
+    if #lines == 0 then lines[1] = 'nothing found yet' end
+    return {
+        username = 'Yazu',
+        embeds = { {
+            title = string.format('Tailed beasts up (%d)', #(rows or {})),
+            description = table.concat(lines, '\n\n'),
+            color = 15158332,
+            footer = { text = 'Yazu sniper - place ' .. tostring(placeId) },
+        } },
+    }
 end
 
 -- The Discord embed for a beast, as a plain table ready for JSONEncode.
@@ -392,7 +453,8 @@ end
 --  where we have been, kept on disk so a teleport does not lose it
 -- ---------------------------------------------------------------
 local VISITED_FILE = 'Yazu/bloodlines_sniper.json'
-local store = { visited = {}, hunting = false, checked = 0, hopped = 0, startedAt = 0 }
+local store = { visited = {}, hunting = false, checked = 0, hopped = 0, startedAt = 0,
+                finds = {}, sinceList = 0 }
 
 local function storeSave()
     if type(writefile) ~= 'function' then return false end
@@ -407,6 +469,8 @@ local function storeSave()
         checked = store.checked,
         hopped = store.hopped,
         startedAt = store.startedAt,
+        finds = store.finds,
+        sinceList = store.sinceList,
         savedAt = os.time(),
     }
     local okJson, body = pcall(function() return HttpService:JSONEncode(payload) end)
@@ -425,8 +489,14 @@ local function storeLoad()
     store.checked = tonumber(decoded.checked) or 0
     store.hopped = tonumber(decoded.hopped) or 0
     store.startedAt = tonumber(decoded.startedAt) or 0
+    store.finds = type(decoded.finds) == 'table' and decoded.finds or {}
+    store.sinceList = tonumber(decoded.sinceList) or 0
     return true
 end
+
+-- Declared here because the Found tab's buttons are built above the code
+-- that fills the list, and a button must capture the local, not a global.
+local postList, refreshFinds
 
 -- ---------------------------------------------------------------
 --  UI
@@ -438,8 +508,11 @@ local AlertGrp   = SniperBox:AddTab('Alert')
 
 HuntGrp:AddLabel('Finds a beast by joining servers and looking', true)
 local BeastStatus = HuntGrp:AddLabel('checking this server...', true)
-HuntGrp:AddToggle('BLS_Hunt', { Text = 'Hunt for a tailed beast', Default = false,
-    Tooltip = 'Checks this server, and if there is no beast, teleports to the next one and checks again. Stops the moment it finds one.' })
+HuntGrp:AddToggle('BLS_Hunt', { Text = 'Scan servers for tailed beasts', Default = false,
+    Tooltip = 'Checks this server, then keeps moving through the server list, reporting every beast it finds to the webhook and to the list below. It does not park you anywhere unless the toggle under it says to.' })
+HuntGrp:AddToggle('BLS_JoinOnFind', { Text = 'Stop and stay when it finds one', Default = false,
+    Tooltip = 'Off: it reports the find and carries on scanning. On: the scan stops in the first server where a beast is up and leaves you there.' })
+HuntGrp:AddSlider('BLS_ScanLimit', { Text = 'Servers to check per run (0 = until stopped)', Default = 0, Min = 0, Max = 200, Rounding = 0 })
 HuntGrp:AddDropdown('BLS_Order', { Text = 'Try servers', Default = 'Fullest first',
     Values = { 'Fullest first', 'Emptiest first', 'Random' },
     Tooltip = 'A beast draws a crowd, so the fullest joinable servers are tried first by default.' })
@@ -450,6 +523,67 @@ HuntGrp:AddToggle('BLS_SweepArenas', { Text = 'Walk the arenas before giving up'
     Tooltip = 'Teleports to the arena parts and looks there, in case the beast model had not replicated. Uses the movement exploits, so it carries their risk.' })
 local HuntStatus = HuntGrp:AddLabel('idle', true)
 local PoolStatus = HuntGrp:AddLabel('', true)
+
+local ListGrp = SniperBox:AddTab('Found')
+ListGrp:AddLabel('What the scan has found', true)
+local ListBody = ListGrp:AddLabel('nothing found yet', true)
+ListGrp:AddDropdown('BLS_FoundPick', { Text = 'Join one of these', Default = 1, Values = { 'nothing found yet' } })
+ListGrp:AddSlider('BLS_FindKeepMinutes', { Text = 'Forget a find after (min)', Default = 20, Min = 2, Max = 180, Rounding = 0 })
+ListGrp:AddSlider('BLS_ListEvery', { Text = 'Post the whole list every N finds (0 = never)', Default = 5, Min = 0, Max = 25, Rounding = 0 })
+
+ListGrp:AddButton({ Text = 'Join the one picked above', Func = function()
+    local label = Options.BLS_FoundPick.Value
+    local row = nil
+    for _, r in ipairs(store.finds) do
+        if Pure.findLabel(r) == label then row = r end
+    end
+    if not row then
+        Library:Notify(#store.finds > 0
+            and 'That pick is no longer in the list - pick again, or use Join the newest find'
+            or 'Nothing found yet', 8)
+        return
+    end
+    local ok, err = pcall(function()
+        TeleportService:TeleportToPlaceInstance(PLACE_ID, row.jobId, LocalPlayer)
+    end)
+    record('sniper', 'join from the list', ok, ok and row.beast or tostring(err))
+    if not ok then Library:Notify('Teleport refused: ' .. tostring(err), 8) end
+end })
+ListGrp:AddButton({ Text = 'Join the newest find', Func = function()
+    local row = store.finds[1]
+    if not row then
+        Library:Notify('Nothing found yet', 6)
+        return
+    end
+    local ok, err = pcall(function()
+        TeleportService:TeleportToPlaceInstance(PLACE_ID, row.jobId, LocalPlayer)
+    end)
+    record('sniper', 'join the newest find', ok, ok and row.beast or tostring(err))
+    if not ok then Library:Notify('Teleport refused: ' .. tostring(err), 8) end
+end })
+ListGrp:AddButton({ Text = 'Post the whole list now', Func = function()
+    local ok = postList('asked for')
+    Library:Notify(ok and 'List posted' or 'List post failed; see the Alert tab', 8)
+end })
+ListGrp:AddButton({ Text = 'Copy the list', Func = function()
+    if type(setclipboard) ~= 'function' then
+        Library:Notify('setclipboard missing on this executor', 6)
+        return
+    end
+    local lines = {}
+    for _, row in ipairs(store.finds) do
+        lines[#lines + 1] = string.format('%s%s %d/%d %s', row.beast,
+            row.area ~= '' and (' at ' .. row.area) or '', row.playing, row.maxPlayers, row.jobId)
+    end
+    pcall(setclipboard, #lines > 0 and table.concat(lines, '\n') or 'nothing found yet')
+    Library:Notify(string.format('Copied %d find(s)', #lines), 6)
+end })
+ListGrp:AddButton({ Text = 'Clear the list', Func = function()
+    store.finds = {}
+    store.sinceList = 0
+    storeSave()
+    refreshFinds()
+end })
 
 JoinGrp:AddLabel('Join a server by its Job ID', true)
 JoinGrp:AddInput('BLS_JobId', { Default = '', Text = 'Job ID', Placeholder = 'paste the whole message if you like',
@@ -524,14 +658,49 @@ end
 -- One post per beast per server. The heartbeat pass calls this through
 -- checkHere, and a beast stands around for a while.
 local posted = {}
+function postList(reason)
+    local url = Options.BLS_WebhookUrl.Value
+    if type(url) ~= 'string' or not string.find(url, '^https://') then
+        setLabel(AlertStatus, 'the webhook URL is empty or does not start with https://')
+        return false
+    end
+    local rows = Pure.pruneFinds(store.finds, os.time(), Options.BLS_FindKeepMinutes.Value * 60)
+    store.finds = rows
+    local ok, why = httpPost(url, Pure.listEmbed(rows, 10, PLACE_ID))
+    setLabel(AlertStatus, ok and ('posted the list (' .. tostring(reason) .. ')')
+        or ('list post failed: ' .. tostring(why)))
+    return ok
+end
+
+-- Refreshes the Found tab and the dropdown you can join from.
+function refreshFinds()
+    store.finds = Pure.pruneFinds(store.finds, os.time(), Options.BLS_FindKeepMinutes.Value * 60)
+    local lines, values = {}, {}
+    for _, row in ipairs(store.finds) do
+        local label = Pure.findLabel(row)
+        lines[#lines + 1] = label
+        values[#values + 1] = label
+    end
+    setLabel(ListBody, #lines > 0 and table.concat(lines, '\n') or 'nothing found yet')
+    if #values == 0 then values[1] = 'nothing found yet' end
+    pcall(function() Options.BLS_FoundPick:SetValues(values) end)
+end
+
 local function announce(entry)
     local jobId = tostring(game.JobId)
     local where = areaNear(entry.position)
+    local playing, maxPlayers = #Players:GetPlayers(), Players.MaxPlayers
     if Toggles.BLS_CopyJobId.Value and type(setclipboard) == 'function' then
         pcall(setclipboard, jobId)
     end
     Library:Notify(string.format('%s is in this server%s. Job ID copied.', entry.name,
         where ~= '' and (' at ' .. where) or ''), 12)
+
+    -- the list, which is what the scan is for
+    local rows, isNew = Pure.addFind(store.finds, entry.name, where, jobId, playing, maxPlayers, os.time(), 40)
+    store.finds = rows
+    refreshFinds()
+
     local postKey = jobId .. '/' .. entry.name
     if Toggles.BLS_Webhook.Value and not posted[postKey] then
         posted[postKey] = true
@@ -539,12 +708,21 @@ local function announce(entry)
         if type(url) ~= 'string' or not string.find(url, '^https://') then
             setLabel(AlertStatus, 'the webhook URL is empty or does not start with https://')
         else
-            local payload = Pure.beastEmbed(entry.name, where, jobId,
-                #Players:GetPlayers(), Players.MaxPlayers, PLACE_ID)
+            local payload = Pure.beastEmbed(entry.name, where, jobId, playing, maxPlayers, PLACE_ID)
             local ok, why = httpPost(url, payload)
             setLabel(AlertStatus, ok and 'posted to the webhook' or ('webhook failed: ' .. tostring(why)))
         end
+        -- and the whole list, every so many finds
+        if isNew then
+            store.sinceList = store.sinceList + 1
+            local every = Options.BLS_ListEvery.Value
+            if every > 0 and store.sinceList >= every then
+                store.sinceList = 0
+                postList('every ' .. tostring(every) .. ' finds')
+            end
+        end
     end
+    storeSave()
     record('sniper', 'beast found', true, entry.name .. (where ~= '' and (' at ' .. where) or ''))
 end
 
@@ -661,12 +839,21 @@ local function startHunt()
         storeSave()
         if found then
             hunt.found = found.name
-            hunt.running = false
-            store.hunting = false
-            storeSave()
+            if Toggles.BLS_JoinOnFind.Value then
+                -- asked to stay: the scan ends here, in this server
+                hunt.running = false
+                hunt.step = 'stayed where ' .. found.name .. ' is'
+                store.hunting = false
+                storeSave()
+                setLabel(HuntStatus, Pure.huntLine(hunt))
+                pcall(function() Toggles.BLS_Hunt:SetValue(false) end)
+                return
+            end
+            -- the normal case: it is written down and posted, and the scan carries on
+            hunt.finds = (hunt.finds or 0) + 1
+            hunt.step = string.format('found %s here, carrying on', found.name)
             setLabel(HuntStatus, Pure.huntLine(hunt))
-            pcall(function() Toggles.BLS_Hunt:SetValue(false) end)
-            return
+            task.wait(1)
         end
         if mine ~= huntRun or not Toggles.BLS_Hunt.Value then
             hunt.running = false
@@ -674,7 +861,19 @@ local function startHunt()
             return
         end
 
-        -- nothing here, so go looking
+        local limit = Options.BLS_ScanLimit.Value
+        if limit > 0 and store.checked >= limit then
+            hunt.running = false
+            hunt.step = string.format('checked %d servers, which is the limit', store.checked)
+            store.hunting = false
+            storeSave()
+            setLabel(HuntStatus, Pure.huntLine(hunt))
+            if Toggles.BLS_Webhook.Value then postList('end of the run') end
+            pcall(function() Toggles.BLS_Hunt:SetValue(false) end)
+            return
+        end
+
+        -- on to the next server
         local skipSeconds = Options.BLS_RevisitMinutes.Value * 60
         store.visited = Pure.pruneVisited(store.visited, os.time(), math.max(skipSeconds, 3600))
         local cursor, pages = nil, 0
@@ -707,7 +906,10 @@ local function startHunt()
         end
         hunt.running = false
         hunt.step = 'every server in the list has been tried recently'
+        store.hunting = false
+        storeSave()
         setLabel(HuntStatus, Pure.huntLine(hunt))
+        if Toggles.BLS_Webhook.Value then postList('end of the sweep') end
         Library:Notify('No server left to try. Lower "do not revisit" or wait a few minutes.', 10)
         pcall(function() Toggles.BLS_Hunt:SetValue(false) end)
     end)
@@ -840,11 +1042,12 @@ task.spawn(function()
     storeLoad()
     hunt.checked, hunt.hopped = store.checked, store.hopped
     local beast = checkHere()
-    if beast then
+    if beast and Toggles.BLS_JoinOnFind.Value then
         store.hunting = false
         storeSave()
         return
     end
+    refreshFinds()
     if store.hunting then
         setLabel(HuntStatus, 'picking the hunt back up after the teleport')
         task.wait(2)
