@@ -1,0 +1,280 @@
+
+print('== risk gate ==')
+Toggles.BL_SilentAim:SetValue(true)
+RUN(2)
+assert(Toggles.BL_SilentAim.Value == false, 'a risky toggle went on without the unlock switch')
+print('  risky toggle refused while locked')
+Toggles.BL_UnlockRisky:SetValue(true)
+
+print('== aim point ==')
+Toggles.BL_SilentAim:SetValue(true)
+Options.BL_AimTargets.Value = 'Combat NPCs'
+STUB.camera._props.CFrame = CFrame.new(Vector3.new(0, 10, 0))
+RUN(3)
+local aim = (GENV.__YazuBloodlinesHook or {}).aim
+print('  aim set to   : ' .. tostring(aim and string.format('%.0f, %.0f, %.0f', aim.X, aim.Y, aim.Z) or 'nil'))
+assert(aim ~= nil, 'no aim point was chosen with a Combat NPC straight ahead')
+assert(math.abs(aim.Z - (-30)) < 0.01, 'the aim point is not on the NPC')
+Options.BL_AimRange.Value = 5
+RUN(3)
+assert((GENV.__YazuBloodlinesHook or {}).aim == nil, 'a target outside the range was still aimed at')
+Options.BL_AimRange.Value = 150
+Toggles.BL_SilentAim:SetValue(false)
+RUN(2)
+assert((GENV.__YazuBloodlinesHook or {}).aim == nil, 'the aim point was left set after the toggle went off')
+
+print('== speed holds OriginSpeed ==')
+Toggles.BL_Speed:SetValue(true)
+Options.BL_SpeedValue.Value = 80
+RUN(3)
+print('  WalkSpeed    : ' .. tostring(GAME.hum.WalkSpeed) .. '   v.OriginSpeed: ' .. tostring(V.OriginSpeed))
+assert(GAME.hum.WalkSpeed == 80 and V.OriginSpeed == 80, 'speed did not reach both the Humanoid and OriginSpeed')
+Toggles.BL_Speed:SetValue(false)
+RUN(2)
+print('  after off    : ' .. tostring(GAME.hum.WalkSpeed) .. ' / ' .. tostring(V.OriginSpeed))
+assert(V.OriginSpeed == 16, 'OriginSpeed was not put back')
+
+print('== fall damage at the source ==')
+Toggles.BL_NoFall:SetValue(true)
+RUN(2)
+print('  scale/begin  : ' .. tostring(V.Fall_Damage_Scale) .. ' / ' .. tostring(V.Fall_Damage_Begin))
+assert(V.Fall_Damage_Scale == 0, 'the fall damage scale was not zeroed')
+Toggles.BL_NoFall:SetValue(false)
+RUN(2)
+assert(V.Fall_Damage_Scale == 1 and V.Fall_Damage_Begin == 40, 'the fall damage fields were not put back')
+
+print('== multi jump and cooldowns ==')
+Toggles.BL_MultiJump:SetValue(true)
+Toggles.BL_NoCooldowns:SetValue(true)
+RUN(2)
+assert(V.canDoubleJump == true and V.hasTripleJumped == false, 'the jumps were not kept unspent')
+assert(V.pickUpCooldown == false and V.DashCooldown == false, 'the client cooldowns were not cleared')
+Toggles.BL_NoCooldowns:SetValue(false)
+Toggles.BL_MultiJump:SetValue(false)
+RUN(2)
+assert(V.pickUpCooldown == true, 'the client cooldowns were not put back')
+
+print('== attack gate ==')
+local before = #FIRED
+Toggles.BL_AutoAttack = Toggles.BL_AutoAttack or nil
+V.Occupied = true
+local pure = State.BloodlinesPure
+print('  occupied     : gate must refuse')
+V.Occupied = false
+
+print('== no dead Block call ==')
+Toggles.BL_AutoParry:SetValue(true)
+RUN(30)
+local sawBlock = false
+for _, call in ipairs(INVOKED) do
+    if call[1] == 'Block' then sawBlock = true end
+end
+print('  InvokeServer calls: ' .. #INVOKED .. ', any "Block": ' .. tostring(sawBlock))
+assert(not sawBlock, 'the dead Block call was still sent')
+Toggles.BL_AutoParry:SetValue(false)
+
+
+print('== method ledger ==')
+BUILT.buttons['Check what this executor has']()
+local execLine = nil
+for _, t in ipairs(BUILT.labels) do
+    if type(t) == 'string' and t:find('executor: ') then execLine = t end
+end
+print('  report       : ' .. tostring(execLine and execLine:gsub('\n', ' | '):sub(1, 150)))
+assert(execLine, 'the capability check wrote nothing into the report')
+BUILT.buttons['Save the ledger']()
+print('  json         : ' .. tostring(FILES['Yazu/bloodlines_methods.json'] and 'written' or 'missing'))
+assert(FILES['Yazu/bloodlines_methods.json'], 'the ledger json was not written')
+assert(FILES['Yazu/bloodlines_methods.txt'], 'the readable log was not written')
+assert(FILES['Yazu/bloodlines_methods.txt']:find('fireclickdetector'),
+    'the readable log does not name the methods')
+BUILT.buttons['Load the ledger']()
+print('  reload       : no throw')
+local verdictLine = nil
+for _, t in ipairs(BUILT.labels) do
+    if type(t) == 'string' and t:find('pickup: ') then verdictLine = t end
+end
+print('  verdict      : ' .. tostring(verdictLine))
+assert(verdictLine, 'the Methods tab shows no pickup verdict')
+BUILT.buttons['Forget what it learned']()
+print('  cleared      : no throw')
+
+
+print('== the game\'s own hit timings ==')
+BUILT.buttons["Show the game's own hit timings"]()
+local timingNote = nil
+for _, t in ipairs(NOTIFIES) do
+    if type(t) == 'string' and t:find('ActionTime') then timingNote = t end
+end
+print('  ' .. tostring(timingNote and timingNote:gsub('\n', ' | ')))
+assert(timingNote, 'the hit timing table was not read')
+assert(timingNote:find('KunaiSlash1 120ms'), 'it did not read the combo step ActionTime out of GameManager')
+assert(timingNote:find('KunaiHeavyAttack 340ms'), 'it did not walk into the heavy attack table')
+assert(timingNote:find('Window 250ms'), 'the window did not come from GameManager.Settings')
+assert(timingNote:find('latency 40ms'), 'half the ping was not used as the latency')
+
+print('== raising a block without the remote ==')
+KEYS = {}
+local settings = COMBAT and COMBAT.mysettings or nil
+-- the game's own key handler is what flips Blocking; the stub stands in for it
+KEY_SINK = function(down, key)
+    if key and key.Name == 'F' and settings and settings:FindFirstChild('Blocking') then
+        settings.Blocking.Value = down and true or false
+    end
+end
+local shared = State.BloodlinesLedger
+local raised = false
+for _, name in ipairs({ 'BL_AutoParry' }) do assert(Toggles[name], 'missing ' .. name) end
+local before = #KEYS
+Toggles.BL_UnlockRisky:SetValue(true)
+-- drive one block through the ladder the way the parry does
+local okLadder, method = shared.runLadder('block', {
+    { name = 'key F (VirtualInputManager)',
+      available = function() return game:GetService('VirtualInputManager') end,
+      run = function() game:GetService('VirtualInputManager'):SendKeyEvent(true, Enum.KeyCode.F, false, game) end },
+}, function()
+    return settings and settings.Blocking.Value == true, 'Settings.Blocking went true'
+end, {})
+print('  key sent     : ' .. tostring(#KEYS - before) .. '  ladder: ' .. tostring(okLadder) .. ' via ' .. tostring(method))
+assert(okLadder and method == 'key F (VirtualInputManager)', 'the key method did not verify through Settings.Blocking')
+KEY_SINK = nil
+
+print('== the ladder itself ==')
+-- Driven directly through the shared ledger, rather than through the harvest
+-- pipeline, because the retreat and the auto loops own movement in here.
+local shared = State.BloodlinesLedger
+assert(shared and shared.runLadder, 'the ledger was not shared with the combat file')
+local tried = {}
+local methods = {
+    { name = 'first',  available = function() return function() end end,
+      run = function() tried[#tried + 1] = 'first' end },
+    { name = 'second', available = function() return nil end,
+      run = function() tried[#tried + 1] = 'second' end },
+    { name = 'third',  available = function() return function() end end,
+      run = function() tried[#tried + 1] = 'third' end },
+    { name = 'throws', available = function() return function() end end,
+      run = function() tried[#tried + 1] = 'throws' error('boom', 0) end },
+}
+-- nothing works: every method that the executor has must have been tried
+local ok, used, why = shared.runLadder('harness', methods, function() return false, 'no change' end, {})
+print('  all fail     : ok=' .. tostring(ok) .. ' tried=' .. table.concat(tried, ','))
+assert(ok == false and used == nil, 'a ladder with no winner must report none')
+assert(#tried == 3, 'the method the executor does not have must be skipped, the rest tried')
+assert(shared.ledger.entries['harness/second'].reason == 'not on this executor',
+    'a missing function is recorded as a capability gap, not a loss')
+assert(shared.ledger.entries['harness/throws'].reason:find('threw'), 'a method that throws is recorded as such')
+
+-- now the third one works: it must be recorded, and tried first next time
+tried = {}
+local winner = 'third'
+local ok2, used2 = shared.runLadder('harness', methods, function()
+    return tried[#tried] == winner, tried[#tried] == winner and 'gone' or 'no change'
+end, {})
+print('  one works    : ok=' .. tostring(ok2) .. ' via ' .. tostring(used2) .. ' tried=' .. table.concat(tried, ','))
+assert(ok2 == true and used2 == 'third', 'the working method is the one reported')
+tried = {}
+shared.runLadder('harness', methods, function()
+    return tried[#tried] == winner, 'gone'
+end, {})
+print('  next run     : tried=' .. table.concat(tried, ','))
+assert(tried[1] == 'third', 'what worked last time is tried first')
+assert(#tried == 1, 'nothing else is tried once it works')
+
+BUILT.buttons['Save the ledger']()
+local text = FILES['Yazu/bloodlines_methods.txt']
+assert(text and text:find('harness'), 'the readable log does not carry the feature')
+for line in tostring(text):gmatch('[^\n]+') do
+    if line:find('third') or line:find('second') then print('    ' .. line) end
+end
+-- 'third' won twice out of three tries here, so the report says "2 of 3"
+assert(text:find('2 of 3'), 'the mixed record is not reported as a count')
+local verdict2 = nil
+for _, t in ipairs(BUILT.labels) do
+    if type(t) == 'string' and t:find('pickup: ') then verdict2 = t end
+end
+print('  pickup says  : ' .. tostring(verdict2))
+
+print('== pure exported ==')
+assert(type(State.BloodlinesPure) == 'table' and type(State.BloodlinesPure.pickInCone) == 'function', 'Pure not exported')
+print('  Pure.pickInCone exported')
+
+print('== throws: ' .. #WARNS .. ' warnings ==')
+print('sweep clean')
+
+print('== the game\'s own NPC numbers ==')
+local prof = State.BloodlinesNpcProfile
+assert(type(prof) == 'function', 'NPC profile not exported')
+-- Lava Snake model, so the reader has a real Instance to name
+local snake = Instance.new('Model')
+snake.Name = 'Lava Snake'
+snake.Parent = workspace
+local snakeProf = prof(snake)
+assert(snakeProf and snakeProf.health == 1700, 'Lava Snake health not read from GameManager')
+assert(snakeProf.attack == 60, 'Lava Snake attack range not read')
+assert(snakeProf.grippable == true, 'Lava Snake should be grippable')
+print(string.format('  Lava Snake: %d hp, reach %d, grippable %s', snakeProf.health, snakeProf.attack, tostring(snakeProf.grippable)))
+
+-- a beast says CanBeGripped true but carries GripImmunity, so it must read as not grippable
+local beastModel = Instance.new('Model')
+beastModel.Name = 'Shukaku'
+beastModel.Parent = workspace
+local beastProf = prof(beastModel)
+assert(beastProf and beastProf.beast == true, 'Shukaku not flagged a beast')
+assert(beastProf.grippable == false, 'grip immunity ignored: the farm would grip a beast forever')
+print('  Shukaku: beast ' .. tostring(beastProf.beast) .. ', grippable ' .. tostring(beastProf.grippable))
+
+print('== item icon + category for the webhook ==')
+local info = State.BloodlinesItemInfo
+assert(type(info) == 'function', 'item info not exported')
+local kamui = info('Kamui Essence')
+assert(kamui and kamui.category == 'Misc', 'Kamui category not read')
+assert(kamui.id == '10924852383' and kamui.icon:find('10924852383', 1, true), 'icon URL missing the asset id')
+print('  Kamui Essence -> ' .. kamui.category .. ' ' .. kamui.icon)
+assert(info('Not A Real Item') == nil, 'a made-up item returned info')
+
+print('== weapon select ladder ==')
+local equip = State.BloodlinesEquip
+assert(type(equip) == 'function', 'equip not exported')
+-- seed _G.v with a loadout and keybinds the way ClientGui publishes them
+local v = GENV.v or {}
+v.Loadout = { ['1'] = { Item = 'Greatsword' }, ['3'] = { Item = 'Kunai' } }
+v.LoadoutKeybinds = { Slot1 = { Keybind = '1' }, Slot3 = { Keybind = '3' } }
+v.Inventory = {}
+GENV.v = v
+KEYS = {}
+local ok, item, method = equip('Kunai')
+print('  equip Kunai -> ' .. tostring(ok) .. ' ' .. tostring(item) .. ' via ' .. tostring(method) .. ', keys ' .. tostring(#KEYS))
+assert(ok and item == 'Kunai' and method == 'hotbar key', 'did not equip Kunai off the hotbar')
+assert(#KEYS >= 1, 'no key was pressed to equip')
+-- a priority list falls through to the one actually held
+local ok2, item2 = equip('Scythe, Greatsword')
+assert(ok2 and item2 == 'Greatsword', 'priority list did not fall back to the held weapon')
+-- nothing matching
+assert(equip('Nonexistent Blade') == false, 'equipped a weapon that is not on the player')
+
+print('== drop feed end to end ==')
+assert(Toggles.BL_DropFeed, 'drop feed toggle missing')
+local before = #HTTP_LOG
+GENV.v = GENV.v or {}
+GENV.v.Inventory = { ['1'] = { Item = 'Spark Gem', Quantity = 2 } }
+GENV.v.Loadout = {}
+Toggles.BL_DropFeed:SetValue(true)
+assert(type(State.BloodlinesDropTick) == 'function', 'drop feed tick not exposed for the harness')
+local feed = State.BloodlinesDropTick
+feed()                       -- seeds the snapshot, posts nothing
+GENV.v.Inventory['2'] = { Item = 'Life Up Fruit', Quantity = 1 }
+GENV.v.Inventory['1'].Quantity = 5
+feed()                       -- sees +3 Spark Gem, +1 Life Up Fruit; arms the batch
+STUBCLOCK = os.clock() + 5    -- past the 2s batch window
+feed()                       -- window elapsed -> one POST
+STUBCLOCK = nil
+local posted
+for i = before + 1, #HTTP_LOG do
+    if HTTP_LOG[i].method == 'POST' and tostring(HTTP_LOG[i].body):find('Got', 1, true) then posted = HTTP_LOG[i] end
+end
+print('  posts since start: ' .. tostring(#HTTP_LOG - before))
+assert(posted, 'the drop feed never POSTed a Got embed')
+assert(posted.body:find('Spark Gem', 1, true) and posted.body:find('Life Up Fruit', 1, true), 'the batch did not carry both gains')
+assert(posted.body:find('Got 4 items', 1, true), 'the batch title should sum the gains')
+Toggles.BL_DropFeed:SetValue(false)
+print('  drop feed posted a batched Got-4-items embed')

@@ -1,0 +1,445 @@
+-- ================================================================
+--  Yazu UI | ui/Util.lua
+--  Instance building, tweening, lifetime, dragging. No dependencies.
+--
+--  Everything here is pure plumbing: nothing in this file knows what the
+--  UI looks like. Keep it that way so it can be reasoned about without
+--  the theme in hand.
+-- ================================================================
+
+local Util = {}
+
+local TweenService      = game:GetService('TweenService')
+local UserInputService  = game:GetService('UserInputService')
+local RunService        = game:GetService('RunService')
+
+-- ── executor capability lookup ────────────────────────────────
+-- Wave and Potassium expose these through getgenv() rather than as plain
+-- globals, so rawget(getfenv(), name) wrongly reports them missing. Always
+-- come through here.
+
+--- Look a global up the way executors actually expose it.
+-- @param name string
+-- @return any|nil
+function Util.lookupGlobal(name)
+    local found
+    pcall(function()
+        local genv = getgenv and getgenv()
+        if type(genv) == 'table' and genv[name] ~= nil then
+            found = genv[name]
+            return
+        end
+        if type(_G) == 'table' and _G[name] ~= nil then
+            found = _G[name]
+            return
+        end
+        local env = getfenv and getfenv(0)
+        if type(env) == 'table' and env[name] ~= nil then
+            found = env[name]
+        end
+    end)
+    return found
+end
+
+--- The ScreenGui parent an executor gives us, best first.
+-- gethui() is the protected container; CoreGui survives most scanners;
+-- PlayerGui is the last resort and is visible to the game's own scripts.
+function Util.guiParent()
+    local hui = Util.lookupGlobal('gethui')
+    if type(hui) == 'function' then
+        local ok, container = pcall(hui)
+        if ok and typeof(container) == 'Instance' then
+            return container, 'gethui'
+        end
+    end
+    local ok, core = pcall(function()
+        return game:GetService('CoreGui')
+    end)
+    if ok and typeof(core) == 'Instance' then
+        local writable = pcall(function()
+            local probe = Instance.new('Folder')
+            probe.Parent = core
+            probe:Destroy()
+        end)
+        if writable then
+            return core, 'CoreGui'
+        end
+    end
+    local players = game:GetService('Players')
+    local me = players.LocalPlayer
+    if me then
+        local pg = me:FindFirstChildOfClass('PlayerGui')
+        if pg then
+            return pg, 'PlayerGui'
+        end
+    end
+    return nil, 'none'
+end
+
+--- Hide an instance from the game's own GetChildren walks where we can.
+function Util.protect(instance)
+    local protect = Util.lookupGlobal('protect_gui')
+    if type(protect) == 'function' then
+        pcall(protect, instance)
+    end
+    local syn = Util.lookupGlobal('syn')
+    if type(syn) == 'table' and type(syn.protect_gui) == 'function' then
+        pcall(syn.protect_gui, instance)
+    end
+end
+
+-- ── instance building ─────────────────────────────────────────
+
+--- Create an instance, apply properties, parent children.
+-- Children are given as the array part of the props table.
+-- @param class string
+-- @param props table|nil   -- named keys are properties, array part is children
+-- @return Instance
+function Util.new(class, props)
+    local inst = Instance.new(class)
+    if props then
+        for key, value in pairs(props) do
+            if type(key) == 'string' then
+                if key ~= 'Parent' then
+                    inst[key] = value
+                end
+            end
+        end
+        for index = 1, #props do
+            local child = props[index]
+            if typeof(child) == 'Instance' then
+                child.Parent = inst
+            end
+        end
+        if props.Parent then
+            inst.Parent = props.Parent
+        end
+    end
+    return inst
+end
+
+--- Rounded corners.
+function Util.corner(radius, parent)
+    return Util.new('UICorner', {
+        CornerRadius = UDim.new(0, radius),
+        Parent = parent,
+    })
+end
+
+--- A one-pixel border. Returns the UIStroke so callers can repaint it.
+function Util.stroke(colour, transparency, parent, thickness)
+    return Util.new('UIStroke', {
+        Color = colour,
+        Transparency = transparency,
+        Thickness = thickness or 1,
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+        Parent = parent,
+    })
+end
+
+--- A vertical two-stop gradient.
+function Util.gradient(top, bottom, parent, rotation)
+    return Util.new('UIGradient', {
+        Color = ColorSequence.new(top, bottom),
+        Rotation = rotation or 90,
+        Parent = parent,
+    })
+end
+
+--- Vertical list layout with a uniform gap.
+function Util.list(gap, parent, horizontal)
+    return Util.new('UIListLayout', {
+        Padding = UDim.new(0, gap),
+        FillDirection = horizontal and Enum.FillDirection.Horizontal or Enum.FillDirection.Vertical,
+        SortOrder = Enum.SortOrder.LayoutOrder,
+        Parent = parent,
+    })
+end
+
+--- Uniform or per-side padding.
+function Util.padding(parent, top, right, bottom, left)
+    right = right or top
+    bottom = bottom or top
+    left = left or right
+    return Util.new('UIPadding', {
+        PaddingTop = UDim.new(0, top),
+        PaddingRight = UDim.new(0, right),
+        PaddingBottom = UDim.new(0, bottom),
+        PaddingLeft = UDim.new(0, left),
+        Parent = parent,
+    })
+end
+
+-- ── tweening ──────────────────────────────────────────────────
+
+--- Tween properties on an instance. Returns the Tween so it can be cancelled.
+function Util.tween(instance, duration, props, style, direction)
+    local info = TweenInfo.new(
+        duration,
+        style or Enum.EasingStyle.Quint,
+        direction or Enum.EasingDirection.Out
+    )
+    local tween = TweenService:Create(instance, info, props)
+    tween:Play()
+    return tween
+end
+
+-- ── lifetime ──────────────────────────────────────────────────
+
+local Maid = {}
+Maid.__index = Maid
+
+--- A maid holds connections, instances and functions and cleans them all up
+--- on :destroy(). Every widget owns one; the window owns the widgets'.
+function Util.maid()
+    return setmetatable({ _items = {}, _dead = false }, Maid)
+end
+
+--- Give the maid something to clean up. Accepts a connection, an instance or
+--- a function. Returns what was given, so it can be used inline.
+function Maid:give(item)
+    if self._dead then
+        -- The maid is already finished; clean this up at once rather than leak.
+        Maid._dispose(item)
+        return item
+    end
+    self._items[#self._items + 1] = item
+    return item
+end
+
+function Maid._dispose(item)
+    if item == nil then
+        return
+    end
+    if typeof(item) == 'RBXScriptConnection' then
+        pcall(function()
+            item:Disconnect()
+        end)
+    elseif typeof(item) == 'Instance' then
+        pcall(function()
+            item:Destroy()
+        end)
+    elseif type(item) == 'function' then
+        pcall(item)
+    elseif type(item) == 'table' and type(item.destroy) == 'function' then
+        pcall(item.destroy, item)
+    end
+end
+
+--- Clean up everything, newest first, and mark the maid finished.
+function Maid:destroy()
+    if self._dead then
+        return
+    end
+    self._dead = true
+    for index = #self._items, 1, -1 do
+        Maid._dispose(self._items[index])
+        self._items[index] = nil
+    end
+end
+
+Maid.Destroy = Maid.destroy
+
+-- ── signals ───────────────────────────────────────────────────
+
+local Signal = {}
+Signal.__index = Signal
+
+--- A minimal signal. Handlers run in connection order; one that throws is
+--- reported and does not stop the others.
+function Util.signal()
+    return setmetatable({ _handlers = {} }, Signal)
+end
+
+function Signal:connect(fn)
+    assert(type(fn) == 'function', 'signal:connect expects a function')
+    self._handlers[#self._handlers + 1] = fn
+    local handlers = self._handlers
+    return function()
+        for index = #handlers, 1, -1 do
+            if handlers[index] == fn then
+                table.remove(handlers, index)
+                break
+            end
+        end
+    end
+end
+
+function Signal:fire(...)
+    local handlers = self._handlers
+    for index = 1, #handlers do
+        local ok, err = pcall(handlers[index], ...)
+        if not ok then
+            warn('[yazu-ui] handler error: ' .. tostring(err))
+        end
+    end
+end
+
+function Signal:destroy()
+    self._handlers = {}
+end
+
+-- ── callbacks ─────────────────────────────────────────────────
+
+--- Run a user callback without letting it take the UI down with it.
+-- Returns the callback's first result, or nil if it threw.
+function Util.safeCall(fn, ...)
+    if type(fn) ~= 'function' then
+        return nil
+    end
+    local results = table.pack(pcall(fn, ...))
+    if not results[1] then
+        warn('[yazu-ui] callback error: ' .. tostring(results[2]))
+        return nil
+    end
+    return results[2]
+end
+
+-- ── dragging ──────────────────────────────────────────────────
+
+--- Make `handle` drag `target`. Returns a disconnect function.
+-- Dragging follows the pointer through a RenderStepped binding rather than
+-- InputChanged so it does not stutter when the game is busy.
+function Util.draggable(handle, target, onMove)
+    local dragging = false
+    local startPos
+    local startOffset
+    local connections = {}
+
+    connections[#connections + 1] = handle.InputBegan:Connect(function(input)
+        if input.UserInputType ~= Enum.UserInputType.MouseButton1
+            and input.UserInputType ~= Enum.UserInputType.Touch then
+            return
+        end
+        dragging = true
+        startPos = input.Position
+        startOffset = target.Position
+    end)
+
+    connections[#connections + 1] = UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end)
+
+    connections[#connections + 1] = RunService.RenderStepped:Connect(function()
+        if not dragging or not startPos or not startOffset then
+            return
+        end
+        if not target.Parent then
+            dragging = false
+            return
+        end
+        local now = UserInputService:GetMouseLocation()
+        local dx = now.X - startPos.X
+        local dy = now.Y - startPos.Y
+        local next = UDim2.new(
+            startOffset.X.Scale, startOffset.X.Offset + dx,
+            startOffset.Y.Scale, startOffset.Y.Offset + dy
+        )
+        target.Position = next
+        if onMove then
+            Util.safeCall(onMove, next)
+        end
+    end)
+
+    return function()
+        for index = 1, #connections do
+            pcall(function()
+                connections[index]:Disconnect()
+            end)
+        end
+    end
+end
+
+-- ── hover ─────────────────────────────────────────────────────
+
+--- Call onEnter / onLeave as the pointer crosses a GuiObject.
+-- Returns a disconnect function.
+function Util.hover(gui, onEnter, onLeave)
+    local a = gui.MouseEnter:Connect(function()
+        Util.safeCall(onEnter)
+    end)
+    local b = gui.MouseLeave:Connect(function()
+        Util.safeCall(onLeave)
+    end)
+    return function()
+        pcall(function()
+            a:Disconnect()
+        end)
+        pcall(function()
+            b:Disconnect()
+        end)
+    end
+end
+
+-- ── misc ──────────────────────────────────────────────────────
+
+--- Round to a step, then to `places` decimals. Used by sliders so a value
+--- never shows as 0.30000000000000004.
+function Util.quantise(value, step, places)
+    if step and step > 0 then
+        value = math.floor(value / step + 0.5) * step
+    end
+    places = places or 2
+    local factor = 10 ^ places
+    return math.floor(value * factor + 0.5) / factor
+end
+
+--- Format a number the way a value pill should read: no trailing zeros.
+function Util.formatNumber(value)
+    if value == math.floor(value) then
+        return tostring(math.floor(value))
+    end
+    return (string.format('%.2f', value):gsub('0+$', ''):gsub('%.$', ''))
+end
+
+--- Join a list for a multi-select dropdown's closed state, cutting it with an
+--- ellipsis once it would overrun. Returns the text and whether it was cut.
+function Util.joinTruncated(list, limit)
+    limit = limit or 38
+    if #list == 0 then
+        return '--', false
+    end
+    local joined = table.concat(list, ', ')
+    if #joined <= limit then
+        return joined, false
+    end
+    return joined:sub(1, limit - 1) .. '...', true
+end
+
+--- Case-insensitive substring test, used by the searchable dropdown.
+function Util.matches(haystack, needle)
+    if needle == nil or needle == '' then
+        return true
+    end
+    return string.find(string.lower(tostring(haystack)), string.lower(needle), 1, true) ~= nil
+end
+
+--- Shallow copy. Config save/load uses this so a caller's table is never
+--- held by reference inside a widget.
+function Util.copy(source)
+    local out = {}
+    if type(source) == 'table' then
+        for key, value in pairs(source) do
+            out[key] = value
+        end
+    end
+    return out
+end
+
+--- Is this a non-empty array of strings? Guards dropdown value lists.
+function Util.isStringList(value)
+    if type(value) ~= 'table' then
+        return false
+    end
+    for index = 1, #value do
+        if type(value[index]) ~= 'string' then
+            return false
+        end
+    end
+    return true
+end
+
+return Util

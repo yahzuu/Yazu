@@ -10,10 +10,14 @@ local function load(path)
 end
 
 -- ── 1. UI Library ─────────────────────────────────────────────
-local libRepo      = 'https://raw.githubusercontent.com/violin-suzutsuki/LinoriaLib/main/'
-local Library      = loadstring(game:HttpGet(libRepo .. 'Library.lua'))()
-local ThemeManager = loadstring(game:HttpGet(libRepo .. 'addons/ThemeManager.lua'))()
-local SaveManager  = loadstring(game:HttpGet(libRepo .. 'addons/SaveManager.lua'))()
+--  Aurora, built in this repo under ui/. ui/Compat.lua puts the old Linoria
+--  names (AddTab, AddLeftGroupbox, AddToggle, Toggles, Options) on top of it,
+--  so every feature file keeps working unchanged and only this file moved.
+local Aurora       = load('ui/init.lua')(load)
+local Compat       = Aurora:Compat()
+local Library      = Compat.build()
+local ThemeManager = Compat.themeManager()
+local SaveManager  = Compat.saveManager()
 
 -- ── 2. Services & shared state ────────────────────────────────
 local Services = load('core/services.lua')
@@ -23,7 +27,13 @@ local State    = load('core/state.lua')
 local RunService       = Services.RunService
 local UserInputService = Services.UserInputService
 
-local Window = Library:CreateWindow({ Title = 'Yazu 0.01299 ', Center = true, AutoShow = true })
+local Window = Library:CreateWindow({
+    Title = 'Yazu',
+    Subtitle = '0.0135',
+    Footer = 'place ' .. tostring(game.PlaceId),
+    AutoShow = true,
+    ConfigFolder = 'Yazu',
+})
 
 UserInputService.MouseIcon = ''
 RunService.RenderStepped:Connect(function()
@@ -260,7 +270,7 @@ end })
 UIGrp:AddToggle('YazuAutoSave', { Text = 'Keep my settings', Default = true,
     Tooltip = 'Writes the autoload config a second after any change, so the next execute starts where this one left off. Action toggles are still left off on purpose.' })
 UIGrp:AddLabel('Toggle Key'):AddKeyPicker('MenuKeybind', { Default = 'End', NoUI = true, Text = 'Menu Keybind' })
-Library.ToggleKeybind = Options.MenuKeybind
+Library:SetToggleKeybind(Options.MenuKeybind)
 
 ThemeManager:SetLibrary(Library)
 SaveManager:SetLibrary(Library)
@@ -328,29 +338,13 @@ end)
 -- <<< autoload gate
 
 -- ── 7. Keep my settings between executions ────────────────────
---  Why nothing persisted before, all three of these at once:
---    1. Library:AttemptSave() asks Library.SaveManager to save, and
---       SaveManager:SetLibrary() never sets Library.SaveManager, so every
---       click went nowhere.
---    2. AttemptSave calls Save() with no name, and SaveManager:Save(nil)
---       returns 'no config file is selected' without writing.
---    3. Nothing wrote settings/autoload.txt unless you pressed Create config,
---       picked it in the list and pressed Set as autoload.
---  So: AttemptSave now marks the config dirty, a second later it is written,
---  and the first successful write registers it for autoload.
-local AUTO_CONFIG   = 'autosave'
-local SETTINGS_DIR  = 'Yazu/configs/settings'
-local AUTOLOAD_FILE = SETTINGS_DIR .. '/autoload.txt'
-
--- Save into whichever config is already set to autoload, so a config you
--- chose by hand keeps being the one that gets updated.
-local autoName = AUTO_CONFIG
-pcall(function()
-    if isfile(AUTOLOAD_FILE) then
-        local name = readfile(AUTOLOAD_FILE)
-        if type(name) == 'string' and name:gsub('%s', '') ~= '' then autoName = name end
-    end
-end)
+--  ui/Config.lua owns the files now: it writes Yazu/configs/<name>.json and
+--  keeps the autoload name in Yazu/configs/autoload.txt. All this section does
+--  is decide when to write, because a toggle can be flipped from code (a
+--  retreat ending, a ladder giving up) and those changes are worth keeping
+--  too. The sweep watches one dirty flag instead of hooking every control.
+local AUTO_CONFIG = 'autosave'
+local autoName = SaveManager:GetAutoloadConfig() or AUTO_CONFIG
 
 local saveDirty, lastTouch, saveArmed = false, 0, false
 Library.SaveManager = {
@@ -366,22 +360,13 @@ local function writeConfigNow()
         warn('[Yazu] autosave failed: ' .. tostring(err))
         return false
     end
-    -- first successful write claims the autoload slot
-    pcall(function()
-        if not isfile(AUTOLOAD_FILE) then
-            writefile(AUTOLOAD_FILE, autoName)
-            if SaveManager.AutoloadLabel then
-                pcall(function() SaveManager.AutoloadLabel:SetText('Current autoload config: ' .. autoName) end)
-            end
-            pcall(function() Options.SaveManager_ConfigList:SetValues(SaveManager:RefreshConfigList()) end)
-        end
-    end)
+    -- the first successful write claims the autoload slot
+    if not SaveManager:GetAutoloadConfig() then
+        SaveManager:SetAutoloadConfig(autoName)
+    end
     return true
 end
 
--- A toggle in a feature can be flipped from code (a retreat ending, a ladder
--- giving up), and those changes are worth keeping too, so the sweep watches
--- the dirty flag rather than hooking every control.
 task.spawn(function()
     -- armed only after the autoload has settled, so loading a config does not
     -- immediately rewrite it
