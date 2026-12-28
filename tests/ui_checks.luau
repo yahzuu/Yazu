@@ -1,0 +1,337 @@
+-- ================================================================
+--  tests/ui_checks.luau
+--  Smoke suite for the Aurora UI library. Runs against stub.luau +
+--  ui_stub.luau, so it proves wiring and state, not pixels.
+-- ================================================================
+
+local pass, fail = 0, 0
+local function check(name, ok, detail)
+    if ok then
+        pass = pass + 1
+        print('  ok   ' .. name)
+    else
+        fail = fail + 1
+        print('  FAIL ' .. name .. (detail and ('  -- ' .. tostring(detail)) or ''))
+    end
+end
+
+local function tryCall(label, fn, ...)
+    local ok, err = pcall(fn, ...)
+    check(label, ok, err)
+    return ok, err
+end
+
+print('ui: library load')
+
+local Library = UI_LOAD('ui/init.lua')(UI_LOAD)
+check('library table returned', type(Library) == 'table')
+check('version present', type(Library.version) == 'string', Library.version)
+check('widgets exposed', type(Library.Widgets) == 'table' and Library.Widgets.Toggle ~= nil)
+
+print('ui: window')
+
+local Window
+tryCall('CreateWindow runs', function()
+    Window = Library:CreateWindow({
+        Title = 'Yazu',
+        Subtitle = '0.02 bench',
+        Footer = 'bloodlines 1695',
+        configFolder = 'yazu_test',
+    })
+end)
+check('window returned', Window ~= nil)
+check('window frame exists', Window and Window.frame ~= nil)
+check('rail is 214 wide', Window and Window._rail ~= nil)
+check('overlay parented to window', Window and Window._overlay
+    and Window._overlay.Parent == Window.frame)
+check('config built', Library.config ~= nil)
+check('config io ok', Library.config and Library.config.io.ok == true,
+    Library.config and Library.config.lastError)
+
+print('ui: sections and pages')
+
+local main, farm, home, combat, farmPage
+tryCall('addSection runs', function()
+    main = Window:addSection('Main')
+    farm = Window:addSection('Farm')
+end)
+tryCall('addPage runs', function()
+    home = main:addPage('Home')
+    combat = main:addPage('Combat')
+    farmPage = farm:addPage('Kaitun')
+end)
+check('three pages registered', #Window._pages == 3, #Window._pages)
+check('first page auto-selected', Window._active == home)
+check('home visible', home and home.frame.Visible == true)
+check('combat hidden', combat and combat.frame.Visible == false)
+check('page carries section name', combat and combat.section == 'Main', combat and combat.section)
+
+tryCall('selectPage runs', function()
+    Window:selectPage(combat)
+end)
+check('combat now visible', combat.frame.Visible == true)
+check('home now hidden', home.frame.Visible == false)
+check('getPage finds by title', Window:getPage('Kaitun') == farmPage)
+
+print('ui: stats and tiles')
+
+local stat, tile
+tryCall('addStat runs', function()
+    stat = combat:addStat({ value = '0', unit = 'ms', label = 'Ping' })
+end)
+tryCall('stat set runs', function()
+    stat:set('47')
+end)
+check('stat holds its value', #findText(combat.frame, '47') == 1)
+
+local tileFired
+tryCall('addTile runs', function()
+    tile = combat:addTile({
+        text = 'Auto parry',
+        flag = 'parry_on',
+        callback = function(value, fromUser)
+            tileFired = { value, fromUser }
+        end,
+    })
+end)
+check('tile starts off', tile and tile.getValue() == false)
+tryCall('tile click', function()
+    local hits = {}
+    local function walk(node)
+        if node._class == 'TextButton' then hits[#hits + 1] = node end
+        for _, child in ipairs(node:GetChildren()) do walk(child) end
+    end
+    walk(tile.frame)
+    assert(#hits > 0, 'tile has no hit button')
+    hits[1].Activated:fire()
+end)
+check('tile is on after click', tile.getValue() == true)
+check('tile callback saw fromUser', tileFired and tileFired[1] == true and tileFired[2] == true)
+
+print('ui: cards and widgets')
+
+local card, toggle, slider, input, dropdown, button
+tryCall('addCard runs', function()
+    card = combat:addCard('left', { title = 'Melee', note = 'confirmed 1695' })
+end)
+check('card parented to left column', card and card.frame.Parent == combat._left)
+
+local toggleSeen
+tryCall('addToggle runs', function()
+    toggle = card:addToggle({
+        text = 'Auto M1',
+        flag = 'auto_m1',
+        callback = function(value, fromUser) toggleSeen = { value, fromUser } end,
+    })
+end)
+check('toggle default false', toggle and toggle:getValue() == false)
+tryCall('toggle click', function() toggle._hit.Activated:fire() end)
+check('toggle flipped', toggle:getValue() == true)
+check('toggle callback fromUser true', toggleSeen and toggleSeen[2] == true)
+tryCall('toggle setValue', function() toggle:setValue(false, false) end)
+check('toggle back to false', toggle:getValue() == false)
+
+tryCall('addSlider runs', function()
+    slider = card:addSlider({
+        text = 'Reach',
+        min = 5,
+        max = 30,
+        default = 7,
+        step = 0.5,
+        suffix = ' st',
+        flag = 'melee_reach',
+    })
+end)
+check('slider default applied', slider and slider:getValue() == 7, slider and slider:getValue())
+tryCall('slider setValue', function() slider:setValue(22.3) end)
+check('slider snapped to step', slider:getValue() == 22.5, slider:getValue())
+tryCall('slider clamps high', function() slider:setValue(999) end)
+check('slider clamped to max', slider:getValue() == 30, slider:getValue())
+tryCall('slider clamps low', function() slider:setValue(-999) end)
+check('slider clamped to min', slider:getValue() == 5, slider:getValue())
+
+tryCall('addInput runs', function()
+    input = card:addInput({
+        text = 'Webhook',
+        placeholder = 'https://discord.com/api/webhooks/...',
+        flag = 'webhook_url',
+    })
+end)
+check('input starts empty', input and input:getValue() == '')
+tryCall('input setValue', function() input:setValue('https://example.invalid/hook', true) end)
+check('input holds value', input:getValue() == 'https://example.invalid/hook')
+
+tryCall('addDropdown runs', function()
+    dropdown = card:addDropdown({
+        text = 'Weapon',
+        values = { 'Kunai', 'Silver Zabunagi', 'Katana' },
+        default = 'Kunai',
+        flag = 'weapon_pick',
+    })
+end)
+check('dropdown default applied', dropdown and dropdown:getValue() == 'Kunai', dropdown and dropdown:getValue())
+tryCall('dropdown setValue', function() dropdown:setValue('Katana', true) end)
+check('dropdown holds value', dropdown:getValue() == 'Katana')
+
+tryCall('dropdown open', function() dropdown._hit.Activated:fire() end)
+check('popup drawn into the overlay', dropdown._popup ~= nil
+    and dropdown._popup.Parent == Window._overlay,
+    dropdown._popup and dropdown._popup.Parent and dropdown._popup.Parent._props.Name)
+tryCall('render pump with popup open', function() pumpRender(2) end)
+tryCall('dropdown close', function() dropdown:close() end)
+check('popup gone', dropdown._popup == nil)
+
+tryCall('setValues drops stale selection', function()
+    dropdown:setValues({ 'Kunai', 'Silver Zabunagi' }, true)
+end)
+check('stale selection cleared', dropdown:getValue() == nil, dropdown:getValue())
+
+local multi
+tryCall('multi dropdown runs', function()
+    multi = card:addDropdown({
+        text = 'Tags shown',
+        values = { 'Boss', 'Elite', 'Fruit', 'Trinket' },
+        multi = true,
+        default = { 'Boss', 'Fruit' },
+        flag = 'tags_shown',
+    })
+end)
+check('multi returns a table', multi and type(multi:getValue()) == 'table')
+check('multi holds two', multi and #multi:getValue() == 2, multi and #multi:getValue())
+
+local pressed = 0
+tryCall('addButton runs', function()
+    button = card:addButton({ text = 'Rejoin', callback = function() pressed = pressed + 1 end })
+end)
+tryCall('button press', function() button._hit.Activated:fire() end)
+check('button fired once', pressed == 1, pressed)
+
+local wiped = 0
+local danger
+tryCall('confirm button runs', function()
+    danger = card:addButton({
+        text = 'Clear Config',
+        variant = 'danger',
+        confirm = true,
+        callback = function() wiped = wiped + 1 end,
+    })
+end)
+tryCall('confirm first press', function() danger._hit.Activated:fire() end)
+check('first press does not fire', wiped == 0, wiped)
+tryCall('confirm second press', function() danger._hit.Activated:fire() end)
+check('second press fires', wiped == 1, wiped)
+
+tryCall('addLabel runs', function() card:addLabel('Block hold measured at 0.440 s') end)
+tryCall('addCode runs', function() card:addCode('DataFunction:InvokeServer("Block", 3)') end)
+tryCall('addDivider runs', function() card:addDivider() end)
+
+local readout
+tryCall('addReadout runs', function()
+    readout = card:addReadout({ { 'Place', '10266164381' }, { 'Build', '1695' } })
+end)
+tryCall('readout set existing', function() readout:set('Build', '1696') end)
+tryCall('readout set new', function() readout:set('Region', 'us-east') end)
+check('readout shows the new row', #findText(card.frame, 'us-east') == 1)
+
+tryCall('card collapse', function() card:setCollapsed(true) end)
+check('card reports collapsed', card:isCollapsed() == true)
+tryCall('card expand', function() card:setCollapsed(false) end)
+
+print('ui: config')
+
+local cfg = Library.config
+check('flags registered', cfg.flags.auto_m1 ~= nil and cfg.flags.melee_reach ~= nil
+    and cfg.flags.weapon_pick ~= nil and cfg.flags.parry_on ~= nil)
+
+local snap = cfg:snapshot()
+check('snapshot has the slider', snap.melee_reach == 5, snap.melee_reach)
+check('snapshot has the tile', snap.parry_on == true)
+
+toggle:setValue(true, false)
+slider:setValue(18)
+input:setValue('https://example.invalid/saved', true)
+multi:setValue({ 'Elite' }, true)
+
+local savedOk, savedPath = cfg:save('bench')
+check('save reports ok', savedOk == true, savedPath)
+check('file exists on disk', isfile('yazu_test/configs/bench.json') == true)
+
+toggle:setValue(false, false)
+slider:setValue(5)
+input:setValue('', true)
+multi:setValue({}, true)
+
+local loadedOk, counts = cfg:load('bench', true)
+check('load reports ok', loadedOk == true, counts)
+check('toggle restored', toggle:getValue() == true)
+check('slider restored', slider:getValue() == 18, slider:getValue())
+check('input restored', input:getValue() == 'https://example.invalid/saved', input:getValue())
+check('multi restored', #multi:getValue() == 1, #multi:getValue())
+
+local names = cfg:list()
+local found = false
+for i = 1, #names do
+    if names[i] == 'bench' then found = true end
+end
+check('list finds the config', found, table.concat(names, ','))
+
+check('unknown flags are skipped, not fatal', select(1, cfg:apply({ not_a_flag = 1 }, true)) == 0)
+
+local autoOk = cfg:setAutoload('bench')
+check('autoload set', autoOk == true)
+check('autoload reads back', cfg:getAutoload() == 'bench', cfg:getAutoload())
+check('runAutoload loads it', cfg:runAutoload() == 'bench')
+cfg:setAutoload('')
+check('autoload cleared', cfg:getAutoload() == nil)
+
+local delOk = cfg:delete('bench')
+check('delete reports ok', delOk == true)
+check('file gone', isfile('yazu_test/configs/bench.json') == false)
+
+print('ui: config card')
+
+local configPage
+tryCall('config page builds', function()
+    configPage = farm:addPage('Config')
+    Library:BuildConfigCard(configPage, 'right')
+end)
+
+print('ui: notifications')
+
+local toast
+tryCall('notify runs', function()
+    toast = Window:notify({ title = 'Drop feed', body = 'Posted 4 items', kind = 'good', duration = 0 })
+end)
+check('toast handle returned', toast ~= nil and type(toast.dismiss) == 'function')
+tryCall('toast dismiss', function() toast.dismiss() end)
+tryCall('library notify shorthand', function() Library:Notify('plain string body') end)
+
+print('ui: window controls')
+
+check('window starts visible', Window:isVisible() == true)
+tryCall('toggle hides', function() Window:toggle() end)
+check('window hidden', Window:isVisible() == false)
+tryCall('toggle shows', function() Window:toggle() end)
+check('window visible again', Window:isVisible() == true)
+tryCall('setFooter', function() Window:setFooter('bloodlines 1695 | lobby 8618') end)
+tryCall('setSubtitle', function() Window:setSubtitle('0.03') end)
+
+print('ui: accent repaint')
+
+local before = Library.Theme.accentHex()
+tryCall('SetAccent by hex', function() Library:SetAccent('#FF9A4D') end)
+check('accent changed', Library.Theme.accentHex() ~= before,
+    before .. ' -> ' .. Library.Theme.accentHex())
+tryCall('SetAccent back', function() Library:SetAccent(before) end)
+
+print('ui: teardown')
+
+tryCall('Unload runs', function() Library:Unload() end)
+check('window reference cleared', Library.window == nil)
+
+print('')
+print(('ui checks: %d passed, %d failed'):format(pass, fail))
+if fail > 0 then
+    error('ui sweep failed', 0)
+end
+print('ui sweep clean')

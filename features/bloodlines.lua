@@ -1192,6 +1192,74 @@ function Pure.dropEmbed(gains, info, ctx)
     return { embeds = { embed } }
 end
 
+
+-- The periodic session report. Zero Hub keeps the same shape in its own
+-- webhook_session file: counters plus an item-by-name tally, which is what
+-- makes the report readable as "what did this session actually earn".
+-- @param stats { minutes, items, itemsBy, deaths, bosses, ageGained, lifeGained }
+-- @param info  itemInfo(name) -> { category, icon } or nil
+-- @param ctx   same context table the drop embed uses
+function Pure.sessionEmbed(stats, info, ctx)
+    stats = stats or {}
+    ctx = ctx or {}
+    local rows = {}
+    for name, count in pairs(stats.itemsBy or {}) do
+        rows[#rows + 1] = { name = name, count = count }
+    end
+    table.sort(rows, function(a, b)
+        if a.count == b.count then return a.name < b.name end
+        return a.count > b.count
+    end)
+
+    local shown, lines = 0, {}
+    for _, row in ipairs(rows) do
+        shown = shown + 1
+        if shown > 24 then break end
+        local meta = info and info(row.name) or nil
+        local cat = meta and meta.category and (' · ' .. meta.category) or ''
+        lines[#lines + 1] = string.format('**%s** x%d%s', row.name, row.count, cat)
+    end
+    if #rows > 24 then
+        lines[#lines + 1] = string.format('_and %d more_', #rows - 24)
+    end
+    if #lines == 0 then
+        lines[1] = '_Nothing picked up yet._'
+    end
+
+    local fields = {}
+    local function field(name, value)
+        if value ~= nil and value ~= '' then
+            fields[#fields + 1] = { name = name, value = tostring(value), inline = true }
+        end
+    end
+    field('Running', string.format('%dm', math.floor(tonumber(stats.minutes) or 0)))
+    field('Items', tostring(math.floor(tonumber(stats.items) or 0)))
+    field('Kinds', tostring(#rows))
+    field('Deaths', tostring(math.floor(tonumber(stats.deaths) or 0)))
+    if stats.ageGained then field('Age gained', string.format('%+d', stats.ageGained)) end
+    if stats.lifeGained then field('Life Force', string.format('%+d', stats.lifeGained)) end
+
+    local bosses = {}
+    for name, count in pairs(stats.bosses or {}) do
+        bosses[#bosses + 1] = string.format('%s x%d', name, count)
+    end
+    table.sort(bosses)
+    if #bosses > 0 then
+        fields[#fields + 1] = { name = 'Bosses', value = table.concat(bosses, ', '), inline = false }
+    end
+    if ctx.character then fields[#fields + 1] = { name = 'Character', value = ctx.character, inline = false } end
+    if ctx.server then fields[#fields + 1] = { name = 'Server', value = ctx.server, inline = false } end
+
+    local embed = {
+        title = 'Session report',
+        description = table.concat(lines, '\n'),
+        color = ctx.color or 5793266,
+        fields = fields,
+    }
+    if ctx.footer then embed.footer = { text = ctx.footer } end
+    return { embeds = { embed } }
+end
+
 return function(State, Tabs, Services, Library)
 
 State.BloodlinesPure = Pure
@@ -2417,11 +2485,22 @@ GateGrp:AddLabel('Locked: Speed, Fly, No Clip, No Kill Bricks, Multi Jump, Clear
 -- ================================================================
 
 local inDanger = false
+local dangerSince = nil
+local dangerSignal = nil   -- set below, once the safety block exists
 if DataEvent then
-    -- Event names 'InDanger' / 'OutOfDanger' come from the old bloodlines.lua; UNVERIFIED on this build.
+    -- CONFIRMED on 1695: both arrive on DataEvent.OnClientEvent as the first
+    -- argument, recorded in the 2026-12-28 captures. The server sends them; we
+    -- only listen, so nothing here is detectable.
     connect(DataEvent.OnClientEvent, function(eventType)
-        if eventType == 'InDanger' then inDanger = true
-        elseif eventType == 'OutOfDanger' then inDanger = false end
+        if eventType == 'InDanger' then
+            inDanger = true
+            dangerSince = os.clock()
+            if dangerSignal then dangerSignal(true) end
+        elseif eventType == 'OutOfDanger' then
+            inDanger = false
+            dangerSince = nil
+            if dangerSignal then dangerSignal(false) end
+        end
     end)
 end
 
@@ -2721,6 +2800,57 @@ do
         if safety.active then safety.manual = true end
     end })
     RetreatGrp:AddButton({ Text = 'Return Now', Func = function() task.spawn(comeBack) end })
+
+    -- Shared with features/bloodlines_recovery.lua, which drives the retreat
+    -- from the game's own danger signal and owns the pending-pickup ledger.
+    -- Everything it needs is here: force a retreat, ask whether one is running,
+    -- and be told when the character is back.
+    local returnWatchers = {}
+    State.BloodlinesSafety = {
+        force = function(why)
+            if safety.active then return false end
+            retreat()
+            if safety.active then
+                safety.manual = true   -- do not bounce back on the HP rule alone
+                if why then rt.status.safety = tostring(why) end
+                return true
+            end
+            return false
+        end,
+        release = function()
+            if not safety.active then return false end
+            safety.manual = false
+            task.spawn(comeBack)
+            return true
+        end,
+        isActive = function() return safety.active == true end,
+        isReturning = function() return safety.returning == true end,
+        returnPosition = function() return safety.returnCF end,
+        onReturn = function(fn)
+            if type(fn) == 'function' then returnWatchers[#returnWatchers + 1] = fn end
+        end,
+        inDanger = function() return inDanger end,
+        dangerSince = function() return dangerSince end,
+        onDanger = function(fn)
+            if type(fn) ~= 'function' then return end
+            local previous = dangerSignal
+            dangerSignal = function(state)
+                if previous then pcall(previous, state) end
+                pcall(fn, state)
+            end
+        end,
+    }
+
+    do
+        local wasActive = false
+        connect(RunService.Heartbeat, function()
+            local now = safety.active == true
+            if wasActive and not now then
+                for index = 1, #returnWatchers do pcall(returnWatchers[index]) end
+            end
+            wasActive = now
+        end)
+    end
 
     onCleanup(function()
         if safety.active and safety.returnCF then placeRoot('safety', safety.returnCF) end
@@ -3251,7 +3381,16 @@ end
 
 -- the character and server context lines for the embed, each field only when
 -- its value is actually readable
-local dropSession = { started = os.time(), items = 0 }
+local dropSession = {
+    started = os.time(),
+    items = 0,
+    itemsBy = {},      -- item name -> count gained this session
+    deaths = 0,
+    bosses = {},       -- boss name -> kills seen this session
+    ageStart = nil,    -- filled on the first read, so the report can show the delta
+    lifeStart = nil,
+    lastReport = 0,
+}
 local function dropContext()
     local ctx = { source = 'From Yazu Farm', color = 3066993, footer = 'Yazu · Bloodlines' }
     local data = playerData()
@@ -3316,6 +3455,7 @@ do
             for _, g in ipairs(gains) do
                 pending[g.name] = (pending[g.name] or 0) + g.gained
                 dropSession.items = dropSession.items + g.gained
+                dropSession.itemsBy[g.name] = (dropSession.itemsBy[g.name] or 0) + g.gained
                 batchUntil = os.clock() + 2  -- gather a multi-drop into one post
             end
         end
@@ -6743,6 +6883,98 @@ do
 end
 
 UtilGrp:AddToggle('BL_AntiAfk', { Text = 'Anti AFK', Default = false })
+
+-- ---------------- session report ----------------
+--  A periodic "what has this run earned" post, with the item tally. Zero Hub
+--  keeps the same counters in its own session file; the difference here is
+--  that the item names come from GameManager.Items through itemInfo, so each
+--  line carries the game's own category.
+do
+    local function readData()
+        local data = playerData()
+        if not data then return nil, nil end
+        return tonumber(rawget(data, 'Age')), tonumber(rawget(data, 'LifeForce'))
+    end
+
+    local function sessionStats()
+        local age, life = readData()
+        if dropSession.ageStart == nil and age then dropSession.ageStart = age end
+        if dropSession.lifeStart == nil and life then dropSession.lifeStart = life end
+        return {
+            minutes = (os.time() - dropSession.started) / 60,
+            items = dropSession.items,
+            itemsBy = dropSession.itemsBy,
+            deaths = dropSession.deaths,
+            bosses = dropSession.bosses,
+            ageGained = (age and dropSession.ageStart) and (age - dropSession.ageStart) or nil,
+            lifeGained = (life and dropSession.lifeStart) and (life - dropSession.lifeStart) or nil,
+        }
+    end
+
+    local function postReport(why)
+        local request = dropRequestFn()
+        if not request then
+            ledgerRecord('report', 'post', false, 'no executor request function')
+            return false, 'this executor has no request function'
+        end
+        local payload = Pure.sessionEmbed(sessionStats(), itemInfo, dropContext())
+        if not payload then return false, 'nothing to report' end
+        local ok, err = pcall(function()
+            return request({ Url = dropWebhookUrl(), Method = 'POST',
+                Headers = { ['Content-Type'] = 'application/json' },
+                Body = httpEncode(payload) })
+        end)
+        dropSession.lastReport = os.clock()
+        ledgerRecord('report', 'post', ok and true or false,
+            ok and ('sent (' .. tostring(why) .. ')') or tostring(err))
+        return ok, err
+    end
+
+    State.BloodlinesSessionReport = postReport
+
+    -- Deaths are worth counting because a run that earned a lot and died six
+    -- times is not the same run as one that earned a lot and never did.
+    local function watchHealth(char)
+        local hum = char and char:FindFirstChildOfClass('Humanoid')
+        if not hum then return end
+        connect(hum.Died, function()
+            dropSession.deaths = dropSession.deaths + 1
+        end)
+    end
+    watchHealth(LocalPlayer.Character)
+    connect(LocalPlayer.CharacterAdded, watchHealth)
+
+    UtilGrp:AddSlider('BL_HookReport', {
+        Text = 'Session Report Every (min, 0 = off)', Default = 0, Min = 0, Max = 240, Rounding = 0,
+        Tooltip = 'Posts the running totals and the item tally to the same webhook as the drop feed.',
+    })
+    UtilGrp:AddButton({ Text = 'Post Session Report Now', Func = function()
+        local ok, err = postReport('by hand')
+        Library:Notify(ok and 'Session report sent.' or ('Session report failed: ' .. tostring(err)), 6)
+    end })
+    UtilGrp:AddButton({ Text = 'Reset Session Totals', Func = function()
+        dropSession.started = os.time()
+        dropSession.items = 0
+        dropSession.itemsBy = {}
+        dropSession.deaths = 0
+        dropSession.bosses = {}
+        dropSession.ageStart, dropSession.lifeStart = nil, nil
+        Library:Notify('Session totals reset.', 4)
+    end })
+
+    task.spawn(function()
+        while not Library.Unloaded do
+            task.wait(20)
+            local every = Options.BL_HookReport and Options.BL_HookReport.Value or 0
+            if every and every > 0 then
+                if dropSession.lastReport == 0 then dropSession.lastReport = os.clock() end
+                if os.clock() - dropSession.lastReport >= every * 60 then
+                    postReport('every ' .. every .. 'm')
+                end
+            end
+        end
+    end)
+end
 
 -- ---------------- drop feed UI ----------------
 UtilGrp:AddLabel('Drop webhook', true)
