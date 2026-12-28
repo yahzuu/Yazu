@@ -994,6 +994,137 @@ function Pure.pickInCone(candidates, ex, ey, ez, lx, ly, lz, fovDeg, range)
     return best, bestAngle, bestDist
 end
 
+-- ================================================================
+--  METHOD LEDGER, pure half
+--  The ledger answers one question: of the several ways to make the game
+--  do a thing, which one actually worked on this build. Every attempt is
+--  one row: feature, method, tries, wins, the last reason it failed.
+--  Nothing here guesses - a method with no tries is unknown, and unknown
+--  is ranked above a method that is known to lose, so it still gets a turn.
+-- ================================================================
+
+Pure.LEDGER_PRIOR = 0.45   -- the score an untried method carries: below a winner, above a loser
+
+-- wins over tries, with the prior standing in while the sample is tiny.
+function Pure.methodScore(entry)
+    if type(entry) ~= 'table' then return Pure.LEDGER_PRIOR end
+    local tries = tonumber(entry.tries) or 0
+    local wins = tonumber(entry.wins) or 0
+    if tries <= 0 then return Pure.LEDGER_PRIOR end
+    -- two pseudo-tries at the prior, so one lucky win does not pin the order
+    return (wins + Pure.LEDGER_PRIOR * 2) / (tries + 2)
+end
+
+-- Orders method names best-first. `names` keeps its own order for ties, so a
+-- ladder written in a sensible order stays sensible until evidence moves it.
+function Pure.rankMethods(feature, names, entries)
+    local order = {}
+    for i, name in ipairs(names) do
+        local e = entries and entries[tostring(feature) .. '/' .. tostring(name)]
+        order[i] = { name = name, index = i, score = Pure.methodScore(e),
+                     tries = (e and tonumber(e.tries)) or 0 }
+    end
+    table.sort(order, function(a, b)
+        if a.score ~= b.score then return a.score > b.score end
+        return a.index < b.index
+    end)
+    local out = {}
+    for i, row in ipairs(order) do out[i] = row.name end
+    return out
+end
+
+-- One merged ledger from a loaded table and the live one. Counts add; the
+-- newest reason wins. A row whose build differs is kept, marked, and not
+-- counted, because a method that worked on 1669 says nothing about 1695.
+function Pure.mergeLedger(loaded, live, build)
+    local out = {}
+    for _, source in ipairs({ loaded or {}, live or {} }) do
+        for key, e in pairs(source) do
+            if type(e) == 'table' then
+                local row = out[key]
+                if not row then
+                    row = { feature = e.feature, method = e.method, tries = 0, wins = 0,
+                            reason = e.reason, build = e.build, lastWin = e.lastWin, lastFail = e.lastFail }
+                    out[key] = row
+                end
+                local sameBuild = (e.build == nil) or (build == nil) or (e.build == build)
+                if sameBuild then
+                    row.tries = row.tries + (tonumber(e.tries) or 0)
+                    row.wins = row.wins + (tonumber(e.wins) or 0)
+                    row.build = build or e.build
+                else
+                    row.stale = true
+                end
+                if e.reason ~= nil then row.reason = e.reason end
+                if e.lastWin ~= nil then row.lastWin = e.lastWin end
+                if e.lastFail ~= nil then row.lastFail = e.lastFail end
+                row.feature = row.feature or e.feature
+                row.method = row.method or e.method
+            end
+        end
+    end
+    return out
+end
+
+-- A readable table, newest evidence first within each feature.
+function Pure.ledgerReport(entries, header)
+    local byFeature = {}
+    for _, e in pairs(entries or {}) do
+        if type(e) == 'table' then
+            local f = tostring(e.feature or '?')
+            byFeature[f] = byFeature[f] or {}
+            local list = byFeature[f]
+            list[#list + 1] = e
+        end
+    end
+    local features = {}
+    for f in pairs(byFeature) do features[#features + 1] = f end
+    table.sort(features)
+    local lines = {}
+    if header then lines[#lines + 1] = header end
+    for _, f in ipairs(features) do
+        local list = byFeature[f]
+        table.sort(list, function(a, b)
+            local sa, sb = Pure.methodScore(a), Pure.methodScore(b)
+            if sa ~= sb then return sa > sb end
+            return tostring(a.method) < tostring(b.method)
+        end)
+        lines[#lines + 1] = f
+        for _, e in ipairs(list) do
+            local tries = tonumber(e.tries) or 0
+            local wins = tonumber(e.wins) or 0
+            local verdict
+            if tries == 0 then verdict = 'untried'
+            elseif wins == 0 then verdict = 'never worked'
+            elseif wins == tries then verdict = 'works'
+            else verdict = string.format('%d of %d', wins, tries) end
+            local note = e.reason and (' - ' .. tostring(e.reason)) or ''
+            if e.stale then note = note .. ' [recorded on another build]' end
+            lines[#lines + 1] = string.format('   %-26s %-13s%s', tostring(e.method), verdict, note)
+        end
+    end
+    if #lines == (header and 1 or 0) then lines[#lines + 1] = 'nothing recorded yet' end
+    return table.concat(lines, '\n')
+end
+
+-- The one-line verdict a feature shows: the method it is using, or that
+-- every method it knows has been tried and none of them landed.
+function Pure.ledgerVerdict(feature, names, entries)
+    local tried, winner = 0, nil
+    for _, name in ipairs(names or {}) do
+        local e = entries and entries[tostring(feature) .. '/' .. tostring(name)]
+        if e and (tonumber(e.tries) or 0) > 0 then
+            tried = tried + 1
+            if (tonumber(e.wins) or 0) > 0 and not winner then winner = name end
+        end
+    end
+    if winner then return 'using ' .. winner, winner end
+    if #(names or {}) > 0 and tried >= #names then
+        return 'every method tried, none landed on this build', nil
+    end
+    return 'still finding a method', nil
+end
+
 return function(State, Tabs, Services, Library)
 
 State.BloodlinesPure = Pure
@@ -1407,6 +1538,237 @@ onCleanup(function()
 end)
 
 -- ================================================================
+--  METHOD LEDGER, runtime half
+--  Every feature that can be done more than one way goes through here.
+--  A method is tried, the result is observed, and the row is written down:
+--  feature, method, tries, wins, the last reason. The ledger survives the
+--  session in Yazu/bloodlines_methods.json and orders the next run's ladder
+--  best-first, so a feature that broke on a game update finds the way that
+--  still works instead of repeating the one that stopped.
+--
+--  Nothing in here decides whether a method "should" work. The game answers
+--  that, and the answer is written down as it came.
+-- ================================================================
+
+local LEDGER_FOLDER = 'Yazu'
+local LEDGER_FILE   = 'Yazu/bloodlines_methods.json'
+local LEDGER_TEXT   = 'Yazu/bloodlines_methods.txt'
+
+local ledger = {
+    entries = {},            -- "feature/method" -> row
+    loaded  = false,
+    dirty   = false,
+    trail   = {},            -- the running narrative, newest last
+    autosave = true,
+}
+
+local function ledgerTrail(text)
+    local trail = ledger.trail
+    trail[#trail + 1] = string.format('[%s] %s', os.date('%H:%M:%S'), tostring(text))
+    if #trail > 600 then table.remove(trail, 1) end
+end
+
+local function ledgerRow(feature, method)
+    local key = tostring(feature) .. '/' .. tostring(method)
+    local row = ledger.entries[key]
+    if not row then
+        row = { feature = tostring(feature), method = tostring(method), tries = 0, wins = 0,
+                build = BUILD.PlaceVersion }
+        ledger.entries[key] = row
+    end
+    return row
+end
+
+-- The only way a row ever changes.
+local function ledgerRecord(feature, method, ok, reason)
+    local row = ledgerRow(feature, method)
+    row.tries = row.tries + 1
+    if ok then
+        row.wins = row.wins + 1
+        row.lastWin = os.time()
+    else
+        row.lastFail = os.time()
+    end
+    row.reason = reason and tostring(reason) or (ok and 'worked' or 'no change')
+    row.build = BUILD.PlaceVersion
+    ledger.dirty = true
+    ledgerTrail(string.format('%s / %s -> %s (%s)', tostring(feature), tostring(method),
+        ok and 'WORKED' or 'failed', row.reason))
+    return ok
+end
+
+-- Executor capability, recorded once per name so the log says plainly which
+-- of these the executor even has. A missing function is not a failed method.
+local capabilityState = {}
+local function capability(name)
+    local fn = rawget(getfenv(), name)
+    if type(fn) ~= 'function' then fn = nil end
+    if capabilityState[name] == nil then
+        capabilityState[name] = fn ~= nil
+        ledgerTrail(string.format('executor: %s %s', name, fn and 'present' or 'MISSING'))
+    end
+    return fn
+end
+
+local function ledgerSave(quiet)
+    if type(writefile) ~= 'function' then
+        if not quiet then Library:Notify('writefile missing on this executor') end
+        return false, 'writefile missing'
+    end
+    pcall(function()
+        if type(isfolder) == 'function' and type(makefolder) == 'function' and not isfolder(LEDGER_FOLDER) then
+            makefolder(LEDGER_FOLDER)
+        end
+    end)
+    local payload = { build = BUILD.PlaceVersion, saved = os.time(), entries = ledger.entries }
+    local encoded, body = pcall(function() return HttpService:JSONEncode(payload) end)
+    if not encoded then
+        if not quiet then Library:Notify('JSON encode failed: ' .. tostring(body)) end
+        return false, tostring(body)
+    end
+    local okJson, errJson = pcall(writefile, LEDGER_FILE, body)
+    local header = string.format('Bloodlines method log - build %s, saved %s',
+        tostring(BUILD.PlaceVersion), os.date('%Y-%m-%d %H:%M:%S'))
+    local text = Pure.ledgerReport(ledger.entries, header) .. '\n\n--- what happened, in order ---\n'
+        .. table.concat(ledger.trail, '\n')
+    local okText = pcall(writefile, LEDGER_TEXT, text)
+    if okJson then ledger.dirty = false end
+    if not quiet then
+        Library:Notify(okJson and ('Saved ' .. LEDGER_FILE .. (okText and ' and the readable log' or ''))
+            or ('Write error: ' .. tostring(errJson)))
+    end
+    return okJson, errJson
+end
+
+local function ledgerLoad(quiet)
+    if type(readfile) ~= 'function' or type(isfile) ~= 'function' then
+        if not quiet then Library:Notify('readfile missing on this executor') end
+        return false
+    end
+    if not isfile(LEDGER_FILE) then
+        ledger.loaded = true
+        ledgerTrail('no saved ledger yet; starting fresh')
+        return false
+    end
+    local okRead, body = pcall(readfile, LEDGER_FILE)
+    if not okRead then
+        if not quiet then Library:Notify('Read error: ' .. tostring(body)) end
+        return false
+    end
+    local okJson, decoded = pcall(function() return HttpService:JSONDecode(body) end)
+    if not okJson or type(decoded) ~= 'table' then
+        if not quiet then Library:Notify('The saved ledger is not readable JSON') end
+        return false
+    end
+    local loadedEntries = type(decoded.entries) == 'table' and decoded.entries or {}
+    ledger.entries = Pure.mergeLedger(loadedEntries, ledger.entries, BUILD.PlaceVersion)
+    ledger.loaded = true
+    local n = 0
+    for _ in pairs(ledger.entries) do n = n + 1 end
+    ledgerTrail(string.format('loaded %d rows from %s (saved build %s)', n, LEDGER_FILE,
+        tostring(decoded.build)))
+    if not quiet then Library:Notify(string.format('Loaded %d method rows', n)) end
+    return true
+end
+
+-- Runs a ladder of methods best-first until one of them is observed to work.
+--
+--   feature  a name for the log, e.g. 'pickup'
+--   methods  array of { name = , available = function()->fn|nil, run = function(ctx) }
+--            `available` returning nil means the executor cannot do it; that is
+--            recorded as a capability gap, not as a lost attempt.
+--   verify   function() -> ok, why   observed after each method
+--   ctx      passed to run
+--
+-- Returns ok, methodName, reason. Yields, because verify waits on the game.
+local function runLadder(feature, methods, verify, ctx)
+    local names = {}
+    for i, m in ipairs(methods) do names[i] = m.name end
+    local order = Pure.rankMethods(feature, names, ledger.entries)
+    local byName = {}
+    for _, m in ipairs(methods) do byName[m.name] = m end
+    local lastReason = 'nothing tried'
+    for _, name in ipairs(order) do
+        local method = byName[name]
+        if method then
+            local fn = method.available and method.available() or nil
+            if method.available and not fn then
+                local row = ledgerRow(feature, name)
+                if row.reason ~= 'not on this executor' then
+                    row.reason = 'not on this executor'
+                    row.build = BUILD.PlaceVersion
+                    ledger.dirty = true
+                    ledgerTrail(string.format('%s / %s -> skipped (not on this executor)', feature, name))
+                end
+                lastReason = 'not on this executor'
+            else
+                local okCall, errCall = pcall(method.run, ctx, fn)
+                if not okCall then
+                    ledgerRecord(feature, name, false, 'threw: ' .. tostring(errCall))
+                    lastReason = 'threw'
+                else
+                    local ok, why = verify()
+                    ledgerRecord(feature, name, ok and true or false, why)
+                    lastReason = why or (ok and 'worked' or 'no change')
+                    if ok then
+                        if ledger.autosave then pcall(ledgerSave, true) end
+                        return true, name, lastReason
+                    end
+                end
+            end
+        end
+    end
+    if ledger.autosave then pcall(ledgerSave, true) end
+    return false, nil, lastReason
+end
+
+-- Remote calls, recorded. A DataFunction answer is observable, so it is worth
+-- a row: which of the game's actions still answer on this build. A DataEvent
+-- send is not observable, so it is only written to the trail.
+local function remoteInvoke(action, ...)
+    if not DataFunction then
+        ledgerTrail('DataFunction missing: ' .. tostring(action))
+        return nil, 'no DataFunction'
+    end
+    local ok, result = pcall(function(...) return DataFunction:InvokeServer(action, ...) end, ...)
+    if not ok then
+        ledgerRecord('datafunction', tostring(action), false, 'error: ' .. tostring(result))
+        return nil, tostring(result)
+    end
+    local answered = result ~= nil and result ~= false
+    ledgerRecord('datafunction', tostring(action), answered,
+        answered and ('answered ' .. typeof(result)) or ('answered ' .. tostring(result)))
+    return result
+end
+
+local function remoteFire(action, ...)
+    if not DataEvent then
+        ledgerTrail('DataEvent missing: ' .. tostring(action))
+        return false
+    end
+    local ok, err = pcall(function(...) DataEvent:FireServer(action, ...) end, ...)
+    ledgerTrail(string.format('dataevent %s -> %s', tostring(action), ok and 'sent' or tostring(err)))
+    return ok
+end
+
+onCleanup(function()
+    if ledger.dirty then pcall(ledgerSave, true) end
+end)
+
+-- Shared with features/bloodlines_combat.lua, so the combat features write
+-- into the same ledger instead of keeping a second one.
+State.BloodlinesLedger = {
+    ledger = ledger,
+    record = ledgerRecord,
+    trail = ledgerTrail,
+    row = ledgerRow,
+    capability = capability,
+    runLadder = runLadder,
+    save = ledgerSave,
+    load = ledgerLoad,
+}
+
+-- ================================================================
 --  CHARACTER, WORLD AND MOVEMENT HELPERS
 -- ================================================================
 
@@ -1800,6 +2162,7 @@ local CharGrp   = InfoBox:AddTab('Character')
 local EspGrp    = InfoBox:AddTab('ESP')
 local VisualGrp = InfoBox:AddTab('Visual')
 local ServerGrp = InfoBox:AddTab('Server')
+local MethodGrp = InfoBox:AddTab('Methods')
 
 local SafeBox    = Tab:AddRightTabbox('Safety')
 local SafeGrp    = SafeBox:AddTab('Protect')
@@ -4726,30 +5089,48 @@ local function logCollect(text)
     if #log > 2000 then table.remove(log, 1) end
 end
 
--- Builds a function that triggers whatever the object offers: ClickDetector, ProximityPrompt, or the PickUp
--- remote when it carries ID and Active values. Returns nil, 'nothing to activate' when none exists.
-local function makeActivator(inst)
-    -- In 1695 a harvest item carries its own Script named PickUp next to a
-    -- ClickDetector named ItemDetector; the DataEvent "PickUp" action this used
-    -- to call is gone from every script in the dump. So the click is the pickup,
-    -- and the named detector is preferred over any other one on the model.
-    local click, named, prompt, idValue, script
+-- ---------------- Pickup, as a ladder of methods ----------------
+-- In 1695 a harvest item is a model carrying a ClickDetector named ItemDetector
+-- with MaxActivationDistance 12 (world dump: Seaweed x6, Sealing Bells,
+-- Training Bells; Cratos.Bracelet uses "Detector" at 15), a Script of its own
+-- named PickUp, and a NumberValue SpawnTime. There are no ProximityPrompts
+-- anywhere in the dump, and the DataEvent "PickUp" action this code used to
+-- call is in no script on this build. So the click is the pickup - but which
+-- way of firing that click the server accepts is not visible from a dump, and
+-- the executor may not have every firing function.
+--
+-- Therefore: every way of firing it is a named method, they are tried one at a
+-- time, best-first by what has worked before, and the result of each is written
+-- into the ledger. One run in game tells us which one lands.
+
+-- What an item offers, found once per item.
+local function pickupParts(inst)
+    local click, named, prompt, touch, script
     local function inspect(node)
         if node:IsA('ClickDetector') then
             click = click or node
             if node.Name == BUILD.ItemDetectorName then named = named or node end
         elseif node:IsA('ProximityPrompt') then prompt = prompt or node
         elseif node.Name == BUILD.ItemPickupScript and node:IsA('BaseScript') then script = script or node
-        elseif node.Name == BUILD.LootIdName and node:IsA('ValueBase') then idValue = idValue or node end
+        elseif node:IsA('TouchTransmitter') then touch = touch or node.Parent
+        end
     end
     inspect(inst)
     for _, node in ipairs(inst:GetDescendants()) do inspect(node) end
-    click = named or click
-    if not (click or prompt) then return nil, 'nothing to activate' end
-    return function()
-        if click and type(fireclickdetector) == 'function' then fireclickdetector(click) end
-        if prompt and type(fireproximityprompt) == 'function' then fireproximityprompt(prompt) end
-    end, (named and 'ItemDetector ' or (click and 'click ' or '')) .. (prompt and 'prompt ' or '') .. (script and 'PickUp script' or '')
+    return { click = named or click, prompt = prompt, touch = touch, script = script }
+end
+
+-- One line saying what this item actually carries, for the log.
+local function pickupShape(parts)
+    local bits = {}
+    if parts.click then
+        bits[#bits + 1] = string.format('%s(%g studs)', parts.click.Name, parts.click.MaxActivationDistance)
+    end
+    if parts.prompt then bits[#bits + 1] = 'ProximityPrompt' end
+    if parts.touch then bits[#bits + 1] = 'TouchInterest' end
+    if parts.script then bits[#bits + 1] = 'PickUp script' end
+    if #bits == 0 then return 'nothing to activate' end
+    return table.concat(bits, ', ')
 end
 
 -- Snapshot of an item's pickup-relevant state; `holder` is the object, `part` a BasePart of it.
@@ -4764,30 +5145,126 @@ local function itemSnapshot(holder, part)
     return { present = true, transparency = part.Transparency, active = active, y = part.Position.Y }
 end
 
--- Moves next to `part`, activates, and waits for the item to change. Yields.
--- Returns ok, attemptsUsed, reason. Always re-pins the character next to the item before each attempt.
-local function collectWithVerify(owner, holder, part, activate, attempts, verifyTime)
+-- The ladder. Each entry says what the executor needs and what it does with it.
+local PICKUP_METHODS = {
+    {   -- the plain call, what most executors document
+        name = 'fireclickdetector',
+        available = function() return capability('fireclickdetector') end,
+        run = function(ctx, fire) fire(ctx.parts.click) end,
+    },
+    {   -- some executors read the second argument as the distance the click came from
+        name = 'fireclickdetector(0)',
+        available = function() return capability('fireclickdetector') end,
+        run = function(ctx, fire) fire(ctx.parts.click, 0) end,
+    },
+    {   -- and some want a distance inside MaxActivationDistance
+        name = 'fireclickdetector(in range)',
+        available = function() return capability('fireclickdetector') end,
+        run = function(ctx, fire)
+            local max = ctx.parts.click and ctx.parts.click.MaxActivationDistance or 12
+            fire(ctx.parts.click, math.max(0, max - 1))
+        end,
+    },
+    {   -- walk the character inside the detector's radius first, then click, in case
+        -- the item's own Script checks the distance server-side
+        name = 'walk into range, then click',
+        available = function() return capability('fireclickdetector') end,
+        run = function(ctx, fire)
+            local _, hum, root = getCharacter()
+            if hum and root and ctx.part then
+                local max = ctx.parts.click and ctx.parts.click.MaxActivationDistance or 12
+                local want = math.max(3, max * 0.5)
+                local from = ctx.part.Position
+                if (root.Position - from).Magnitude > want then
+                    hum:MoveTo(from + Vector3.new(0, 0, math.min(4, want)))
+                    local waited = 0
+                    while waited < 2.5 and (root.Position - from).Magnitude > want do
+                        task.wait(0.1)
+                        waited = waited + 0.1
+                    end
+                end
+            end
+            fire(ctx.parts.click)
+        end,
+    },
+    {   -- no prompts exist in the 1695 dump, but an update could add them
+        name = 'fireproximityprompt',
+        available = function() return capability('fireproximityprompt') end,
+        run = function(ctx, fire)
+            if not ctx.parts.prompt then error('no prompt on this item', 0) end
+            fire(ctx.parts.prompt)
+        end,
+    },
+    {   -- touch-based pickup, if the item turns out to work that way
+        name = 'firetouchinterest',
+        available = function() return capability('firetouchinterest') end,
+        run = function(ctx, fire)
+            local _, _, root = getCharacter()
+            if not (root and ctx.parts.touch) then error('no touch part or no character', 0) end
+            fire(root, ctx.parts.touch, 0)
+            task.wait(0.05)
+            fire(root, ctx.parts.touch, 1)
+        end,
+    },
+    {   -- a LocalScript listener, if the click is handled on the client after all
+        name = 'MouseClick connections',
+        available = function() return capability('getconnections') end,
+        run = function(ctx, connections)
+            local list = connections(ctx.parts.click.MouseClick)
+            if type(list) ~= 'table' or #list == 0 then error('no client listener on MouseClick', 0) end
+            for _, conn in ipairs(list) do
+                pcall(function() conn:Fire(LocalPlayer) end)
+            end
+        end,
+    },
+    {   -- the dead remote, kept visible rather than deleted: if a build brings it
+        -- back, setting PickUpAction in BUILD turns this row on by itself
+        name = 'PickUp remote',
+        available = function()
+            if not BUILD.PickUpAction then return nil end
+            return function() return true end
+        end,
+        run = function(ctx)
+            remoteFire(BUILD.PickUpAction, BUILD.PickUpArg or ctx.holder)
+        end,
+    },
+}
+
+local PICKUP_METHOD_NAMES = {}
+for i, m in ipairs(PICKUP_METHODS) do PICKUP_METHOD_NAMES[i] = m.name end
+
+-- Moves next to `part`, then walks the ladder until something is observed to
+-- work. Yields. Returns ok, attemptsUsed, reason, methodName.
+local function collectWithVerify(owner, holder, part, parts, attempts, verifyTime)
     local before = itemSnapshot(holder, part)
+    local lastReason, usedMethod = 'nothing tried', nil
     for attempt = 1, attempts do
         local _, _, root = getCharacter()
-        if not root then return false, attempt - 1, 'no character' end
-        if rt.safety.active then return false, attempt - 1, 'safety retreat' end
-        if not part.Parent then return true, attempt - 1, 'gone' end
+        if not root then return false, attempt - 1, 'no character', nil end
+        if rt.safety.active then return false, attempt - 1, 'safety retreat', nil end
+        if not part.Parent then return true, attempt - 1, 'gone', usedMethod end
         local pos = part.Position
         if attempt == 1 or (root.Position - pos).Magnitude > 6 then
-            if not travelTo(owner, CFrame.new(pos + Vector3.new(0, 3, 0))) then return false, attempt - 1, 'move refused' end
+            if not travelTo(owner, CFrame.new(pos + Vector3.new(0, 3, 0))) then
+                return false, attempt - 1, 'move refused', nil
+            end
         end
-        activate()
-        local waited = 0
-        while waited < verifyTime do
-            task.wait(0.1)
-            waited = waited + 0.1
-            if not getCharacter() then return false, attempt, 'died' end
-            local changed, why = Pure.itemChanged(before, itemSnapshot(holder, part))
-            if changed then return true, attempt, why end
-        end
+        local ctx = { holder = holder, part = part, parts = parts }
+        local ok, method, why = runLadder('pickup', PICKUP_METHODS, function()
+            local waited = 0
+            while waited < verifyTime do
+                task.wait(0.1)
+                waited = waited + 0.1
+                if not getCharacter() then return false, 'died' end
+                local changed, reason = Pure.itemChanged(before, itemSnapshot(holder, part))
+                if changed then return true, reason end
+            end
+            return false, 'no change'
+        end, ctx)
+        lastReason, usedMethod = why, method
+        if ok then return true, attempt, why, method end
     end
-    return false, attempts, 'no change'
+    return false, attempts, lastReason, usedMethod
 end
 
 local function saveCollectLog()
@@ -4839,17 +5316,17 @@ end
 
 -- Returns acted, ok. acted is false when nothing was loaded (or movement was busy).
 local function harvestOnce()
-    if type(fireclickdetector) ~= 'function' then
-        Library:Notify('fireclickdetector missing on this executor')
-        return false
-    end
+    -- No single function is required any more: the ladder skips what the
+    -- executor does not have and writes that down.
     local pick = nearestHarvestable()
     if not pick then return false end
     if not rt.tryMove('harvest') then return false end
-    local activate = makeActivator(pick.holder)
-    local ok, used, why = false, 0, 'no activator'
-    if activate then
-        ok, used, why = collectWithVerify('harvest', pick.holder, pick.part, activate, Options.BL_HarvestAttempts.Value, Options.BL_HarvestVerify.Value)
+    local parts = pickupParts(pick.holder)
+    local ok, used, why, method = false, 0, pickupShape(parts), nil
+    if parts.click or parts.prompt or parts.touch then
+        logCollect(string.format('harvest %s carries: %s', itemName(pick.holder), pickupShape(parts)))
+        ok, used, why, method = collectWithVerify('harvest', pick.holder, pick.part, parts,
+            Options.BL_HarvestAttempts.Value, Options.BL_HarvestVerify.Value)
     end
     rt.releaseMove('harvest')
     local now = os.clock()
@@ -4860,7 +5337,8 @@ local function harvestOnce()
         collect.stats.fail = collect.stats.fail + 1
         cooldownUntil[pick.holder] = now + Options.BL_HarvestFailCooldown.Value
     end
-    logCollect(string.format('harvest %s: %s after %d attempt(s) (%s)', itemName(pick.holder), ok and 'OK' or 'FAILED', used, why))
+    logCollect(string.format('harvest %s: %s after %d attempt(s) via %s (%s)', itemName(pick.holder),
+        ok and 'OK' or 'FAILED', used, tostring(method or 'no method'), tostring(why)))
     return true, ok
 end
 
@@ -4960,15 +5438,17 @@ local function lootOnce(maxRange)
     local pick = nearestLoot(maxRange)
     if not pick then return false end
     if not rt.tryMove('loot') then return false end
-    local activate = makeActivator(pick.holder)
-    local ok, used, why = false, 0, 'no activator'
-    if activate then
-        ok, used, why = collectWithVerify('loot', pick.holder, pick.part, activate, Options.BL_HarvestAttempts.Value, Options.BL_HarvestVerify.Value)
+    local parts = pickupParts(pick.holder)
+    local ok, used, why, method = false, 0, pickupShape(parts), nil
+    if parts.click or parts.prompt or parts.touch then
+        ok, used, why, method = collectWithVerify('loot', pick.holder, pick.part, parts,
+            Options.BL_HarvestAttempts.Value, Options.BL_HarvestVerify.Value)
     end
     rt.releaseMove('loot')
     if ok then collect.stats.ok = collect.stats.ok + 1 else collect.stats.fail = collect.stats.fail + 1 end
     cooldownUntil[pick.holder] = os.clock() + (ok and 60 or Options.BL_HarvestFailCooldown.Value)
-    logCollect(string.format('loot %s: %s after %d attempt(s) (%s)', pick.holder.Name, ok and 'OK' or 'FAILED', used, why))
+    logCollect(string.format('loot %s: %s after %d attempt(s) via %s (%s)', pick.holder.Name,
+        ok and 'OK' or 'FAILED', used, tostring(method or 'no method'), tostring(why)))
     return true
 end
 
@@ -5198,7 +5678,9 @@ end
 
 local function fruitPass(state)
     if not DataFunction then return end
-    local ok, result = pcall(function() return DataFunction:InvokeServer(BUILD.FruitsFunction) end)
+    -- through the ledger, so the Methods tab records whether this action still answers
+    local result = remoteInvoke(BUILD.FruitsFunction)
+    local ok = result ~= nil
     if not ok then
         logCollect('fruits: call failed: ' .. tostring(result))
         return
@@ -5287,10 +5769,11 @@ local function fruitPass(state)
         return
     end
     if not rt.tryMove('fruit') then return end
-    local activate, note = makeActivator(pick.inst)
-    local done, used, why = false, 0, note
-    if activate then
-        done, used, why = collectWithVerify('fruit', pick.inst, pick.part, activate, Options.BL_HarvestAttempts.Value, Options.BL_HarvestVerify.Value)
+    local parts = pickupParts(pick.inst)
+    local done, used, why, method = false, 0, pickupShape(parts), nil
+    if parts.click or parts.prompt or parts.touch then
+        done, used, why, method = collectWithVerify('fruit', pick.inst, pick.part, parts,
+            Options.BL_HarvestAttempts.Value, Options.BL_HarvestVerify.Value)
     end
     rt.releaseMove('fruit')
     if done then collect.stats.ok = collect.stats.ok + 1 else collect.stats.fail = collect.stats.fail + 1 end
@@ -5298,7 +5781,8 @@ local function fruitPass(state)
     local spot = rememberFruitSpot(pick.x, pick.y, pick.z)
     if spot then spot.visit = os.clock() end
     rt.status.fruit = string.format('%s %s (%d ok, %d failed)', pick.inst.Name, done and 'taken' or 'failed', collect.stats.ok, collect.stats.fail)
-    logCollect(string.format('fruit %s: %s after %d attempt(s) (%s)', pick.inst.Name, done and 'OK' or 'FAILED', used, tostring(why)))
+    logCollect(string.format('fruit %s: %s after %d attempt(s) via %s (%s)', pick.inst.Name,
+        done and 'OK' or 'FAILED', used, tostring(method or 'no method'), tostring(why)))
     if fruitSpotsDirty and now - fruitSpotsSavedAt > 30 then fruitSpotsSavedAt = now saveFruitSpots() end
 end
 
@@ -5331,6 +5815,89 @@ do
 end
 
 UtilGrp:AddButton({ Text = 'Save Collect Log', Func = saveCollectLog })
+
+-- ================================================================
+--  METHODS TAB
+--  The ledger, shown. Nothing here acts on the game; it reports what the
+--  features found out and writes it to disk.
+-- ================================================================
+
+MethodGrp:AddLabel('What works on this build', true)
+local MethodVerdict = MethodGrp:AddLabel('nothing tried yet', true)
+local MethodBody    = MethodGrp:AddLabel('', true)
+local MethodTrail   = MethodGrp:AddLabel('', true)
+MethodGrp:AddToggle('BL_MethodAutoSave', { Text = 'Save the ledger as it changes', Default = true,
+    Tooltip = 'Writes Yazu/bloodlines_methods.json after every method that works, so a crash does not lose it.' })
+MethodGrp:AddToggle('BL_MethodShowTrail', { Text = 'Show the last attempts', Default = true })
+MethodGrp:AddSlider('BL_MethodTrailLines', { Text = 'Lines of trail', Default = 10, Min = 3, Max = 40, Rounding = 0 })
+
+local function methodText()
+    local header = string.format('build %s%s', tostring(BUILD.PlaceVersion),
+        ledger.loaded and '' or ' (no saved ledger read yet)')
+    return Pure.ledgerReport(ledger.entries, header)
+end
+
+local function refreshMethods()
+    local verdict = Pure.ledgerVerdict('pickup', PICKUP_METHOD_NAMES, ledger.entries)
+    pcall(function() MethodVerdict:SetText('pickup: ' .. verdict) end)
+    pcall(function() MethodBody:SetText(methodText()) end)
+    if Toggles.BL_MethodShowTrail and Toggles.BL_MethodShowTrail.Value then
+        local want = Options.BL_MethodTrailLines and Options.BL_MethodTrailLines.Value or 10
+        local lines, trail = {}, ledger.trail
+        for i = math.max(1, #trail - want + 1), #trail do lines[#lines + 1] = trail[i] end
+        pcall(function() MethodTrail:SetText(table.concat(lines, '\n')) end)
+    else
+        pcall(function() MethodTrail:SetText('') end)
+    end
+end
+
+MethodGrp:AddButton({ Text = 'Save the ledger', Func = function() ledgerSave(false) refreshMethods() end })
+MethodGrp:AddButton({ Text = 'Load the ledger', Func = function() ledgerLoad(false) refreshMethods() end })
+MethodGrp:AddButton({ Text = 'Copy the report', Func = function()
+    if type(setclipboard) ~= 'function' then Library:Notify('setclipboard missing on this executor') return end
+    setclipboard(methodText() .. '\n\n' .. table.concat(ledger.trail, '\n'))
+    Library:Notify('Report copied')
+end })
+MethodGrp:AddButton({ Text = 'Forget what it learned', Func = function()
+    ledger.entries = {}
+    ledger.trail = {}
+    ledger.dirty = true
+    ledgerTrail('ledger cleared by hand')
+    refreshMethods()
+    Library:Notify('Ledger cleared; the next run starts the ladder from the top')
+end })
+MethodGrp:AddButton({ Text = 'Check what this executor has', Func = function()
+    local names = { 'fireclickdetector', 'fireproximityprompt', 'firetouchinterest', 'getconnections',
+                    'replicatesignal', 'writefile', 'readfile', 'isfile', 'makefolder', 'isfolder',
+                    'setclipboard', 'hookmetamethod', 'getnamecallmethod', 'getgc', 'getupvalues',
+                    'getscriptclosure', 'getprotos', 'getconstants', 'getsenv', 'getrawmetatable' }
+    local have, missing = {}, {}
+    for _, name in ipairs(names) do
+        if capability(name) then have[#have + 1] = name else missing[#missing + 1] = name end
+    end
+    ledgerTrail('executor check: ' .. #have .. ' present, ' .. #missing .. ' missing')
+    refreshMethods()
+    Library:Notify(string.format('%s present. Missing: %s', tostring(#have),
+        #missing > 0 and table.concat(missing, ', ') or 'nothing'), 10)
+end })
+
+do
+    Toggles.BL_MethodAutoSave:OnChanged(function() ledger.autosave = Toggles.BL_MethodAutoSave.Value end)
+    ledger.autosave = Toggles.BL_MethodAutoSave.Value
+    local since = 0
+    connect(RunService.Heartbeat, function(dt)
+        since = since + dt
+        if since < 1 then return end
+        since = 0
+        -- a broken label must never take the heartbeat down with it
+        local ok, err = pcall(refreshMethods)
+        if not ok then ledgerTrail('methods tab refresh failed: ' .. tostring(err)) end
+    end)
+    task.spawn(function()
+        pcall(ledgerLoad, true)
+        refreshMethods()
+    end)
+end
 
 UtilGrp:AddToggle('BL_AntiAfk', { Text = 'Anti AFK', Default = false })
 do
@@ -5480,6 +6047,7 @@ end })
 -- UNVERIFIED in game: that probing an unrelated quest from far away is accepted; that StartQuest needs no NPC dialogue first.
 local function probeQuest(name)
     local ok, status, extra = pcall(function() return DataFunction:InvokeServer(BUILD.QuestProgressAction, name, BUILD.QuestProbeArg) end)
+    if ledgerRecord then ledgerRecord('datafunction', tostring(BUILD.QuestProgressAction), ok and status ~= nil, ok and ('status ' .. tostring(status)) or 'call error') end
     logQuest(string.format('%s probe -> ok=%s status=%s extra=%s', name, tostring(ok), tostring(status), tostring(extra)))
     return ok, status
 end
@@ -5606,7 +6174,8 @@ local function myVillage(state)
     if typed ~= '' then return typed end
     local now = os.clock()
     if state.village and now - (state.villageAt or 0) < 120 then return state.village end
-    local ok, list = pcall(function() return DataFunction:InvokeServer('GetPlayerList') end)
+    local list = remoteInvoke('GetPlayerList')
+    local ok = list ~= nil
     local found = ok and Pure.villageOf(list, LocalPlayer.UserId) or nil
     if found then
         if found ~= state.village then logQuest('my village is ' .. found) end
@@ -5913,7 +6482,7 @@ local function questPass(state)
             return
         end
         if Pure.questFinished(status, BUILD.QuestFinishedPrefix) then
-            pcall(function() return DataFunction:InvokeServer(BUILD.QuestProgressAction, state.current) end)
+            remoteInvoke(BUILD.QuestProgressAction, state.current)
             logQuest(state.current .. ' finished (' .. tostring(status) .. ')')
             rt.status.finished = rt.status.finished + 1
             state.rest[state.current] = now + BUILD.QuestRepeatAfter
@@ -5957,8 +6526,9 @@ local function questPass(state)
                 end
                 task.wait(BUILD.QuestPaceSeconds)
                 if not Toggles.BL_AutoQuest.Value then return end
-                pcall(function() return DataFunction:InvokeServer(BUILD.QuestProgressAction, entry.quest) end)
-                local ok2, result = pcall(function() return DataFunction:InvokeServer(BUILD.QuestStartAction, entry.quest, BUILD.QuestStartArg) end)
+                remoteInvoke(BUILD.QuestProgressAction, entry.quest)
+                local started = remoteInvoke(BUILD.QuestStartAction, entry.quest, BUILD.QuestStartArg)
+                local ok2 = started ~= nil
                 logQuest(string.format('%s StartQuest -> ok=%s', entry.quest, tostring(ok2)))
                 state.starts[#state.starts + 1] = os.clock()
                 rt.status.started = rt.status.started + 1
