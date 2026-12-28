@@ -448,7 +448,7 @@ local services = {
         TeleportInitFailed = deadSignal0(), GetLocalPlayerTeleportData = function() return nil end }, { __index = Inst }),
     MarketplaceService = newInstance('MarketplaceService', 'MarketplaceService'),
     StarterGui = setmetatable({ SetCore = function() end }, { __index = Inst }),
-    GuiService = newInstance('GuiService', 'GuiService'),
+    GuiService = newInstance('GuiService', 'GuiService'),  -- GetGuiInset added below,
     ContextActionService = newInstance('ContextActionService', 'ContextActionService'),
     VirtualInputManager = setmetatable({
         SendKeyEvent = function(_, down, key, _, _)

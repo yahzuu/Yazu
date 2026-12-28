@@ -516,6 +516,100 @@ do
         #win.notifications._live)
 end
 
+print('dragging: the offset bug')
+do
+    local Util = Library.Util
+
+    -- A window inside a ScreenGui that ignores the inset, which is what the
+    -- library actually builds.
+    local gui = Instance.new('ScreenGui')
+    gui.IgnoreGuiInset = true
+    local frame = Instance.new('Frame')
+    frame.Parent = gui
+    frame.Position = UDim2.new(0.5, -440, 0.5, -290)
+    frame.AbsolutePosition = Vector2.new(520, 250)
+    frame.AbsoluteSize = Vector2.new(880, 580)
+    gui.AbsolutePosition = Vector2.new(0, 0)
+    gui.AbsoluteSize = Vector2.new(1920, 1080)
+
+    local handle = Instance.new('Frame')
+    handle.Parent = frame
+
+    local stop = Util.draggable(handle, frame)
+
+    -- Grab the handle at a point 40,20 inside the window.
+    UI_MOUSE = Vector2.new(560, 270)
+    handle.InputBegan:fire({ UserInputType = Enum.UserInputType.MouseButton1,
+        Position = Vector3.new(560, 234, 0) })
+
+    -- The very first frame, with the pointer unmoved, must not move the window.
+    -- This is the regression: the old code took the press from input.Position
+    -- and the move from GetMouseLocation, so frame one jumped by the inset.
+    pumpRender(1)
+    check('the first frame does not jump', frame.Position.Y.Offset == 250
+        and frame.Position.X.Offset == 520,
+        tostring(frame.Position.X.Offset) .. ',' .. tostring(frame.Position.Y.Offset))
+    check('and the scale component is dropped, not doubled up',
+        frame.Position.X.Scale == 0 and frame.Position.Y.Scale == 0)
+
+    -- Move the pointer 100 right and 60 down; the window follows exactly.
+    frame.AbsolutePosition = Vector2.new(520, 250)
+    UI_MOUSE = Vector2.new(660, 330)
+    pumpRender(1)
+    check('the window tracks the pointer one to one',
+        frame.Position.X.Offset == 620 and frame.Position.Y.Offset == 310,
+        tostring(frame.Position.X.Offset) .. ',' .. tostring(frame.Position.Y.Offset))
+
+    -- At 125% the offsets are in pre-scale units, so a 100px pointer move is
+    -- an 80 unit move. Without this the window ran away from the cursor.
+    local scaler = Instance.new('UIScale')
+    scaler.Scale = 1.25
+    scaler.Parent = gui
+    frame.AbsolutePosition = Vector2.new(520, 250)
+    UI_MOUSE = Vector2.new(560, 270)
+    handle.InputBegan:fire({ UserInputType = Enum.UserInputType.MouseButton1,
+        Position = Vector3.new(560, 234, 0) })
+    UI_MOUSE = Vector2.new(660, 330)
+    pumpRender(1)
+    check('a 100px drag at 125% moves 80 units',
+        frame.Position.X.Offset == math.floor((520 + 100) / 1.25 + 0.5),
+        frame.Position.X.Offset)
+    scaler:Destroy()
+
+    -- Releasing stops it.
+    local uis = game:GetService('UserInputService')
+    uis.InputEnded:fire({ UserInputType = Enum.UserInputType.MouseButton1 })
+    local held = frame.Position
+    UI_MOUSE = Vector2.new(1200, 800)
+    pumpRender(1)
+    check('release stops the drag', frame.Position == held)
+
+    -- The window cannot be dragged off the top, or fully off a side.
+    frame.AbsolutePosition = Vector2.new(520, 250)
+    UI_MOUSE = Vector2.new(560, 270)
+    handle.InputBegan:fire({ UserInputType = Enum.UserInputType.MouseButton1,
+        Position = Vector3.new(560, 234, 0) })
+    UI_MOUSE = Vector2.new(560, -400)
+    pumpRender(1)
+    check('it cannot go above the top edge', frame.Position.Y.Offset == 0,
+        frame.Position.Y.Offset)
+    UI_MOUSE = Vector2.new(4000, 270)
+    pumpRender(1)
+    check('and it cannot leave the right edge', frame.Position.X.Offset <= 1920 - 48,
+        frame.Position.X.Offset)
+
+    uis.InputEnded:fire({ UserInputType = Enum.UserInputType.MouseButton1 })
+    stop()
+    UI_MOUSE = Vector2.new(100, 100)
+    local parked = frame.Position
+    handle.InputBegan:fire({ UserInputType = Enum.UserInputType.MouseButton1,
+        Position = Vector3.new(100, 64, 0) })
+    pumpRender(1)
+    check('the disconnect really disconnects', frame.Position == parked)
+
+    UI_MOUSE = Vector2.new(400, 300)
+end
+
 print('')
 print(('ui checks: %d passed, %d failed'):format(pass, fail))
 if fail > 0 then

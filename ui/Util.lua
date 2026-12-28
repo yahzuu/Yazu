@@ -298,46 +298,139 @@ end
 -- ── dragging ──────────────────────────────────────────────────
 
 --- Make `handle` drag `target`. Returns a disconnect function.
--- Dragging follows the pointer through a RenderStepped binding rather than
--- InputChanged so it does not stutter when the game is busy.
+--
+-- Two things here are not obvious, and both of them were bugs.
+--
+-- First: never mix input.Position with UserInputService:GetMouseLocation().
+-- GetMouseLocation includes the 36px top inset that Roblox reserves for its own
+-- bar; input.Position does not. Taking the press from one and the move from the
+-- other makes the window jump by the inset the instant you touch it, which is
+-- exactly the "it's offsetted" people report. Obsidian uses input.Position for
+-- both, Linoria uses Mouse.X/Y for both. Either is fine. Mixing them is not.
+--
+-- Second: a UIScale between the target and the screen means the target's offset
+-- units are not screen pixels. At 125% the window would run away from the
+-- cursor at a quarter again the speed. Every pixel figure here is divided by the
+-- scale on the way in.
+--
+-- The approach is Linoria's: remember where inside the handle the grab landed
+-- and keep that point under the pointer, rather than accumulating a delta. A
+-- delta drifts whenever a frame is missed; a grab point cannot.
 function Util.draggable(handle, target, onMove)
     local dragging = false
-    local startPos
-    local startOffset
+    local grabX, grabY = 0, 0
     local connections = {}
+
+    --- Walk to the ScreenGui, multiplying every UIScale on the way, and report
+    --- whether that ScreenGui ignores the top inset.
+    local function frameOfReference()
+        local scale = 1
+        local node = target
+        local screen = nil
+        while node do
+            local uiScale = node:FindFirstChildWhichIsA('UIScale')
+            if uiScale then
+                scale = scale * uiScale.Scale
+            end
+            if node:IsA('ScreenGui') then
+                screen = node
+                break
+            end
+            node = node.Parent
+        end
+        if scale <= 0 then
+            scale = 1
+        end
+        -- With IgnoreGuiInset true, which is what this library sets, the gui's
+        -- coordinates start at the true top of the screen and GetMouseLocation
+        -- already measures from there. Subtracting the inset in that case would
+        -- put the 36px error straight back in.
+        local inset = 0
+        if screen and screen.IgnoreGuiInset == false then
+            local ok, guiInset = pcall(function()
+                return game:GetService('GuiService'):GetGuiInset()
+            end)
+            if ok and guiInset then
+                inset = guiInset.Y
+            end
+        end
+        return scale, inset
+    end
+
+    local function pointer()
+        local ok, position = pcall(function()
+            return UserInputService:GetMouseLocation()
+        end)
+        if ok and position then
+            return position.X, position.Y
+        end
+        return 0, 0
+    end
 
     connections[#connections + 1] = handle.InputBegan:Connect(function(input)
         if input.UserInputType ~= Enum.UserInputType.MouseButton1
             and input.UserInputType ~= Enum.UserInputType.Touch then
             return
         end
+        if not target.Parent then
+            return
+        end
+        -- Where in the window the grab landed, in screen pixels. AbsolutePosition
+        -- is already scaled and already excludes the inset, so subtracting it
+        -- from the inset-inclusive pointer needs the inset taken off first.
+        local px, py = pointer()
+        local _, inset = frameOfReference()
+        grabX = px - inset - target.AbsolutePosition.X
+        grabY = py - inset - target.AbsolutePosition.Y
         dragging = true
-        startPos = input.Position
-        startOffset = target.Position
     end)
 
-    connections[#connections + 1] = UserInputService.InputEnded:Connect(function(input)
+    local function stop(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1
             or input.UserInputType == Enum.UserInputType.Touch then
             dragging = false
         end
-    end)
+    end
+
+    connections[#connections + 1] = UserInputService.InputEnded:Connect(stop)
 
     connections[#connections + 1] = RunService.RenderStepped:Connect(function()
-        if not dragging or not startPos or not startOffset then
+        if not dragging then
             return
         end
         if not target.Parent then
             dragging = false
             return
         end
-        local now = UserInputService:GetMouseLocation()
-        local dx = now.X - startPos.X
-        local dy = now.Y - startPos.Y
-        local next = UDim2.new(
-            startOffset.X.Scale, startOffset.X.Offset + dx,
-            startOffset.Y.Scale, startOffset.Y.Offset + dy
-        )
+
+        local px, py = pointer()
+        local scale, inset = frameOfReference()
+
+        local parent = target.Parent
+        local originX, originY = 0, 0
+        if parent and parent.AbsolutePosition then
+            originX = parent.AbsolutePosition.X
+            originY = parent.AbsolutePosition.Y
+        end
+
+        local wantX = (px - inset - grabX - originX) / scale
+        local wantY = (py - inset - grabY - originY) / scale
+
+        -- Keep a grabbable strip on screen. Obsidian clamps the same way; without
+        -- it a window dragged off the top edge can never be brought back, because
+        -- the only handle went with it.
+        local viewX, viewY = 1920, 1080
+        if parent and parent.AbsoluteSize and parent.AbsoluteSize.X > 0 then
+            viewX = parent.AbsoluteSize.X / scale
+            viewY = parent.AbsoluteSize.Y / scale
+        end
+        local sizeX = target.AbsoluteSize.X / scale
+        local sizeY = target.AbsoluteSize.Y / scale
+        local keep = 48
+        wantX = math.clamp(wantX, keep - sizeX, viewX - keep)
+        wantY = math.clamp(wantY, 0, math.max(0, viewY - keep))
+
+        local next = UDim2.fromOffset(math.floor(wantX + 0.5), math.floor(wantY + 0.5))
         target.Position = next
         if onMove then
             Util.safeCall(onMove, next)
