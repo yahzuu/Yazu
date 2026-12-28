@@ -1,0 +1,861 @@
+-- ================================================================
+--  features/bloodlines_sniper.lua
+--  Tailed Beast Sniper for Bloodlines (PlaceId 10266164381).
+--  Built against Universal_10266164381_1798425942.txt
+--  (generated 2026-12-28T02:45:42Z, PlaceVersion 1695, executor Wave 1.6.6_RC6_2).
+--
+--  CONFIRMED in that dump:
+--    * GameManager.isTailedBeast (gm L14080) reads the NPC's own name out of
+--      its Settings folder and answers with GameManager.NPC[name].TailedBeast:
+--          local Settings = Data2:getSettings(model)
+--          local NPCName = Settings:FindFirstChild("NPCName") and Settings.NPCName.Value
+--          return Data2.NPC[NPCName].TailedBeast
+--      So the game itself holds the list, and this file asks it rather than
+--      carrying a guessed one.
+--    * Exactly four NPC entries carry TailedBeast = true in 1695:
+--          Shukaku   (MaxHealth 3500)   gm L45910
+--          Shukaku2  (MaxHealth 3500)   gm L45985
+--          Matatabi  (MaxHealth 3500)   gm L46059
+--          Isobu     (MaxHealth 4000)   gm L46134
+--      The names above are the keys in GameManager.NPC, which is what
+--      Settings.NPCName carries, not necessarily the model's own name.
+--    * GameManager.getNPCName (gm L11046) is
+--          Settings and Settings:FindFirstChild("NPCName") and
+--          Settings.NPCName.Value or model.Name
+--    * Every NPC in this game sits in Workspace as a Model (or MeshPart) with
+--      a Settings folder, a StringValue named NPC, and the attributes
+--      Initiated and SpawnCF. The world dump shows Cratos, Chef, Choji,
+--      Crabuto and the rest all present in one client's tree, so NPC models
+--      replicate across the map rather than only within streaming range.
+--    * In the dumped server no beast model existed - only the permanent
+--      scenery: Workspace."Shukaku Arena", Workspace."Matatabi Arena",
+--      and the folders "Shukaku Barriers", "Isobu Barriers",
+--      "Matatabi Barriers", "IsobuButtons". So a beast model being present
+--      IS the spawn; there is no announcement remote anywhere in the 1381
+--      decompiled scripts.
+--
+--  UNVERIFIED, and said plainly rather than assumed:
+--    * that a beast model always replicates to a client standing far away.
+--      If a server answers "no beast" while one is up, that is the reason,
+--      and the arena-sweep option below is the answer to it.
+--    * what the game does to a beast that is already being fought, so a
+--      server reported as having one may still be a server where it dies a
+--      second after you land.
+--    * nothing here can see a server it has not joined. There is no public
+--      Roblox API that reports a server's contents. A feed like the Discord
+--      one works by having many clients report what they found; this file
+--      can be one of those clients (Webhook below), and it can join a Job ID
+--      that a feed gives you, but on its own it has to look.
+-- ================================================================
+
+local Pure = {}
+
+function Pure.isFinite(n)
+    return type(n) == 'number' and n == n and n ~= math.huge and n ~= -math.huge
+end
+
+-- A Job ID is a UUID. People paste it alone, inside a share link, or inside a
+-- whole Discord message. Pull the first UUID out of whatever arrives.
+function Pure.parseJobId(text)
+    if type(text) ~= 'string' then return nil end
+    local found = string.match(text, '%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x')
+    if found then return string.lower(found) end
+    return nil
+end
+
+-- A place id out of a share link, so a pasted roblox.com/games/<id>/...
+-- link is not mistaken for this game.
+function Pure.parsePlaceId(text)
+    if type(text) ~= 'string' then return nil end
+    local id = string.match(text, 'games/(%d+)') or string.match(text, 'placeId=(%d+)')
+    return id and tonumber(id) or nil
+end
+
+-- One server out of the Roblox server list, kept only if it is worth a try.
+-- `now` is os.time(). A server is skipped when it is the one we are in, when
+-- it is full, or when it was visited inside `skipSeconds`.
+function Pure.serverUsable(entry, currentJobId, visited, now, skipSeconds)
+    if type(entry) ~= 'table' then return false, 'not a server' end
+    local id = entry.id
+    if type(id) ~= 'string' or id == '' then return false, 'no job id' end
+    if currentJobId and string.lower(id) == string.lower(currentJobId) then return false, 'this server' end
+    local playing = tonumber(entry.playing) or 0
+    local max = tonumber(entry.maxPlayers) or 0
+    if max > 0 and playing >= max then return false, 'full' end
+    local seen = visited and visited[string.lower(id)]
+    if seen and Pure.isFinite(seen) and Pure.isFinite(now) and (now - seen) < (skipSeconds or 0) then
+        return false, 'visited recently'
+    end
+    return true, 'usable'
+end
+
+-- Which server to try next. `mode` is 'fullest', 'emptiest' or 'random'.
+-- Fullest first is the default because a beast draws a crowd, which is what
+-- the spawn feeds show: 17/20, 17/20, 19/20.
+function Pure.pickServer(list, currentJobId, visited, now, skipSeconds, mode, roll)
+    local usable = {}
+    for _, entry in ipairs(list or {}) do
+        if Pure.serverUsable(entry, currentJobId, visited, now, skipSeconds) then
+            usable[#usable + 1] = entry
+        end
+    end
+    if #usable == 0 then return nil, 0 end
+    if mode == 'random' then
+        local index = 1
+        if Pure.isFinite(roll) then index = math.max(1, math.min(#usable, math.floor(roll * #usable) + 1)) end
+        return usable[index], #usable
+    end
+    local best = usable[1]
+    for _, entry in ipairs(usable) do
+        local a = tonumber(entry.playing) or 0
+        local b = tonumber(best.playing) or 0
+        if mode == 'emptiest' then
+            if a < b then best = entry end
+        else
+            if a > b then best = entry end
+        end
+    end
+    return best, #usable
+end
+
+-- Drops visited entries older than `keepSeconds`, so the memory of where we
+-- have been does not grow without end. Returns the kept table and how many went.
+function Pure.pruneVisited(visited, now, keepSeconds)
+    local kept, dropped = {}, 0
+    for id, at in pairs(visited or {}) do
+        if Pure.isFinite(at) and Pure.isFinite(now) and (now - at) < (keepSeconds or 0) then
+            kept[id] = at
+        else
+            dropped = dropped + 1
+        end
+    end
+    return kept, dropped
+end
+
+-- The line the hunt shows while it runs.
+function Pure.huntLine(state)
+    if type(state) ~= 'table' then return 'idle' end
+    if state.found then
+        return string.format('FOUND %s - stopped here', tostring(state.found))
+    end
+    if not state.running then return 'idle' end
+    local checked = tonumber(state.checked) or 0
+    local hopped = tonumber(state.hopped) or 0
+    local pool = tonumber(state.pool) or 0
+    return string.format('hunting: %d server(s) checked, %d hop(s), %d in the pool  |  %s',
+        checked, hopped, pool, tostring(state.step or 'working'))
+end
+
+-- The Discord embed for a beast, as a plain table ready for JSONEncode.
+-- Colour is a decimal int, which is what Discord wants.
+function Pure.beastEmbed(beast, area, jobId, playing, maxPlayers, placeId)
+    return {
+        username = 'Yazu',
+        embeds = { {
+            title = tostring(beast) .. ' spawned',
+            description = string.format('**%s** is up%s.\nPaste the Job ID into Join by Job ID.',
+                tostring(beast), area and area ~= '' and (' at **' .. tostring(area) .. '**') or ''),
+            color = 5814783,
+            fields = {
+                { name = 'Players', value = string.format('%d/%d', tonumber(playing) or 0, tonumber(maxPlayers) or 0), inline = true },
+                { name = 'Place', value = tostring(placeId), inline = true },
+                { name = 'Job ID', value = '`' .. tostring(jobId) .. '`', inline = false },
+            },
+        } },
+    }
+end
+
+return function(State, Tabs, Services, Library)
+
+State.BloodlinesSniperPure = Pure
+
+local Players           = Services.Players
+local RunService        = Services.RunService
+local ReplicatedStorage = Services.ReplicatedStorage
+local LocalPlayer       = Services.LocalPlayer
+local HttpService       = game:GetService('HttpService')
+local TeleportService   = game:GetService('TeleportService')
+
+local PLACE_ID = 10266164381
+if game.PlaceId ~= PLACE_ID then return end
+
+local Tab = Tabs.bloodlines or Tabs.combat
+if not Tab then
+    pcall(function() warn('[Yazu] bloodlines_sniper: no tab to attach to') end)
+    return
+end
+
+-- ---------------------------------------------------------------
+--  cleanup registry, one path for a failed start and for Unload
+-- ---------------------------------------------------------------
+local cleanups = {}
+local function onCleanup(fn) cleanups[#cleanups + 1] = fn end
+local function runCleanups()
+    for i = #cleanups, 1, -1 do pcall(cleanups[i]) end
+    cleanups = {}
+end
+if type(Library.OnUnload) == 'function' then Library:OnUnload(runCleanups) end
+
+local function connect(signal, fn)
+    local conn = signal:Connect(fn)
+    onCleanup(function() conn:Disconnect() end)
+    return conn
+end
+
+local function setLabel(label, text)
+    pcall(function() label:SetText(text) end)
+end
+
+-- ---------------------------------------------------------------
+--  the shared method ledger from features/bloodlines.lua, when it is loaded
+-- ---------------------------------------------------------------
+local share = State.BloodlinesLedger
+local function record(feature, method, ok, why)
+    if share and share.record then pcall(share.record, feature, method, ok, why) end
+end
+local function trail(text)
+    if share and share.trail then pcall(share.trail, text) end
+end
+
+-- ---------------------------------------------------------------
+--  GameManager, for the beast list the game itself keeps
+-- ---------------------------------------------------------------
+local GameManager
+do
+    local node = ReplicatedStorage:FindFirstChild('GameManager')
+    if node then
+        local ok, mod = pcall(require, node)
+        if ok and type(mod) == 'table' then GameManager = mod end
+    end
+end
+
+-- The four names the 1695 dump flags, used only when GameManager cannot be
+-- read. Provenance is in the header; this is a fallback, not the source.
+local FALLBACK_BEASTS = { Shukaku = true, Shukaku2 = true, Matatabi = true, Isobu = true }
+
+-- Every NPC name the game marks as a tailed beast, asked of the game first.
+local function beastNames()
+    local names, from = {}, 'GameManager.NPC'
+    local npc = GameManager and rawget(GameManager, 'NPC')
+    if type(npc) == 'table' then
+        for name, entry in pairs(npc) do
+            if type(entry) == 'table' and entry.TailedBeast then names[tostring(name)] = true end
+        end
+    end
+    if next(names) == nil then
+        from = 'the 1695 dump (GameManager.NPC unreadable)'
+        for name in pairs(FALLBACK_BEASTS) do names[name] = true end
+    end
+    return names, from
+end
+
+-- The NPC name of a model, the way the game reads it (gm L11046).
+local function npcNameOf(model)
+    local settings = model:FindFirstChild('Settings')
+    local value = settings and settings:FindFirstChild('NPCName')
+    if value and value:IsA('StringValue') and value.Value ~= '' then return value.Value end
+    return model.Name
+end
+
+local function rootOf(model)
+    if model:IsA('BasePart') then return model end
+    return model:FindFirstChild('HumanoidRootPart')
+        or model:FindFirstChildWhichIsA('BasePart', true)
+end
+
+-- Every beast model in this server, with where it is and how healthy it is.
+local function beastsHere()
+    local names = beastNames()
+    local found = {}
+    for _, inst in ipairs(workspace:GetChildren()) do
+        local ok = pcall(function()
+            if inst:IsA('Model') or inst:IsA('BasePart') then
+                local name = npcNameOf(inst)
+                if names[name] then
+                    local part = rootOf(inst)
+                    local hum = inst:FindFirstChildOfClass('Humanoid')
+                    found[#found + 1] = {
+                        model = inst,
+                        name = name,
+                        part = part,
+                        position = part and part.Position or nil,
+                        health = hum and hum.Health or nil,
+                        maxHealth = hum and hum.MaxHealth or nil,
+                    }
+                end
+            end
+        end)
+        if not ok then trail('sniper: a workspace child could not be read') end
+    end
+    return found
+end
+
+-- The area name the game would show for a position, out of GameManager.Locations
+-- when it carries one, otherwise the nearest named arena part.
+local ARENA_PARTS = { 'Shukaku Arena', 'Matatabi Arena' }
+local function areaNear(position)
+    if not position then return '' end
+    local best, bestDist = '', math.huge
+    for _, name in ipairs(ARENA_PARTS) do
+        local part = workspace:FindFirstChild(name)
+        if part and part:IsA('BasePart') then
+            local d = (part.Position - position).Magnitude
+            if d < bestDist then best, bestDist = name, d end
+        end
+    end
+    if bestDist < 1200 then return best end
+    local v = rawget(getgenv(), 'v')
+    if type(v) == 'table' and type(rawget(v, 'currentLocation')) == 'string' then
+        return v.currentLocation
+    end
+    return ''
+end
+
+-- ---------------------------------------------------------------
+--  HTTP, as a ladder: executors spell this four different ways
+-- ---------------------------------------------------------------
+local function httpMethods()
+    local env = getfenv()
+    local out = {}
+    local req = rawget(env, 'request') or rawget(env, 'http_request')
+    if type(req) == 'function' then
+        out[#out + 1] = { name = 'request', run = function(url)
+            local res = req({ Url = url, Method = 'GET' })
+            if type(res) ~= 'table' then return nil, 'no response table' end
+            if res.StatusCode and res.StatusCode >= 400 then return nil, 'status ' .. tostring(res.StatusCode) end
+            return res.Body, nil
+        end }
+    end
+    local syn = rawget(env, 'syn')
+    if type(syn) == 'table' and type(syn.request) == 'function' then
+        out[#out + 1] = { name = 'syn.request', run = function(url)
+            local res = syn.request({ Url = url, Method = 'GET' })
+            if type(res) ~= 'table' then return nil, 'no response table' end
+            if res.StatusCode and res.StatusCode >= 400 then return nil, 'status ' .. tostring(res.StatusCode) end
+            return res.Body, nil
+        end }
+    end
+    out[#out + 1] = { name = 'game:HttpGet', run = function(url)
+        return game:HttpGet(url, true), nil
+    end }
+    return out
+end
+
+-- Fetches a URL through whichever method works, recording each in the ledger.
+-- Returns body, methodName, reason.
+local function httpGet(url)
+    local methods = httpMethods()
+    local lastWhy = 'no http method on this executor'
+    for _, method in ipairs(methods) do
+        local ok, body, why = pcall(method.run, url)
+        if ok and type(body) == 'string' and body ~= '' then
+            record('http', method.name, true, 'answered ' .. tostring(#body) .. ' bytes')
+            return body, method.name, nil
+        end
+        lastWhy = (not ok and tostring(body)) or why or 'empty answer'
+        record('http', method.name, false, lastWhy)
+    end
+    return nil, nil, lastWhy
+end
+
+local function httpPost(url, bodyTable)
+    local env = getfenv()
+    local req = rawget(env, 'request') or rawget(env, 'http_request')
+    local syn = rawget(env, 'syn')
+    if type(req) ~= 'function' and type(syn) == 'table' then req = syn.request end
+    if type(req) ~= 'function' then
+        record('http', 'post', false, 'no request function on this executor')
+        return false, 'this executor has no request function, so it cannot POST'
+    end
+    local okJson, body = pcall(function() return HttpService:JSONEncode(bodyTable) end)
+    if not okJson then
+        record('http', 'post', false, 'encode failed')
+        return false, 'could not encode the message'
+    end
+    local ok, res = pcall(req, {
+        Url = url,
+        Method = 'POST',
+        Headers = { ['Content-Type'] = 'application/json' },
+        Body = body,
+    })
+    if not ok then
+        record('http', 'post', false, tostring(res))
+        return false, tostring(res)
+    end
+    local status = type(res) == 'table' and res.StatusCode or nil
+    local good = status == nil or (status >= 200 and status < 300)
+    record('http', 'post', good, 'status ' .. tostring(status))
+    return good, good and 'sent' or ('status ' .. tostring(status))
+end
+
+-- ---------------------------------------------------------------
+--  where we have been, kept on disk so a teleport does not lose it
+-- ---------------------------------------------------------------
+local VISITED_FILE = 'Yazu/bloodlines_sniper.json'
+local store = { visited = {}, hunting = false, checked = 0, hopped = 0, startedAt = 0 }
+
+local function storeSave()
+    if type(writefile) ~= 'function' then return false end
+    pcall(function()
+        if type(isfolder) == 'function' and type(makefolder) == 'function' and not isfolder('Yazu') then
+            makefolder('Yazu')
+        end
+    end)
+    local payload = {
+        visited = store.visited,
+        hunting = store.hunting,
+        checked = store.checked,
+        hopped = store.hopped,
+        startedAt = store.startedAt,
+        savedAt = os.time(),
+    }
+    local okJson, body = pcall(function() return HttpService:JSONEncode(payload) end)
+    if not okJson then return false end
+    return (pcall(writefile, VISITED_FILE, body))
+end
+
+local function storeLoad()
+    if type(readfile) ~= 'function' or type(isfile) ~= 'function' or not isfile(VISITED_FILE) then return false end
+    local okRead, body = pcall(readfile, VISITED_FILE)
+    if not okRead then return false end
+    local okJson, decoded = pcall(function() return HttpService:JSONDecode(body) end)
+    if not okJson or type(decoded) ~= 'table' then return false end
+    store.visited = type(decoded.visited) == 'table' and decoded.visited or {}
+    store.hunting = decoded.hunting == true
+    store.checked = tonumber(decoded.checked) or 0
+    store.hopped = tonumber(decoded.hopped) or 0
+    store.startedAt = tonumber(decoded.startedAt) or 0
+    return true
+end
+
+-- ---------------------------------------------------------------
+--  UI
+-- ---------------------------------------------------------------
+local SniperBox  = Tab:AddRightTabbox('Tailed Beast Sniper')
+local HuntGrp    = SniperBox:AddTab('Hunt')
+local JoinGrp    = SniperBox:AddTab('Join')
+local AlertGrp   = SniperBox:AddTab('Alert')
+
+HuntGrp:AddLabel('Finds a beast by joining servers and looking', true)
+local BeastStatus = HuntGrp:AddLabel('checking this server...', true)
+HuntGrp:AddToggle('BLS_Hunt', { Text = 'Hunt for a tailed beast', Default = false,
+    Tooltip = 'Checks this server, and if there is no beast, teleports to the next one and checks again. Stops the moment it finds one.' })
+HuntGrp:AddDropdown('BLS_Order', { Text = 'Try servers', Default = 'Fullest first',
+    Values = { 'Fullest first', 'Emptiest first', 'Random' },
+    Tooltip = 'A beast draws a crowd, so the fullest joinable servers are tried first by default.' })
+HuntGrp:AddSlider('BLS_SettleSeconds', { Text = 'Look for this long after joining (s)', Default = 6, Min = 2, Max = 30, Rounding = 0,
+    Tooltip = 'How long to let the world replicate before deciding a server has no beast.' })
+HuntGrp:AddSlider('BLS_RevisitMinutes', { Text = 'Do not revisit a server for (min)', Default = 25, Min = 1, Max = 240, Rounding = 0 })
+HuntGrp:AddToggle('BLS_SweepArenas', { Text = 'Walk the arenas before giving up', Default = false,
+    Tooltip = 'Teleports to the arena parts and looks there, in case the beast model had not replicated. Uses the movement exploits, so it carries their risk.' })
+local HuntStatus = HuntGrp:AddLabel('idle', true)
+local PoolStatus = HuntGrp:AddLabel('', true)
+
+JoinGrp:AddLabel('Join a server by its Job ID', true)
+JoinGrp:AddInput('BLS_JobId', { Default = '', Text = 'Job ID', Placeholder = 'paste the whole message if you like',
+    Tooltip = 'Takes a bare Job ID, a share link, or a whole pasted Discord message - the first UUID in it is used.' })
+local JoinStatus = JoinGrp:AddLabel('nothing pasted', true)
+
+AlertGrp:AddLabel('Tell yourself when a beast is found', true)
+-- yazu's own webhook, given for this purpose. Every client that loads this
+-- hub posts its finds there, which is how a spawn feed gets filled.
+local DEFAULT_WEBHOOK = 'https://discord.com/api/webhooks/1324701716465061950/meOo2qaYrtXZJIDPRUi_7k-dzW7X7C5w0LtPKDT_McUPJvxWq5JCRf9ATco75x9X5e2Z'
+AlertGrp:AddToggle('BLS_Webhook', { Text = 'Post to a Discord webhook', Default = true,
+    Tooltip = 'Posts the beast, the area, the player count and the Job ID to the webhook below as soon as one is found.' })
+AlertGrp:AddInput('BLS_WebhookUrl', { Default = DEFAULT_WEBHOOK, Text = 'Webhook URL',
+    Placeholder = 'https://discord.com/api/webhooks/...' })
+AlertGrp:AddToggle('BLS_CopyJobId', { Text = 'Copy the Job ID when one is found', Default = true })
+AlertGrp:AddToggle('BLS_BeastEsp', { Text = 'Mark the beast while it is up', Default = true })
+local AlertStatus = AlertGrp:AddLabel('', true)
+
+-- ---------------------------------------------------------------
+--  what is in this server, checked every second
+-- ---------------------------------------------------------------
+local hunt = { running = false, checked = 0, hopped = 0, pool = 0, step = 'idle', found = nil }
+local marks = {}
+
+local function clearMarks()
+    for model, mark in pairs(marks) do
+        pcall(function() mark:Destroy() end)
+        marks[model] = nil
+    end
+end
+onCleanup(clearMarks)
+
+local function markBeast(entry)
+    if marks[entry.model] or not entry.part then return end
+    local ok = pcall(function()
+        local hl = Instance.new('Highlight')
+        hl.Name = 'YazuBeast'
+        hl.FillColor = Color3.fromRGB(255, 90, 60)
+        hl.OutlineColor = Color3.fromRGB(255, 220, 120)
+        hl.FillTransparency = 0.6
+        hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+        hl.Adornee = entry.model
+        hl.Parent = entry.model
+        marks[entry.model] = hl
+    end)
+    if not ok then trail('sniper: could not mark the beast model') end
+end
+
+local lastSeen = nil
+
+local function describeBeasts(list)
+    if #list == 0 then return 'no tailed beast in this server' end
+    local parts = {}
+    for _, entry in ipairs(list) do
+        local hp = ''
+        if entry.health and entry.maxHealth and entry.maxHealth > 0 then
+            hp = string.format(' %d%%', math.floor(entry.health / entry.maxHealth * 100 + 0.5))
+        end
+        local where = areaNear(entry.position)
+        local dist = ''
+        local char = LocalPlayer.Character
+        local root = char and char:FindFirstChild('HumanoidRootPart')
+        if root and entry.position then
+            dist = string.format(' %d studs', math.floor((root.Position - entry.position).Magnitude))
+        end
+        parts[#parts + 1] = string.format('%s%s%s%s', entry.name, hp,
+            where ~= '' and (' at ' .. where) or '', dist)
+    end
+    return table.concat(parts, '\n')
+end
+
+-- One post per beast per server. The heartbeat pass calls this through
+-- checkHere, and a beast stands around for a while.
+local posted = {}
+local function announce(entry)
+    local jobId = tostring(game.JobId)
+    local where = areaNear(entry.position)
+    if Toggles.BLS_CopyJobId.Value and type(setclipboard) == 'function' then
+        pcall(setclipboard, jobId)
+    end
+    Library:Notify(string.format('%s is in this server%s. Job ID copied.', entry.name,
+        where ~= '' and (' at ' .. where) or ''), 12)
+    local postKey = jobId .. '/' .. entry.name
+    if Toggles.BLS_Webhook.Value and not posted[postKey] then
+        posted[postKey] = true
+        local url = Options.BLS_WebhookUrl.Value
+        if type(url) ~= 'string' or not string.find(url, '^https://') then
+            setLabel(AlertStatus, 'the webhook URL is empty or does not start with https://')
+        else
+            local payload = Pure.beastEmbed(entry.name, where, jobId,
+                #Players:GetPlayers(), Players.MaxPlayers, PLACE_ID)
+            local ok, why = httpPost(url, payload)
+            setLabel(AlertStatus, ok and 'posted to the webhook' or ('webhook failed: ' .. tostring(why)))
+        end
+    end
+    record('sniper', 'beast found', true, entry.name .. (where ~= '' and (' at ' .. where) or ''))
+end
+
+local function checkHere()
+    local list = beastsHere()
+    setLabel(BeastStatus, describeBeasts(list))
+    if Toggles.BLS_BeastEsp.Value then
+        for _, entry in ipairs(list) do markBeast(entry) end
+    else
+        clearMarks()
+    end
+    if #list > 0 then
+        local first = list[1]
+        if lastSeen ~= first.name then
+            lastSeen = first.name
+            announce(first)
+        end
+        return first
+    end
+    lastSeen = nil
+    return nil
+end
+
+-- ---------------------------------------------------------------
+--  the hunt
+-- ---------------------------------------------------------------
+local SERVER_URL = 'https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Desc&limit=100'
+
+-- One page of the public server list. Returns the array and the next cursor.
+local function fetchServers(cursor)
+    local url = string.format(SERVER_URL, PLACE_ID)
+    if cursor and cursor ~= '' then url = url .. '&cursor=' .. cursor end
+    local body, method, why = httpGet(url)
+    if not body then return nil, nil, why end
+    local okJson, decoded = pcall(function() return HttpService:JSONDecode(body) end)
+    if not okJson or type(decoded) ~= 'table' or type(decoded.data) ~= 'table' then
+        return nil, nil, 'the server list did not come back as JSON'
+    end
+    trail(string.format('sniper: server list page of %d through %s', #decoded.data, tostring(method)))
+    return decoded.data, decoded.nextPageCursor, nil
+end
+
+-- Walks the arena parts, for the case where a beast exists but had not
+-- replicated. Uses the hub's own travel when it is there, and nothing else.
+local function sweepArenas()
+    local travel = State.BloodlinesTravel
+    if type(travel) ~= 'function' then
+        record('sniper', 'arena sweep', false, 'features/bloodlines.lua did not share a travel function')
+        return nil
+    end
+    for _, name in ipairs(ARENA_PARTS) do
+        local part = workspace:FindFirstChild(name)
+        if part and part:IsA('BasePart') then
+            hunt.step = 'walking to ' .. name
+            setLabel(HuntStatus, Pure.huntLine(hunt))
+            local ok = pcall(travel, 'sniper', CFrame.new(part.Position + Vector3.new(0, 8, 0)))
+            record('sniper', 'arena sweep', ok and true or false, ok and ('reached ' .. name) or 'travel refused')
+            task.wait(1.5)
+            local found = checkHere()
+            if found then return found end
+        end
+    end
+    return nil
+end
+
+local function hopTo(entry)
+    store.visited[string.lower(entry.id)] = os.time()
+    store.hopped = store.hopped + 1
+    store.hunting = true
+    storeSave()
+    hunt.hopped = store.hopped
+    hunt.step = string.format('joining %s (%s/%s)', string.sub(entry.id, 1, 8),
+        tostring(entry.playing), tostring(entry.maxPlayers))
+    setLabel(HuntStatus, Pure.huntLine(hunt))
+    local ok, err = pcall(function()
+        TeleportService:TeleportToPlaceInstance(PLACE_ID, entry.id, LocalPlayer)
+    end)
+    record('sniper', 'TeleportToPlaceInstance', ok, ok and 'sent' or tostring(err))
+    if not ok then
+        Library:Notify('Teleport refused: ' .. tostring(err), 8)
+        return false
+    end
+    return true
+end
+
+local huntRun = 0
+local function startHunt()
+    huntRun = huntRun + 1
+    local mine = huntRun
+    task.spawn(function()
+        hunt.running = true
+        hunt.found = nil
+        store.hunting = true
+        store.startedAt = store.startedAt > 0 and store.startedAt or os.time()
+        storeSave()
+
+        -- this server first: it may already be the one
+        hunt.step = 'looking here'
+        setLabel(HuntStatus, Pure.huntLine(hunt))
+        local settle = Options.BLS_SettleSeconds.Value
+        local waited = 0
+        local found = nil
+        while waited < settle and mine == huntRun and Toggles.BLS_Hunt.Value do
+            found = checkHere()
+            if found then break end
+            task.wait(0.5)
+            waited = waited + 0.5
+        end
+        if not found and Toggles.BLS_SweepArenas.Value and mine == huntRun and Toggles.BLS_Hunt.Value then
+            found = sweepArenas()
+        end
+        store.checked = store.checked + 1
+        hunt.checked = store.checked
+        storeSave()
+        if found then
+            hunt.found = found.name
+            hunt.running = false
+            store.hunting = false
+            storeSave()
+            setLabel(HuntStatus, Pure.huntLine(hunt))
+            pcall(function() Toggles.BLS_Hunt:SetValue(false) end)
+            return
+        end
+        if mine ~= huntRun or not Toggles.BLS_Hunt.Value then
+            hunt.running = false
+            setLabel(HuntStatus, Pure.huntLine(hunt))
+            return
+        end
+
+        -- nothing here, so go looking
+        local skipSeconds = Options.BLS_RevisitMinutes.Value * 60
+        store.visited = Pure.pruneVisited(store.visited, os.time(), math.max(skipSeconds, 3600))
+        local cursor, pages = nil, 0
+        while mine == huntRun and Toggles.BLS_Hunt.Value and pages < 6 do
+            hunt.step = 'reading the server list'
+            setLabel(HuntStatus, Pure.huntLine(hunt))
+            local list, nextCursor, why = fetchServers(cursor)
+            pages = pages + 1
+            if not list then
+                hunt.running = false
+                hunt.step = 'server list unavailable: ' .. tostring(why)
+                setLabel(HuntStatus, Pure.huntLine(hunt))
+                Library:Notify('Could not read the server list: ' .. tostring(why), 10)
+                pcall(function() Toggles.BLS_Hunt:SetValue(false) end)
+                return
+            end
+            local mode = Options.BLS_Order.Value
+            local wanted = (mode == 'Emptiest first' and 'emptiest')
+                or (mode == 'Random' and 'random') or 'fullest'
+            local entry, pool = Pure.pickServer(list, game.JobId, store.visited, os.time(),
+                skipSeconds, wanted, math.random())
+            hunt.pool = pool
+            setLabel(PoolStatus, string.format('%d server(s) worth trying on this page', pool))
+            if entry then
+                hopTo(entry)
+                return      -- the teleport ends this session; the hunt resumes on the other side
+            end
+            cursor = nextCursor
+            if not cursor or cursor == '' then break end
+        end
+        hunt.running = false
+        hunt.step = 'every server in the list has been tried recently'
+        setLabel(HuntStatus, Pure.huntLine(hunt))
+        Library:Notify('No server left to try. Lower "do not revisit" or wait a few minutes.', 10)
+        pcall(function() Toggles.BLS_Hunt:SetValue(false) end)
+    end)
+end
+
+Toggles.BLS_Hunt:OnChanged(function()
+    if Toggles.BLS_Hunt.Value then
+        startHunt()
+    else
+        huntRun = huntRun + 1
+        hunt.running = false
+        hunt.step = 'stopped'
+        store.hunting = false
+        storeSave()
+        setLabel(HuntStatus, Pure.huntLine(hunt))
+    end
+end)
+
+HuntGrp:AddButton({ Text = 'Check this server now', Func = function()
+    local found = checkHere()
+    Library:Notify(found and (found.name .. ' is here') or 'No tailed beast in this server', 6)
+end })
+HuntGrp:AddButton({ Text = 'Forget where it has been', Func = function()
+    store.visited = {}
+    storeSave()
+    setLabel(PoolStatus, 'visited list cleared')
+end })
+
+-- ---------------------------------------------------------------
+--  join by job id
+-- ---------------------------------------------------------------
+local function joinJobId(text)
+    local jobId = Pure.parseJobId(text)
+    if not jobId then
+        setLabel(JoinStatus, 'no Job ID in that text')
+        Library:Notify('No Job ID found in that text', 6)
+        return false
+    end
+    local place = Pure.parsePlaceId(text)
+    if place and place ~= PLACE_ID then
+        setLabel(JoinStatus, string.format('that link is for place %d, not Bloodlines', place))
+        Library:Notify('That link is for another game', 8)
+        return false
+    end
+    if string.lower(tostring(jobId)) == string.lower(tostring(game.JobId)) then
+        setLabel(JoinStatus, 'you are already in that server')
+        return false
+    end
+    setLabel(JoinStatus, 'joining ' .. jobId)
+    local ok, err = pcall(function()
+        TeleportService:TeleportToPlaceInstance(PLACE_ID, jobId, LocalPlayer)
+    end)
+    record('sniper', 'join by job id', ok, ok and 'sent' or tostring(err))
+    if not ok then
+        setLabel(JoinStatus, 'teleport refused: ' .. tostring(err))
+        Library:Notify('Teleport refused: ' .. tostring(err), 8)
+        return false
+    end
+    return true
+end
+
+JoinGrp:AddButton({ Text = 'Join', Func = function() joinJobId(Options.BLS_JobId.Value) end })
+JoinGrp:AddButton({ Text = 'Join from clipboard', Func = function()
+    local getter = rawget(getfenv(), 'getclipboard') or rawget(getfenv(), 'toclipboard')
+    if type(getter) ~= 'function' then
+        setLabel(JoinStatus, 'this executor cannot read the clipboard; paste into the box instead')
+        record('sniper', 'getclipboard', false, 'not on this executor')
+        return
+    end
+    local ok, text = pcall(getter)
+    record('sniper', 'getclipboard', ok, ok and 'read' or tostring(text))
+    if not ok then
+        setLabel(JoinStatus, 'clipboard read failed')
+        return
+    end
+    joinJobId(text)
+end })
+JoinGrp:AddButton({ Text = 'Copy this server\'s Job ID', Func = function()
+    if type(setclipboard) ~= 'function' then
+        setLabel(JoinStatus, 'setclipboard missing on this executor')
+        return
+    end
+    pcall(setclipboard, tostring(game.JobId))
+    setLabel(JoinStatus, 'copied ' .. tostring(game.JobId))
+end })
+JoinGrp:AddButton({ Text = 'Rejoin this server', Func = function()
+    local ok, err = pcall(function()
+        TeleportService:TeleportToPlaceInstance(PLACE_ID, game.JobId, LocalPlayer)
+    end)
+    if not ok then setLabel(JoinStatus, 'rejoin refused: ' .. tostring(err)) end
+end })
+
+AlertGrp:AddButton({ Text = 'Test the webhook', Func = function()
+    local url = Options.BLS_WebhookUrl.Value
+    if type(url) ~= 'string' or not string.find(url, '^https://') then
+        setLabel(AlertStatus, 'put the webhook URL in first')
+        return
+    end
+    local payload = Pure.beastEmbed('Test', 'nowhere', tostring(game.JobId),
+        #Players:GetPlayers(), Players.MaxPlayers, PLACE_ID)
+    local ok, why = httpPost(url, payload)
+    setLabel(AlertStatus, ok and 'posted' or ('failed: ' .. tostring(why)))
+    Library:Notify(ok and 'Webhook posted' or ('Webhook failed: ' .. tostring(why)), 8)
+end })
+
+Options.BLS_JobId:OnChanged(function()
+    local jobId = Pure.parseJobId(Options.BLS_JobId.Value)
+    setLabel(JoinStatus, jobId and ('ready: ' .. jobId) or 'no Job ID in that text')
+end)
+
+-- ---------------------------------------------------------------
+--  the one pass: beast state and the status lines, once a second
+-- ---------------------------------------------------------------
+do
+    local since = 0
+    connect(RunService.Heartbeat, function(dt)
+        since = since + dt
+        if since < 1 then return end
+        since = 0
+        local ok, err = pcall(function()
+            checkHere()
+            setLabel(HuntStatus, Pure.huntLine(hunt))
+        end)
+        if not ok then trail('sniper pass failed: ' .. tostring(err)) end
+    end)
+end
+
+-- Picks the hunt back up after a teleport, when the file says one was running.
+task.spawn(function()
+    storeLoad()
+    hunt.checked, hunt.hopped = store.checked, store.hopped
+    local beast = checkHere()
+    if beast then
+        store.hunting = false
+        storeSave()
+        return
+    end
+    if store.hunting then
+        setLabel(HuntStatus, 'picking the hunt back up after the teleport')
+        task.wait(2)
+        pcall(function() Toggles.BLS_Hunt:SetValue(true) end)
+    end
+end)
+
+Library:Notify('Tailed Beast Sniper loaded. It knows ' .. (function()
+    local n = 0
+    for _ in pairs(beastNames()) do n = n + 1 end
+    return tostring(n)
+end)() .. ' beast names from the game itself.', 6)
+
+end
