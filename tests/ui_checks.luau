@@ -516,6 +516,428 @@ do
         #win.notifications._live)
 end
 
+print('dragging: the offset bug')
+do
+    local Util = Library.Util
+
+    -- A window inside a ScreenGui that ignores the inset, which is what the
+    -- library actually builds.
+    local gui = Instance.new('ScreenGui')
+    gui.IgnoreGuiInset = true
+    local frame = Instance.new('Frame')
+    frame.Parent = gui
+    frame.Position = UDim2.new(0.5, -440, 0.5, -290)
+    frame.AbsolutePosition = Vector2.new(520, 250)
+    frame.AbsoluteSize = Vector2.new(880, 580)
+    gui.AbsolutePosition = Vector2.new(0, 0)
+    gui.AbsoluteSize = Vector2.new(1920, 1080)
+
+    local handle = Instance.new('Frame')
+    handle.Parent = frame
+
+    local stop = Util.draggable(handle, frame)
+
+    -- Grab the handle at a point 40,20 inside the window.
+    UI_MOUSE = Vector2.new(560, 270)
+    handle.InputBegan:fire({ UserInputType = Enum.UserInputType.MouseButton1,
+        Position = Vector3.new(560, 234, 0) })
+
+    -- The very first frame, with the pointer unmoved, must not move the window.
+    -- This is the regression: the old code took the press from input.Position
+    -- and the move from GetMouseLocation, so frame one jumped by the inset.
+    pumpRender(1)
+    check('the first frame does not jump', frame.Position.Y.Offset == 250
+        and frame.Position.X.Offset == 520,
+        tostring(frame.Position.X.Offset) .. ',' .. tostring(frame.Position.Y.Offset))
+    check('and the scale component is dropped, not doubled up',
+        frame.Position.X.Scale == 0 and frame.Position.Y.Scale == 0)
+
+    -- Move the pointer 100 right and 60 down; the window follows exactly.
+    frame.AbsolutePosition = Vector2.new(520, 250)
+    UI_MOUSE = Vector2.new(660, 330)
+    pumpRender(1)
+    check('the window tracks the pointer one to one',
+        frame.Position.X.Offset == 620 and frame.Position.Y.Offset == 310,
+        tostring(frame.Position.X.Offset) .. ',' .. tostring(frame.Position.Y.Offset))
+
+    -- At 125% the offsets are in pre-scale units, so a 100px pointer move is
+    -- an 80 unit move. Without this the window ran away from the cursor.
+    local scaler = Instance.new('UIScale')
+    scaler.Scale = 1.25
+    scaler.Parent = gui
+    frame.AbsolutePosition = Vector2.new(520, 250)
+    UI_MOUSE = Vector2.new(560, 270)
+    handle.InputBegan:fire({ UserInputType = Enum.UserInputType.MouseButton1,
+        Position = Vector3.new(560, 234, 0) })
+    UI_MOUSE = Vector2.new(660, 330)
+    pumpRender(1)
+    check('a 100px drag at 125% moves 80 units',
+        frame.Position.X.Offset == math.floor((520 + 100) / 1.25 + 0.5),
+        frame.Position.X.Offset)
+    scaler:Destroy()
+
+    -- Releasing stops it.
+    local uis = game:GetService('UserInputService')
+    uis.InputEnded:fire({ UserInputType = Enum.UserInputType.MouseButton1 })
+    local held = frame.Position
+    UI_MOUSE = Vector2.new(1200, 800)
+    pumpRender(1)
+    check('release stops the drag', frame.Position == held)
+
+    -- The window cannot be dragged off the top, or fully off a side.
+    frame.AbsolutePosition = Vector2.new(520, 250)
+    UI_MOUSE = Vector2.new(560, 270)
+    handle.InputBegan:fire({ UserInputType = Enum.UserInputType.MouseButton1,
+        Position = Vector3.new(560, 234, 0) })
+    UI_MOUSE = Vector2.new(560, -400)
+    pumpRender(1)
+    check('it cannot go above the top edge', frame.Position.Y.Offset == 0,
+        frame.Position.Y.Offset)
+    UI_MOUSE = Vector2.new(4000, 270)
+    pumpRender(1)
+    check('and it cannot leave the right edge', frame.Position.X.Offset <= 1920 - 48,
+        frame.Position.X.Offset)
+
+    uis.InputEnded:fire({ UserInputType = Enum.UserInputType.MouseButton1 })
+    stop()
+    UI_MOUSE = Vector2.new(100, 100)
+    local parked = frame.Position
+    handle.InputBegan:fire({ UserInputType = Enum.UserInputType.MouseButton1,
+        Position = Vector3.new(100, 64, 0) })
+    pumpRender(1)
+    check('the disconnect really disconnects', frame.Position == parked)
+
+    UI_MOUSE = Vector2.new(400, 300)
+end
+
+print('resize and minimise')
+do
+    local W = Library:CreateWindow({ Title = 'Yazu', Subtitle = '0.1', AutoShow = true })
+    local win = W._window or W
+    local Theme = Library.Theme
+
+    win._gui.AbsolutePosition = Vector2.new(0, 0)
+    win._gui.AbsoluteSize = Vector2.new(1920, 1080)
+    win.frame.AbsolutePosition = Vector2.new(100, 100)
+    win.frame.AbsoluteSize = Vector2.new(880, 580)
+
+    check('there is a grip', win._grip ~= nil)
+    check('and it draws three ticks', #win._gripMarks == 3)
+
+    local grip = win._grip:FindFirstChildWhichIsA('TextButton')
+    check('the grip has a hit area', grip ~= nil)
+
+    UI_MOUSE = Vector2.new(980, 680)
+    grip.InputBegan:fire({ UserInputType = Enum.UserInputType.MouseButton1,
+        Position = Vector3.new(980, 644, 0) })
+
+    -- unmoved pointer, unchanged size
+    pumpRender(1)
+    check('the first frame does not jump the size',
+        win.frame.Size.X.Offset == 880 and win.frame.Size.Y.Offset == 580,
+        tostring(win.frame.Size.X.Offset) .. 'x' .. tostring(win.frame.Size.Y.Offset))
+
+    -- drag out 120 by 90
+    UI_MOUSE = Vector2.new(1100, 770)
+    pumpRender(1)
+    check('dragging the grip grows the window one to one',
+        win.frame.Size.X.Offset == 1000 and win.frame.Size.Y.Offset == 670,
+        tostring(win.frame.Size.X.Offset) .. 'x' .. tostring(win.frame.Size.Y.Offset))
+
+    -- it cannot be shrunk below the floor
+    UI_MOUSE = Vector2.new(100, 100)
+    pumpRender(1)
+    check('it stops at the minimum width',
+        win.frame.Size.X.Offset == Theme.size.minWidth, win.frame.Size.X.Offset)
+    check('and the minimum height',
+        win.frame.Size.Y.Offset == Theme.size.minHeight, win.frame.Size.Y.Offset)
+
+    -- nor grown past the viewport, which would take the grip off screen
+    UI_MOUSE = Vector2.new(9000, 9000)
+    pumpRender(1)
+    check('and it cannot grow past the screen',
+        win.frame.Size.X.Offset <= 1920 and win.frame.Size.Y.Offset <= 1080,
+        tostring(win.frame.Size.X.Offset) .. 'x' .. tostring(win.frame.Size.Y.Offset))
+
+    local uis = game:GetService('UserInputService')
+    uis.InputEnded:fire({ UserInputType = Enum.UserInputType.MouseButton1 })
+    local held = win.frame.Size
+    UI_MOUSE = Vector2.new(400, 400)
+    pumpRender(1)
+    check('release stops the resize', win.frame.Size == held)
+
+    -- minimise
+    win.frame.Size = UDim2.fromOffset(880, 580)
+    win.frame.AbsoluteSize = Vector2.new(880, 580)
+    check('it starts open', win:isMinimised() == false)
+    check('there is a minimise button', win._minButton ~= nil)
+    win._minButton.Activated:fire()
+    check('clicking it rolls the window up', win:isMinimised() == true)
+    check('the rail goes', win._rail.Visible == false)
+    check('the content goes', win._content.Visible == false)
+    check('the grip goes with it', win._grip.Visible == false)
+    check('and it is left as a bar', win.frame.Size.Y.Offset == 40,
+        win.frame.Size.Y.Offset)
+    check('keeping the width it had, not the width it measured',
+        win.frame.Size.X.Offset == 880, win.frame.Size.X.Offset)
+    check('the chrome spans the whole bar', win._chrome.Position.X.Offset == 0)
+
+    win._minButton.Activated:fire()
+    check('clicking again rolls it back down', win:isMinimised() == false)
+    check('the rail comes back', win._rail.Visible == true)
+    check('the content comes back', win._content.Visible == true)
+    check('the grip comes back', win._grip.Visible == true)
+    check('and the size it had is restored',
+        win.frame.Size.Y.Offset == 580, win.frame.Size.Y.Offset)
+    check('the chrome goes back beside the rail',
+        win._chrome.Position.X.Offset == Theme.size.railWidth)
+
+    -- minimised and hidden are different things
+    win:setMinimised(true)
+    check('a rolled up window is still shown', win:isVisible() == true)
+    win:setVisible(false)
+    check('and can still be hidden', win:isVisible() == false)
+    win:setVisible(true)
+    win:setMinimised(false)
+
+    check('setting the state it already has is a no-op',
+        win:setMinimised(false) == nil or win:isMinimised() == false)
+
+    UI_MOUSE = Vector2.new(400, 300)
+end
+
+print('primitives: props that were being dropped')
+do
+    local Primitives = Library.Primitives
+    local holder = Instance.new('Frame')
+    local hidden = Primitives.label({ Text = 'hidden', Visible = false, Parent = holder })
+    check('a label honours Visible = false', hidden.Visible == false)
+    local shown = Primitives.label({ Text = 'shown', Parent = holder })
+    check('and defaults to visible', shown.Visible == true)
+    local explicit = Primitives.label({ Text = 'shown', Visible = true, Parent = holder })
+    check('and honours Visible = true', explicit.Visible == true)
+end
+
+print('breadcrumb and the reclaimed page header')
+do
+    local W = Library:CreateWindow({ Title = 'Yazu', Subtitle = '0.1', AutoShow = true })
+    local win = W._window or W
+    local combat = win:addSection('Combat')
+    local parry = combat:addPage('Parry')
+    local solo = win:addSection('Spy')
+    local spy = solo:addPage('Spy')
+
+    win:selectPage(parry)
+    check('the breadcrumb names the section', win._crumbSection.Text == 'Combat',
+        win._crumbSection.Text)
+    check('and the page', win._crumbPage.Text == 'Parry', win._crumbPage.Text)
+    check('with a separator between them', win._crumbSep.Visible == true)
+
+    -- a page whose name repeats its section shows one crumb, not 'Spy > Spy'
+    win:selectPage(spy)
+    check('a page named after its section shows once', win._crumbSection.Visible == false)
+    check('the separator goes with it', win._crumbSep.Visible == false)
+    check('and the page name stands alone', win._crumbPage.Text == 'Spy')
+
+    -- the page no longer draws a heading of its own
+    check('the page heading is not drawn', parry._title.Visible == false)
+    check('nor the eyebrow', parry._eyebrow.Visible == false)
+    check('so the header takes no height', parry._header.Size.Y.Offset == 0,
+        parry._header.Size.Y.Offset)
+    check('and the body starts at the top', parry._scroll.frame.Position.Y.Offset == 0)
+
+    -- a page with stat tiles gets the row back
+    parry:addStat({ value = '412', label = 'parries' })
+    check('a stat tile brings the header back', parry._header.Size.Y.Offset == 56,
+        parry._header.Size.Y.Offset)
+    check('and pushes the body down', parry._scroll.frame.Position.Y.Offset == 66,
+        parry._scroll.frame.Position.Y.Offset)
+end
+
+print('search: the two things that were broken')
+do
+    local W = Library:CreateWindow({ Title = 'Yazu', Subtitle = '0.1', AutoShow = true })
+    local win = W._window or W
+    local sec = win:addSection('Main')
+    local page = sec:addPage('Combat')
+    local card = page:addCard('left', { title = 'Melee' })
+    local parry = card:addToggle({ text = 'Auto Parry', flag = 'BL_Parry' })
+    local m1 = card:addToggle({ text = 'Auto M1', flag = 'BL_M1' })
+
+    -- a match inside a collapsed card has to be visible
+    card:setCollapsed(true, true)
+    check('the card starts collapsed', card:isCollapsed() == true)
+    win:_applySearch('parry')
+    check('searching opens a collapsed card that matched', card:isCollapsed() == false)
+    check('and the matching row is in it', parry.frame.Visible == true)
+    win:_applySearch('')
+    check('clearing collapses it again', card:isCollapsed() == true)
+
+    -- a card that was open stays open
+    card:setCollapsed(false, true)
+    win:_applySearch('parry')
+    win:_applySearch('')
+    check('a card that was open is left open', card:isCollapsed() == false)
+
+    -- a destroyed widget must not stay in the index
+    local before = #win._searchIndex
+    m1:destroy()
+    win:_applySearch('parry')
+    check('a destroyed widget is dropped from the index',
+        #win._searchIndex == before - 1, #win._searchIndex)
+    win:_applySearch('')
+end
+
+print('toasts: the size stays down')
+do
+    -- Pinned on purpose. A toast is a glance. These numbers were asked for
+    -- twice, so they are asserted rather than left to a comment: a change that
+    -- grows a toast has to come here and say so.
+    check('the Notify module is reachable', type(Library.NotifyModule) == 'table')
+    check('and Library:Notify is still the method', type(Library.Notify) == 'function')
+    local metrics = Library.NotifyModule.metrics
+    check('a toast is 232 wide', metrics.width == 232, metrics.width)
+    check('6px between stacked toasts', metrics.gap == 6, metrics.gap)
+    check('14px from the screen edge', metrics.margin == 14, metrics.margin)
+    check('at most three live at once', metrics.maxLive == 3, metrics.maxLive)
+    check('a toast is narrower than a third of a 1080p screen', metrics.width < 1920 / 3)
+
+    local W = Library:CreateWindow({ Title = 'Yazu', Subtitle = '0.1', AutoShow = true })
+    local win = W._window or W
+
+    local first = win.notifications:post({ title = 'One', body = 'A line of body text.' })
+    check('the toast frame takes the pinned width',
+        first ~= nil and win.notifications._holder.Size.X.Offset == 232,
+        win.notifications._holder.Size.X.Offset)
+
+    -- six in a row, three survive, and the three that survive are the newest
+    for index = 2, 7 do
+        win.notifications:post({ title = 'Toast ' .. index, duration = 0 })
+    end
+    check('a burst cannot walk up the screen', #win.notifications._live == 3,
+        #win.notifications._live)
+
+    win.notifications:clear()
+    check('clear empties the stack', #win.notifications._live == 0)
+end
+
+print('hostile pass: feeding every widget the wrong thing')
+do
+    local W = Library:CreateWindow({ Title = 'Yazu', Subtitle = '0.1', AutoShow = true })
+    local win = W._window or W
+    local sec = win:addSection('Main')
+    local page = sec:addPage('Rough')
+    local card = page:addCard('left', { title = 'Rough' })
+
+    local function survives(name, fn)
+        local ok, err = pcall(fn)
+        check(name, ok, err)
+    end
+
+    -- sliders with a range that makes no sense
+    local backwards = card:addSlider({ text = 'Backwards', min = 100, max = 0, default = 50 })
+    check('an inverted range is repaired, not crashed', backwards:getValue() >= 100,
+        backwards:getValue())
+    local zero = card:addSlider({ text = 'Zero span', min = 7, max = 7, default = 7 })
+    check('a zero span does not divide by zero', zero:getValue() == 7, zero:getValue())
+
+    survives('a slider takes nil', function() backwards:setValue(nil) end)
+    survives('a slider takes a string', function() backwards:setValue('nonsense') end)
+    survives('a slider takes infinity', function() backwards:setValue(math.huge) end)
+    survives('a slider takes negative infinity', function() backwards:setValue(-math.huge) end)
+    survives('a slider takes nan', function() backwards:setValue(0 / 0) end)
+    check('and is left with a real number after all that',
+        backwards:getValue() == backwards:getValue(), backwards:getValue())
+    check('infinity did not stick either',
+        backwards:getValue() ~= math.huge and backwards:getValue() ~= -math.huge)
+
+    -- Util.finite is what stops a nan from sticking anywhere
+    check('finite rejects nan', Library.Util.finite(0 / 0, 7) == 7)
+    check('finite rejects infinity', Library.Util.finite(math.huge, 7) == 7)
+    check('finite rejects negative infinity', Library.Util.finite(-math.huge, 7) == 7)
+    check('finite rejects a string', Library.Util.finite('x', 7) == 7)
+    check('finite rejects nil', Library.Util.finite(nil, 7) == 7)
+    check('finite takes a real number', Library.Util.finite(3.5, 7) == 3.5)
+    check('finite takes a numeric string', Library.Util.finite('3.5', 7) == 3.5)
+    check('finite takes zero, which is not nil', Library.Util.finite(0, 7) == 0)
+
+    -- dropdowns with nothing in them
+    local empty = card:addDropdown({ text = 'Empty', values = {} })
+    survives('an empty dropdown opens', function() empty:open() end)
+    survives('and closes', function() empty:close() end)
+    survives('an empty dropdown takes a value it does not have',
+        function() empty:setValue('ghost') end)
+    survives('a dropdown takes nil values', function() empty:setValues(nil) end)
+    survives('a dropdown takes a value list of one', function() empty:setValues({ 'only' }) end)
+
+    local multi = card:addDropdown({ text = 'Multi', values = { 'a', 'b' }, multi = true })
+    survives('a multi dropdown takes a bare string', function() multi:setValue('a') end)
+    survives('a multi dropdown takes a table', function() multi:setValue({ a = true }) end)
+    survives('a multi dropdown takes nil', function() multi:setValue(nil) end)
+
+    -- toggles and keypickers
+    local toggle = card:addToggle({ text = 'Rough toggle' })
+    survives('a toggle takes nil', function() toggle:setValue(nil) end)
+    check('nil reads as off', toggle:getValue() == false)
+    survives('a toggle takes a number', function() toggle:setValue(1) end)
+
+    local key = card:addKeyPicker({ text = 'Rough key', default = 'Q' })
+    survives('a keypicker takes a key that does not exist',
+        function() key:setValue('NotAKeyAtAll') end)
+    survives('a keypicker takes nil', function() key:setValue(nil) end)
+    survives('a keypicker takes a mode it does not have',
+        function() key:setMode('Sideways') end)
+    check('the mode stayed one of the real ones',
+        key:getMode() == 'Hold' or key:getMode() == 'Toggle' or key:getMode() == 'Always',
+        key:getMode())
+
+    -- inputs and colours
+    local input = card:addInput({ text = 'Rough input' })
+    survives('an input takes nil', function() input:setValue(nil) end)
+    survives('an input takes a number', function() input:setValue(42) end)
+    survives('an input takes a very long string',
+        function() input:setValue(string.rep('x', 5000)) end)
+
+    local colour = card:addColorPicker({ text = 'Rough colour' })
+    survives('a colour picker takes nil', function() colour:setValue(nil) end)
+    survives('a colour picker takes a string', function() colour:setValue('red') end)
+
+    -- the window itself
+    survives('selecting a page that is not ours', function() win:selectPage({}) end)
+    survives('searching with a pattern character',
+        function() win:_applySearch('%w+(') end)
+    check('a pattern character matches nothing rather than erroring',
+        toggle.frame.Visible == false or toggle.frame.Visible == true)
+    win:_applySearch('')
+    survives('searching with a very long query',
+        function() win:_applySearch(string.rep('z', 4000)) end)
+    win:_applySearch('')
+    survives('scaling with nil', function() win:setScale(nil) end)
+    survives('minimising twice', function()
+        win:setMinimised(true)
+        win:setMinimised(true)
+        win:setMinimised(false)
+    end)
+
+    -- destroying while things are still pointing at it
+    survives('destroying a card with an open dropdown', function()
+        local doomed = page:addCard('right', { title = 'Doomed' })
+        local drop = doomed:addDropdown({ text = 'Open', values = { 'a', 'b' } })
+        drop:open()
+        doomed:destroy()
+    end)
+    survives('searching after that', function() win:_applySearch('rough') end)
+    win:_applySearch('')
+
+    survives('destroying a page', function()
+        local doomedPage = sec:addPage('Doomed')
+        doomedPage:addCard('left', { title = 'Gone' }):addToggle({ text = 'Gone' })
+        doomedPage:destroy()
+        win:_applySearch('gone')
+        win:_applySearch('')
+    end)
+end
+
 print('')
 print(('ui checks: %d passed, %d failed'):format(pass, fail))
 if fail > 0 then

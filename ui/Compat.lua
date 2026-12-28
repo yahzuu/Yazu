@@ -380,12 +380,39 @@ return function(Library)
     local Tab = {}
     Tab.__index = Tab
 
+    -- Each card gets a tile in the header, tinted by what the card is for.
+    -- The feature files pass a plain name, so the tint is derived from that
+    -- name rather than added to 200 call sites: the same word always lands on
+    -- the same colour, and a name that matches nothing falls back to green.
+    local TINT_WORDS = {
+        { 'parry', 'good' }, { 'block', 'good' }, { 'dodge', 'warn' },
+        { 'attack', 'bad' }, { 'combat', 'bad' }, { 'kill', 'bad' },
+        { 'farm', 'warn' }, { 'auto', 'warn' }, { 'drop', 'warn' },
+        { 'esp', 'accent' }, { 'visual', 'accent' }, { 'render', 'accent' },
+        { 'player', 'accent' }, { 'teleport', 'accent' }, { 'movement', 'accent' },
+        { 'spy', 'bad' }, { 'record', 'bad' }, { 'log', 'bad' },
+        { 'webhook', 'warn' }, { 'alert', 'warn' }, { 'notif', 'warn' },
+        { 'config', 'textDim' }, { 'menu', 'textDim' }, { 'ui', 'textDim' },
+        { 'safety', 'good' }, { 'health', 'good' },
+    }
+
+    local function tintFor(name)
+        local lowered = string.lower(tostring(name or ''))
+        for index = 1, #TINT_WORDS do
+            local word, key = TINT_WORDS[index][1], TINT_WORDS[index][2]
+            if string.find(lowered, word, 1, true) then
+                return Theme.color[key]
+            end
+        end
+        return Theme.color.accent
+    end
+
     function Tab:AddLeftGroupbox(name)
-        return newGroupbox(self._page:addCard('left', { title = name }))
+        return newGroupbox(self._page:addCard('left', { title = name, tint = tintFor(name) }))
     end
 
     function Tab:AddRightGroupbox(name)
-        return newGroupbox(self._page:addCard('right', { title = name }))
+        return newGroupbox(self._page:addCard('right', { title = name, tint = tintFor(name) }))
     end
 
     function Tab:_tabbox(side, name)
@@ -525,6 +552,12 @@ return function(Library)
         function shim:SetWatermark(text)
             if self._windowShim then
                 self._windowShim._window:setWatermark(text)
+            end
+        end
+
+        function shim:SetMinimised(on)
+            if self._windowShim then
+                self._windowShim._window:setMinimised(on)
             end
         end
 

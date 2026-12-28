@@ -80,7 +80,10 @@ return function(Theme, Util, Primitives, Glyph)
             Text = '',
             TextSize = Theme.text.label,
             Font = Theme.font.medium,
-            TextColor3 = Theme.color.accent,
+            -- Zero Hub prints the value in the same dim grey as the label, not
+            -- in the accent. The accent on every readout made a card of four
+            -- sliders look like four alerts.
+            TextColor3 = Theme.color.textDim,
             TextXAlignment = Enum.TextXAlignment.Right,
             Position = UDim2.new(1, 0, 0, 0),
             AnchorPoint = Vector2.new(1, 0),
@@ -91,8 +94,8 @@ return function(Theme, Util, Primitives, Glyph)
         self._track = Util.new('Frame', {
             Size = UDim2.new(1, 0, 0, Theme.size.sliderTrack),
             Position = UDim2.new(0, 0, 1, -Theme.size.sliderTrack - 2),
-            BackgroundColor3 = Theme.color.stroke,
-            BackgroundTransparency = 0.925,
+            BackgroundColor3 = Theme.color.sunken,
+            BackgroundTransparency = 0,
             BorderSizePixel = 0,
             Parent = self.frame,
         })
@@ -105,7 +108,10 @@ return function(Theme, Util, Primitives, Glyph)
             Parent = self._track,
         })
         Util.corner(Theme.size.sliderTrack / 2, self._fill)
-        self._fillGradient = Util.gradient(Theme.color.accentDeep, Theme.color.accent,
+        -- Flat, not a ramp. A two-stop gradient on a 4px bar reads as a
+        -- smear at this size and is the kind of detail none of the reference
+        -- libraries spend a draw call on.
+        self._fillGradient = Util.gradient(Theme.color.accent, Theme.color.accent,
             self._fill, 0)
 
         self._knob = Util.new('Frame', {
@@ -182,7 +188,10 @@ return function(Theme, Util, Primitives, Glyph)
     end
 
     function Slider:_clamp(value)
-        value = tonumber(value)
+        -- Util.finite rather than tonumber: math.clamp passes a nan through
+        -- unchanged, so one nan would stick in the value and print on the
+        -- readout for the rest of the session.
+        value = Util.finite(value, nil)
         if value == nil then
             return self._min
         end
@@ -218,10 +227,10 @@ return function(Theme, Util, Primitives, Glyph)
         end
 
         self._readout.Text = Util.formatNumber(self._value) .. self._suffix
-        self._readout.TextColor3 = self._disabled and Theme.color.textGhost or Theme.color.accent
+        self._readout.TextColor3 = self._disabled and Theme.color.textGhost or Theme.color.textDim
         self._label.TextColor3 = self._disabled and Theme.color.textGhost or Theme.color.textDim
         self._fill.BackgroundColor3 = Theme.color.accent
-        self._fillGradient.Color = ColorSequence.new(Theme.color.accentDeep, Theme.color.accent)
+        self._fillGradient.Color = ColorSequence.new(Theme.color.accent, Theme.color.accent)
         self._knob.BackgroundColor3 = self._disabled and Theme.color.textGhost or Theme.color.knob
         self._track.BackgroundColor3 = Theme.color.stroke
     end

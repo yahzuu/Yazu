@@ -179,6 +179,15 @@ tweenService.Create = function(_, instance, info, props)
     }
 end
 
+-- The 36px strip Roblox reserves at the top of the screen. A ScreenGui with
+-- IgnoreGuiInset true sits above it; one without it starts below it. Mixing the
+-- two coordinate spaces is the whole drag bug, so the suite can set it.
+UI_INSET = 36
+local guiService = game:GetService('GuiService')
+function guiService:GetGuiInset()
+    return Vector2.new(0, UI_INSET), Vector2.new(0, 0)
+end
+
 local uis = game:GetService('UserInputService')
 uis.InputBegan = liveSignal()
 

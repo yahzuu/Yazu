@@ -19,6 +19,11 @@ return function(Theme, Util, Primitives, Glyph)
     local MARGIN = 14
     local MAX_LIVE = 3
 
+    -- Exposed so tests/ui_checks.luau can pin them. rin has asked twice for the
+    -- toasts to stay small; a comment does not stop the next change, an
+    -- assertion does.
+    Notify.metrics = { width = WIDTH, gap = GAP, margin = MARGIN, maxLive = MAX_LIVE }
+
     local KINDS = {
         info = 'accent',
         good = 'good',

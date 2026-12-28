@@ -40,28 +40,37 @@ return function(Theme, Util, Primitives, Glyph, Card)
         self._maid:give(self.frame)
 
         -- ── header ────────────────────────────────────────────
+        -- The page used to open with its own eyebrow and 22px title. The
+        -- window's breadcrumb now says the same thing in the chrome strip that
+        -- was already there, so this row collapses to nothing unless the page
+        -- has stat tiles, and every page gets 62px of its height back.
+        self._headerHeight = 0
         self._header = Util.new('Frame', {
-            Size = UDim2.new(1, 0, 0, 62),
+            Size = UDim2.new(1, 0, 0, 0),
             BackgroundTransparency = 1,
             BorderSizePixel = 0,
             Parent = self.frame,
         })
 
+        -- Kept, hidden, because Compat and the feature files call setTitle and
+        -- setSection on a page and a nil here would be a crash rather than a
+        -- no-op. They cost nothing while Visible is false.
         self._eyebrow = Primitives.label({
             Text = self.section,
             TextSize = Theme.text.small,
             TextColor3 = Theme.color.textDim,
             Size = UDim2.new(1, -340, 0, 15),
+            Visible = false,
             Parent = self._header,
         })
 
         self._title = Primitives.label({
             Text = self.title,
-            TextSize = Theme.text.title,
-            Font = Theme.font.bold,
-            Position = UDim2.fromOffset(0, 19),
-            Size = UDim2.new(1, -340, 0, 34),
+            TextSize = Theme.text.heading,
+            Font = Theme.font.medium,
+            Size = UDim2.new(1, -340, 0, 17),
             TextTruncate = Enum.TextTruncate.AtEnd,
+            Visible = false,
             Parent = self._header,
         })
 
@@ -84,8 +93,8 @@ return function(Theme, Util, Primitives, Glyph, Card)
 
         -- ── body ──────────────────────────────────────────────
         self._scroll = Primitives.scroller({
-            Size = UDim2.new(1, 0, 1, -72),
-            Position = UDim2.fromOffset(0, 72),
+            Size = UDim2.new(1, 0, 1, 0),
+            Position = UDim2.fromOffset(0, 0),
             gap = Theme.pad.gap,
             Parent = self.frame,
         })
@@ -144,6 +153,16 @@ return function(Theme, Util, Primitives, Glyph, Card)
 
     --- A big right-aligned figure in the header. Returns a handle with
     --- :set(value) so a loop can keep it current without rebuilding.
+    --- Height the header needs right now, and the body's offset with it.
+    function Page:_relayout()
+        local height = #self._stats > 0 and 56 or 0
+        self._headerHeight = height
+        self._header.Size = UDim2.new(1, 0, 0, height)
+        local gap = height > 0 and (height + 10) or 0
+        self._scroll.frame.Size = UDim2.new(1, 0, 1, -gap)
+        self._scroll.frame.Position = UDim2.fromOffset(0, gap)
+    end
+
     function Page:addStat(options)
         options = options or {}
         local holder = Util.new('Frame', {
@@ -206,6 +225,7 @@ return function(Theme, Util, Primitives, Glyph, Card)
             end,
         }
         self._stats[#self._stats + 1] = handle
+        self:_relayout()
         return handle
     end
 
@@ -297,14 +317,18 @@ return function(Theme, Util, Primitives, Glyph, Card)
             label.TextColor3 = state and Theme.color.text or Theme.color.textDim
             label.Font = state and Theme.font.medium or Theme.font.regular
             border.Color = state and Theme.color.accent or Theme.color.stroke
-            border.Transparency = state and 0.62 or Theme.alpha.stroke
-            local target = state and 0.87 or Theme.alpha.tileIdle
+            border.Transparency = state and 0 or Theme.alpha.stroke
+            -- Selected fills with the sunken colour and takes an accent
+            -- border; unselected paints nothing. Filling with the accent
+            -- itself, which is what this did, made every selected chip a
+            -- bright green lozenge.
+            local target = state and 0 or Theme.alpha.tileIdle
             if duration <= 0 then
                 pill.BackgroundTransparency = target
             else
                 Util.tween(pill, duration, { BackgroundTransparency = target })
             end
-            pill.BackgroundColor3 = state and Theme.color.accent or Theme.color.stroke
+            pill.BackgroundColor3 = Theme.color.sunken
         end
 
         maid:give(hit.Activated:Connect(function()

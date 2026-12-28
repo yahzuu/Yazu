@@ -19,6 +19,9 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
     local UserInputService = game:GetService('UserInputService')
     local RunService = game:GetService('RunService')
 
+    -- Height of the window when it is rolled up to its title bar.
+    local MIN_BAR = 40
+
     local function screenGui(name)
         local parent, how = Util.guiParent()
         local gui = Util.new('ScreenGui', {
@@ -116,7 +119,7 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
             Size = UDim2.new(0, 1, 1, 0),
             Position = UDim2.new(1, -1, 0, 0),
             BackgroundColor3 = Theme.color.stroke,
-            BackgroundTransparency = 0.93,
+            BackgroundTransparency = 0,
             BorderSizePixel = 0,
             ZIndex = 3,
             Parent = self._rail,
@@ -139,7 +142,7 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
             ZIndex = 4,
             Parent = self._brand,
         })
-        Util.corner(12, mark)
+        Util.corner(17, mark)   -- a round badge, like the reference
         self._markGradient = Util.gradient(Theme.color.accentGlow, Theme.color.accentDeep, mark, 145)
         self._mark = mark
 
@@ -178,6 +181,54 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
 
         self._maid:give(Util.draggable(self._brand, self.frame))
 
+        -- ── resize grip ───────────────────────────────────────
+        -- Bottom-right corner. Three stacked diagonal ticks, which is the mark
+        -- every tool uses for this, over a hit area larger than the mark so it
+        -- can actually be grabbed.
+        self._grip = Util.new('Frame', {
+            Size = UDim2.fromOffset(18, 18),
+            Position = UDim2.new(1, -3, 1, -3),
+            AnchorPoint = Vector2.new(1, 1),
+            BackgroundTransparency = 1,
+            BorderSizePixel = 0,
+            ZIndex = 45,
+            Name = 'Grip',
+            Parent = self.frame,
+        })
+        self._gripMarks = {}
+        for index = 1, 3 do
+            local tick = Util.new('Frame', {
+                Size = UDim2.fromOffset(2 + (index - 1) * 4, 2),
+                Position = UDim2.new(1, -2, 1, -2 - (index - 1) * 4),
+                AnchorPoint = Vector2.new(1, 1),
+                BackgroundColor3 = Theme.color.textGhost,
+                BorderSizePixel = 0,
+                ZIndex = 46,
+                Parent = self._grip,
+            })
+            Util.corner(1, tick)
+            self._gripMarks[index] = tick
+        end
+
+        local gripHit = Primitives.hit(self._grip, 47)
+        self._maid:give(Util.hover(gripHit, function()
+            for index = 1, #self._gripMarks do
+                self._gripMarks[index].BackgroundColor3 = Theme.color.accent
+            end
+        end, function()
+            for index = 1, #self._gripMarks do
+                self._gripMarks[index].BackgroundColor3 = Theme.color.textGhost
+            end
+        end))
+
+        self._maid:give(Util.resizable(gripHit, self.frame, {
+            minWidth = Theme.size.minWidth,
+            minHeight = Theme.size.minHeight,
+            onResize = function()
+                self:_refreshCrumb()
+            end,
+        }))
+
         -- nav list
         self._nav = Primitives.scroller({
             Size = UDim2.new(1, 0, 1, -76 - 54),
@@ -200,7 +251,7 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
             Size = UDim2.new(1, -(Theme.pad.rail * 2), 0, 1),
             Position = UDim2.fromOffset(Theme.pad.rail, 0),
             BackgroundColor3 = Theme.color.stroke,
-            BackgroundTransparency = 0.93,
+            BackgroundTransparency = 0,
             BorderSizePixel = 0,
             ZIndex = 3,
             Parent = self._footer,
@@ -227,7 +278,11 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
             Name = 'Content',
             Parent = self.frame,
         })
-        Util.padding(self._content, 24, Theme.pad.page, 22, Theme.pad.page)
+        -- 40 at the top clears the chrome strip, which overlays this frame at
+        -- y 0..34 holding the breadcrumb, search box and close button. The page
+        -- no longer draws a header of its own, so without this the first card
+        -- would start underneath the breadcrumb.
+        Util.padding(self._content, 40, Theme.pad.page, 16, Theme.pad.page)
 
         -- ── chrome ────────────────────────────────────────────
         -- A close button and a line saying which key hides the menu. The
@@ -242,12 +297,49 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
             Parent = self.frame,
         })
 
+        -- Breadcrumb. Zero Hub names where you are at the top left of the
+        -- content area rather than giving the page a heading of its own, which
+        -- saves a whole row of height on every page and still answers the
+        -- question the heading was there to answer.
+        self._crumbSection = Primitives.label({
+            Text = '',
+            TextSize = Theme.text.body,
+            TextColor3 = Theme.color.textDim,
+            Position = UDim2.fromOffset(Theme.pad.page, 9),
+            Size = UDim2.fromOffset(150, 17),
+            ZIndex = 41,
+            Parent = self._chrome,
+        })
+
+        self._crumbSep = Primitives.label({
+            Text = '\u{203A}',
+            TextSize = Theme.text.body,
+            TextColor3 = Theme.color.textGhost,
+            TextXAlignment = Enum.TextXAlignment.Center,
+            Position = UDim2.fromOffset(Theme.pad.page, 9),
+            Size = UDim2.fromOffset(14, 17),
+            Visible = false,
+            ZIndex = 41,
+            Parent = self._chrome,
+        })
+
+        self._crumbPage = Primitives.label({
+            Text = '',
+            TextSize = Theme.text.body,
+            Font = Theme.font.medium,
+            TextColor3 = Theme.color.text,
+            Position = UDim2.fromOffset(Theme.pad.page, 9),
+            Size = UDim2.fromOffset(200, 17),
+            ZIndex = 41,
+            Parent = self._chrome,
+        })
+
         self._hint = Primitives.label({
             Text = '',
             TextSize = Theme.text.small,
             TextColor3 = Theme.color.textGhost,
             TextXAlignment = Enum.TextXAlignment.Right,
-            Position = UDim2.new(1, -72, 0, 10),
+            Position = UDim2.new(1, -98, 0, 10),
             Size = UDim2.fromOffset(200, 15),
             AnchorPoint = Vector2.new(1, 0),
             ZIndex = 41,
@@ -272,7 +364,7 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
             icon.frame.ZIndex = 42
             icon.frame.Parent = button
             button.MouseEnter:Connect(function()
-                Util.tween(button, Theme.motion.fast, { BackgroundTransparency = 0.86 })
+                Util.tween(button, Theme.motion.fast, { BackgroundTransparency = 0.35 })
                 icon.repaint(Theme.color.text)
             end)
             button.MouseLeave:Connect(function()
@@ -287,6 +379,10 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
             self:setVisible(false)
         end)
 
+        self._minButton, self._minIcon = chromeButton(58, Glyph.dash, function()
+            self:setMinimised(not self:isMinimised())
+        end)
+
         -- ── search ────────────────────────────────────────────
         -- Two hundred controls across a dozen pages is more than anyone can
         -- hold in their head. Type here and every page, card and row that
@@ -295,7 +391,7 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
 
         local searchSurface = Primitives.sunken({
             Size = UDim2.fromOffset(188, 26),
-            Position = UDim2.new(1, -228, 0, 5),
+            Position = UDim2.new(1, -254, 0, 5),
             Name = 'Search',
             radius = 8,
             Parent = self._chrome,
@@ -485,6 +581,21 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
     end
 
     function Window:_paintChrome()
+        if self._gripMarks then
+            for index = 1, #self._gripMarks do
+                self._gripMarks[index].BackgroundColor3 = Theme.color.textGhost
+            end
+        end
+        if self._minIcon then
+            self._minIcon.repaint(self:isMinimised() and Theme.color.accent
+                or Theme.color.textDim)
+        end
+        if self._crumbSection then
+            self._crumbSection.TextColor3 = Theme.color.textDim
+            self._crumbSep.TextColor3 = Theme.color.textGhost
+            self._crumbPage.TextColor3 = Theme.color.text
+            self:_refreshCrumb()
+        end
         if self._hint then self._hint.TextColor3 = Theme.color.textGhost end
         if self._closeIcon then self._closeIcon.repaint(Theme.color.textDim) end
         if self._searchIcon then self._searchIcon.repaint(Theme.color.textGhost) end
@@ -592,6 +703,22 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
         Util.corner(11, row)
         local rowBorder = Util.stroke(Theme.color.stroke, 1, row)
 
+        -- A 3px bar on the leading edge marks the active page. Zero Hub reads
+        -- the way it does partly because of this: the bar says where you are
+        -- from the corner of your eye, so the row itself needs almost no fill
+        -- and the rail stays quiet.
+        local activeBar = Util.new('Frame', {
+            Size = UDim2.new(0, 3, 0, 16),
+            Position = UDim2.new(0, 0, 0.5, 0),
+            AnchorPoint = Vector2.new(0, 0.5),
+            BackgroundColor3 = Theme.color.accent,
+            BackgroundTransparency = 1,
+            BorderSizePixel = 0,
+            ZIndex = 6,
+            Parent = row,
+        })
+        Util.corner(2, activeBar)
+
         local dot = Glyph.dot(7, Theme.color.textGhost, true)
         dot.frame.Position = UDim2.new(0, 11, 0.5, 0)
         dot.frame.AnchorPoint = Vector2.new(0, 0.5)
@@ -625,10 +752,12 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
             label.Font = active and Theme.font.medium or Theme.font.regular
             dot.repaint(active and Theme.color.accent or Theme.color.textGhost)
             dot.setGlow(active)
+            activeBar.BackgroundColor3 = Theme.color.accent
+            activeBar.BackgroundTransparency = active and 0 or 1
             row.BackgroundColor3 = Theme.color.stroke
             row.BackgroundTransparency = active and Theme.alpha.navActive or Theme.alpha.navIdle
             rowBorder.Color = Theme.color.stroke
-            rowBorder.Transparency = active and 0.9 or 1
+            rowBorder.Transparency = active and 0 or 1
         end
 
         self._maid:give(hit.Activated:Connect(function()
@@ -637,7 +766,9 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
 
         self._maid:give(Util.hover(hit, function()
             if self._active ~= page then
-                Util.tween(row, Theme.motion.fast, { BackgroundTransparency = 0.945 })
+                -- the row's colour is Theme.color.stroke, a real grey now,
+                -- so a hover paints it rather than veiling white over it
+                Util.tween(row, Theme.motion.fast, { BackgroundTransparency = 0.45 })
             end
         end, function()
             entry.paint()
@@ -654,6 +785,35 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
         return page
     end
 
+    --- Lay the breadcrumb out from the left. TextBounds is only right after a
+    --- frame has been drawn, so the section's width is measured rather than
+    --- guessed; on the first call it may be zero, and _paint calls this again.
+    function Window:_refreshCrumb()
+        if not self._crumbPage then
+            return
+        end
+        local page = self._active
+        local section = page and page.section or ''
+        local title = page and page.title or ''
+
+        self._crumbSection.Text = tostring(section)
+        self._crumbPage.Text = tostring(title)
+
+        local x = Theme.pad.page
+        if section ~= '' and section ~= title then
+            local width = math.max(self._crumbSection.TextBounds.X, 1)
+            self._crumbSection.Visible = true
+            self._crumbSection.Size = UDim2.fromOffset(width + 2, 17)
+            self._crumbSep.Visible = true
+            self._crumbSep.Position = UDim2.fromOffset(x + width + 4, 9)
+            x = x + width + 20
+        else
+            self._crumbSection.Visible = false
+            self._crumbSep.Visible = false
+        end
+        self._crumbPage.Position = UDim2.fromOffset(x, 9)
+    end
+
     function Window:selectPage(page)
         if self._active == page then
             return
@@ -665,6 +825,7 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
         for index = 1, #self._navButtons do
             self._navButtons[index].paint()
         end
+        self:_refreshCrumb()
         self.tooltip.hide()
     end
 
@@ -859,11 +1020,66 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
         return nil
     end
 
+    -- ── minimise ──────────────────────────────────────────────
+    --- Roll the window up to its title bar. The rail, content and chrome are
+    --- hidden rather than destroyed, so every control keeps its state and its
+    --- connections; coming back is one property each.
+    function Window:setMinimised(on)
+        on = on and true or false
+        if self._minimised == on then
+            return on
+        end
+        self._minimised = on
+
+        if on then
+            self._restoreSize = self.frame.Size
+            self._rail.Visible = false
+            self._content.Visible = false
+            if self._grip then self._grip.Visible = false end
+            if self._searchSurface then self._searchSurface.frame.Visible = false end
+            if self._crumbSection then self._crumbSection.Visible = false end
+            if self._crumbSep then self._crumbSep.Visible = false end
+            if self._crumbPage then self._crumbPage.Visible = false end
+            if self._hint then self._hint.Visible = false end
+            -- The chrome strip is anchored to the rail's width, which is now
+            -- hidden, so it has to span the whole bar while rolled up.
+            self._chrome.Size = UDim2.new(1, 0, 0, 34)
+            self._chrome.Position = UDim2.fromOffset(0, 0)
+            -- Keep the width component as it is written, not as it measures.
+            -- AbsoluteSize is after the UIScale, so taking the width from
+            -- there would shrink the bar by the scale every time you rolled
+            -- the window up at anything but 100%.
+            local width = self._restoreSize.X
+            self.frame.Size = UDim2.new(width.Scale, width.Offset, 0, MIN_BAR)
+        else
+            self._rail.Visible = true
+            self._content.Visible = true
+            if self._grip then self._grip.Visible = true end
+            if self._searchSurface then self._searchSurface.frame.Visible = true end
+            if self._crumbPage then self._crumbPage.Visible = true end
+            if self._hint then self._hint.Visible = true end
+            self._chrome.Size = UDim2.new(1, -Theme.size.railWidth, 0, 34)
+            self._chrome.Position = UDim2.fromOffset(Theme.size.railWidth, 0)
+            self.frame.Size = self._restoreSize
+                or UDim2.fromOffset(Theme.size.defaultWidth, Theme.size.defaultHeight)
+            self:_refreshCrumb()
+        end
+
+        if self._minIcon then
+            self._minIcon.repaint(on and Theme.color.accent or Theme.color.textDim)
+        end
+        return on
+    end
+
+    function Window:isMinimised()
+        return self._minimised == true
+    end
+
     --- Scale the whole hub. Takes either a multiplier (1.25) or a percentage
     --- (125); both arrive from config files in the wild, so both are accepted.
     --- Clamped to 50%-200%, because past that the window leaves the screen.
     function Window:setScale(value)
-        value = tonumber(value) or 1
+        value = Util.finite(value, 1)
         if value > 5 then
             value = value / 100
         end
@@ -904,9 +1120,15 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
 
         local cardHit, pageHit = {}, {}
 
-        for _, entry in ipairs(self._searchIndex) do
+        -- An entry whose widget has been destroyed leaves a frame with no
+        -- parent behind. Drop those as they are found rather than letting the
+        -- index grow stale across a tab that was rebuilt.
+        for index = #self._searchIndex, 1, -1 do
+            local entry = self._searchIndex[index]
             local frame = entry.widget and entry.widget.frame
-            if frame then
+            if not frame or not frame.Parent then
+                table.remove(self._searchIndex, index)
+            else
                 local hit = clearing or string.find(entry.haystack, query, 1, true) ~= nil
                 frame.Visible = hit
                 if hit and not clearing then
@@ -931,6 +1153,25 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
                     end
                     local show = clearing or cardHit[card] == true
                     card:setVisible(show)
+
+                    -- A match inside a collapsed card used to show the card and
+                    -- nothing in it, because collapsing hides the body rather
+                    -- than the rows. So a searching card is opened, and the
+                    -- state it had before the search is put back on clear.
+                    if clearing then
+                        if card._collapsedBeforeSearch ~= nil then
+                            card:setCollapsed(card._collapsedBeforeSearch, true)
+                            card._collapsedBeforeSearch = nil
+                        end
+                    elseif show then
+                        if card._collapsedBeforeSearch == nil then
+                            card._collapsedBeforeSearch = card:isCollapsed() and true or false
+                        end
+                        if card:isCollapsed() then
+                            card:setCollapsed(false, true)
+                        end
+                    end
+
                     if show and not clearing then pageMatches = pageMatches + 1 end
                 end
                 if page.navRow then

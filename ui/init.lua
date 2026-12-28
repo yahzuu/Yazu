@@ -44,7 +44,11 @@ return function(load)
     Library.Glyph = Glyph
     Library.Primitives = Primitives
     Library.Widgets = Widgets
-    Library.Notify = Notify
+    -- Library.Notify is also the method that posts a toast, defined further
+    -- down, and the method wins. So the module itself is exposed under a name
+    -- of its own; anything reading Library.Notify as a table was reading the
+    -- function and silently getting nothing.
+    Library.NotifyModule = Notify
     Library.config = nil
     Library.window = nil
 
@@ -168,6 +172,17 @@ return function(load)
     end
 
     --- The floating keybind list. Obsidian calls this the KeybindMenu.
+    --- Roll the window up to its title bar, or back down.
+    function Library:SetMinimised(on)
+        if self.window then return self.window:setMinimised(on) end
+        return nil
+    end
+
+    function Library:ToggleMinimised()
+        if self.window then return self.window:setMinimised(not self.window:isMinimised()) end
+        return nil
+    end
+
     function Library:SetKeybindListVisibility(on)
         if self.window then self.window:setKeybindListVisible(on) end
     end
