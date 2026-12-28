@@ -1436,6 +1436,194 @@ ProbeGrp:AddButton({ Text = 'Read key handler constants', Func = function()
     Library:Notify((ok and 'Probe: ' or 'Probe failed: ') .. tostring(info), 8)
 end })
 
+-- ================================================================
+--  SKILL REACH
+--  What the client actually decides, and therefore the only reach there is.
+--
+--  CONFIRMED, ClientGui.LocalScript L3997 (dump line 3997, 1695): a local
+--  function CustomRequirement picks the target MODEL itself for three skills
+--  and the game then works with what it picked:
+--
+--    Lightning Teleport / Flicker Teleport
+--        GameManager:createRegion3(p + (7,7,7), p + (-7,-7,-7))
+--        workspace:FindPartsInRegion3(region, nil, math.huge)
+--        accepts a player character inside 500 studs (150 below 25% health)
+--
+--    Instantaneous Swap
+--        the same with (10,10,10), and the distance limit comes from
+--        GameManager.Skills["Instantaneous Swap"].MaxRange, times 0.7 below
+--        25% health, plus ValidPartSwaps / ValidParentSwaps for scenery
+--
+--  Both the region and that MaxRange are read on the client at call time, out
+--  of the shared GameManager module, so both can be widened from here. The two
+--  teleports' 500 is a literal inside that local function and is NOT reachable
+--  without writing upvalues, which this executor does not expose - and 500
+--  studs is already more than the map needs.
+--
+--  UNVERIFIED, and it cannot be verified from a dump: whether the server takes
+--  the target the client hands it. The ledger records what happened so one run
+--  in game settles it.
+--
+--  What this cannot do: melee. The client sends
+--  DataEvent:FireServer("CheckMeleeHit", stance, type, running, 4) - L4718,
+--  L11876, L12195 - and nothing else. No position, no size, no target. The
+--  server builds the box with GameManager.hitBoxCreate and decides alone.
+--  Growing the Hitbox parts in workspace.Debris changes only what you see.
+-- ================================================================
+
+local ReachGrp = (Tabs.combat or Tabs.bloodlines):AddRightGroupbox('Skill reach')
+
+ReachGrp:AddLabel('Only the three skills the client targets itself', true)
+ReachGrp:AddToggle('BLC_Reach', { Text = 'Widen client target selection', Default = false,
+    Tooltip = 'Grows the region the client scans for Lightning Teleport, Flicker Teleport and Instantaneous Swap, and raises the swap range the client reads. The server may still refuse the target.' })
+ReachGrp:AddSlider('BLC_ReachBox', { Text = 'Scan box multiplier', Default = 3, Min = 1, Max = 12, Rounding = 1,
+    Tooltip = 'The game scans 7 studs each way for the teleports and 10 for the swap. 3 makes those 21 and 30.' })
+ReachGrp:AddSlider('BLC_ReachSwap', { Text = 'Instantaneous Swap range multiplier', Default = 2, Min = 1, Max = 8, Rounding = 1 })
+ReachGrp:AddToggle('BLC_ReachAnySkill', { Text = 'Widen for every skill, not just those three', Default = false,
+    Tooltip = 'Off: the region is only grown while one of the three named skills is selected, so nothing else in the game sees a different region. On: every createRegion3 call is grown, which touches other client systems too.' })
+local ReachStatus = ReachGrp:AddLabel('off', true)
+
+local REACH_SKILLS = {
+    ['Lightning Teleport'] = true,
+    ['Flicker Teleport'] = true,
+    ['Instantaneous Swap'] = true,
+}
+
+local reach = {
+    installed = false,
+    original = nil,         -- GameManager.createRegion3 as the game shipped it
+    swapOriginal = nil,     -- Skills["Instantaneous Swap"].MaxRange as the game shipped it
+    grown = 0,              -- how many calls were widened
+    seen = 0,               -- how many calls went through at all
+    lastSkill = '',
+}
+
+local ledgerShare = State.BloodlinesLedger
+local function reachRecord(method, ok, why)
+    if ledgerShare and ledgerShare.record then
+        pcall(ledgerShare.record, 'skill reach', method, ok, why)
+    end
+end
+
+-- The skill the client is about to request, read off the client's own state.
+local function selectedSkill()
+    local v = clientState()
+    if type(v) ~= 'table' then return '' end
+    local selected = rawget(v, 'Selected')
+    if type(selected) == 'string' and selected ~= '' then return selected end
+    local settings = mySettingsFolder()
+    local current = settings and settings:FindFirstChild('CurrentSkill')
+    if current and current:IsA('StringValue') and current.Value ~= '' then return current.Value end
+    return ''
+end
+
+local function installReach()
+    if reach.installed then return true end
+    if not GameManager then
+        reachRecord('createRegion3 override', false, 'GameManager not readable')
+        return false
+    end
+    local original = rawget(GameManager, 'createRegion3')
+    if type(original) ~= 'function' then
+        reachRecord('createRegion3 override', false, 'createRegion3 is not a function on this build')
+        return false
+    end
+    reach.original = original
+    -- Decides whether this call should be widened, and by how much. Kept apart
+    -- from the call itself so the wrapper can stay a plain vararg passthrough.
+    local function growth(a, b)
+        if not Toggles.BLC_Reach.Value then return nil end
+        local skill = selectedSkill()
+        reach.lastSkill = skill
+        if not Toggles.BLC_ReachAnySkill.Value and not REACH_SKILLS[skill] then return nil end
+        local mult = Options.BLC_ReachBox.Value
+        if not (mult and mult > 1) then return nil end
+        if typeof(a) ~= 'Vector3' or typeof(b) ~= 'Vector3' then return nil end
+        -- The game passes centre+offset and centre-offset, so the centre is
+        -- their midpoint and the half-size is half their difference.
+        local centre = (a + b) / 2
+        local half = (a - b) / 2
+        return centre + half * mult, centre - half * mult
+    end
+    GameManager.createRegion3 = function(self, a, b, ...)
+        reach.seen = reach.seen + 1
+        local okGrow, bigA, bigB = pcall(growth, a, b)
+        if okGrow and bigA ~= nil and bigB ~= nil then
+            local okCall, region = pcall(original, self, bigA, bigB, ...)
+            if okCall then
+                reach.grown = reach.grown + 1
+                return region
+            end
+        end
+        return original(self, a, b, ...)
+    end
+    reach.installed = true
+    reachRecord('createRegion3 override', true, 'installed')
+    return true
+end
+
+local function applySwapRange(on)
+    if not GameManager then return end
+    local skills = rawget(GameManager, 'Skills')
+    local swap = type(skills) == 'table' and skills['Instantaneous Swap'] or nil
+    if type(swap) ~= 'table' then
+        reachRecord('swap MaxRange', false, 'Skills["Instantaneous Swap"] not readable')
+        return
+    end
+    if on then
+        if reach.swapOriginal == nil then reach.swapOriginal = tonumber(swap.MaxRange) end
+        if reach.swapOriginal then
+            swap.MaxRange = reach.swapOriginal * Options.BLC_ReachSwap.Value
+            reachRecord('swap MaxRange', true, string.format('%g -> %g', reach.swapOriginal, swap.MaxRange))
+        end
+    elseif reach.swapOriginal ~= nil then
+        swap.MaxRange = reach.swapOriginal
+        reach.swapOriginal = nil
+    end
+end
+
+local function reachStatus()
+    if not Toggles.BLC_Reach.Value then
+        setLabel(ReachStatus, 'off')
+        return
+    end
+    if not reach.installed then
+        setLabel(ReachStatus, 'could not take over createRegion3 on this build')
+        return
+    end
+    local skills = GameManager and rawget(GameManager, 'Skills')
+    local swap = type(skills) == 'table' and skills['Instantaneous Swap'] or nil
+    setLabel(ReachStatus, string.format(
+        'on: %d of %d region calls widened  |  selected: %s  |  swap range %s',
+        reach.grown, reach.seen,
+        reach.lastSkill ~= '' and reach.lastSkill or 'nothing',
+        swap and tostring(swap.MaxRange) or 'unreadable'))
+end
+
+Toggles.BLC_Reach:OnChanged(function()
+    if Toggles.BLC_Reach.Value then
+        if not installReach() then
+            Library:Notify('Skill reach: GameManager.createRegion3 could not be taken over on this build')
+        end
+        applySwapRange(true)
+    else
+        applySwapRange(false)
+    end
+    reachStatus()
+end)
+
+Options.BLC_ReachSwap:OnChanged(function()
+    if Toggles.BLC_Reach.Value then applySwapRange(true) end
+end)
+
+onCleanup(function()
+    applySwapRange(false)
+    if reach.installed and reach.original and GameManager then
+        pcall(function() GameManager.createRegion3 = reach.original end)
+    end
+    reach.installed = false
+end)
+
 Library:Notify('Bloodlines combat loaded. Perfect block window on this build: '
     .. Pure.fmtSeconds(select(1, timing('PerfectBlockWindow'))), 6)
 
