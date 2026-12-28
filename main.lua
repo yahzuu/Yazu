@@ -285,8 +285,14 @@ UIGrp:AddButton({ Text = 'Unload', Func = function()
 end })
 UIGrp:AddToggle('YazuAutoSave', { Text = 'Keep my settings', Default = true,
     Tooltip = 'Writes the autoload config a second after any change, so the next execute starts where this one left off. Action toggles are still left off on purpose.' })
-UIGrp:AddLabel('Toggle Key'):AddKeyPicker('MenuKeybind', { Default = 'End', NoUI = true, Text = 'Menu Keybind' })
+-- The keybind row is VISIBLE. It used to be NoUI, which meant the only way
+-- to hide the menu was a key nothing on screen named.
+UIGrp:AddLabel('Hide menu'):AddKeyPicker('MenuKeybind', { Default = 'End', NoUI = false, Text = 'Hide menu' })
 Library:SetToggleKeybind(Options.MenuKeybind)
+UIGrp:AddToggle('YazuWatermark', { Text = 'Watermark', Default = true,
+    Tooltip = 'The small bar top-left showing FPS, ping and the hide key. Click it to bring the menu back.',
+    Callback = function(on) pcall(function() Library:SetWatermarkVisibility(on) end) end })
+UIGrp:AddLabel('Click the X at the top right, press the hide key, or click the watermark. All three do the same thing.', true)
 
 ThemeManager:SetLibrary(Library)
 SaveManager:SetLibrary(Library)
@@ -407,4 +413,19 @@ UIGrp:AddButton({ Text = 'Save my settings now', Func = function()
 end })
 
 
-print("version0.0134")
+-- ── 8. First thing you see ────────────────────────────────────
+-- Three toasts, spaced, saying the three things that were not obvious:
+-- how to hide the menu, how to get it back, and where the tab you want is.
+task.spawn(function()
+    local key = (Options.MenuKeybind and Options.MenuKeybind.Value) or 'End'
+    task.wait(1)
+    Library:Notify('Press ' .. tostring(key) .. ' to hide the menu. Click the X at the top right to do the same.', 9)
+    task.wait(4)
+    Library:Notify('Menu hidden? Click the watermark at the top left of your screen to bring it back.', 9)
+    task.wait(4)
+    if game.PlaceId == 10266164381 then
+        Library:Notify('Bloodlines tab for the farm and safety, Combat for parry, ESP for the box ESP.', 9)
+    end
+end)
+
+print("version0.0135")

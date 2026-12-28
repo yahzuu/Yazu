@@ -159,6 +159,14 @@ return function(load)
         return self.window:notify(options)
     end
 
+    function Library:SetWatermark(text)
+        if self.window then self.window:setWatermark(text) end
+    end
+
+    function Library:SetWatermarkVisibility(on)
+        if self.window then self.window:setWatermarkVisible(on) end
+    end
+
     function Library:SetAccent(colour)
         if type(colour) == 'string' then
             colour = Theme.fromHex(colour)

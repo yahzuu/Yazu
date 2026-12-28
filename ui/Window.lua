@@ -3,10 +3,13 @@
 --  The shell: rail, navigation, page host, overlay, toasts, hotkey.
 --  Depends on Theme, Util, Primitives, Glyph, Page, Notify.
 --
---  Two ScreenGuis are created, deliberately:
+--  Three ScreenGuis are created, deliberately:
 --    * the window's own, which hides with the menu
 --    * a toast layer, which does not -- a webhook failure or a ban warning
 --      is worth seeing while the menu is closed, which is most of the time
+--    * the watermark, which does not either. With the window hidden there
+--      was previously nothing left on screen saying the hub was loaded or
+--      which key brings it back. Clicking the watermark reopens the menu.
 -- ================================================================
 
 return function(Theme, Util, Primitives, Glyph, Page, Notify)
@@ -14,6 +17,7 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
     Window.__index = Window
 
     local UserInputService = game:GetService('UserInputService')
+    local RunService = game:GetService('RunService')
 
     local function screenGui(name)
         local parent, how = Util.guiParent()
@@ -209,6 +213,69 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
         })
         Util.padding(self._content, 24, Theme.pad.page, 22, Theme.pad.page)
 
+        -- ── chrome ────────────────────────────────────────────
+        -- A close button and a line saying which key hides the menu. The
+        -- window had neither. A hub you cannot close, with no sign of the key
+        -- that brings it back, is a hub nobody can use.
+        self._chrome = Util.new('Frame', {
+            Size = UDim2.new(1, -Theme.size.railWidth, 0, 34),
+            Position = UDim2.fromOffset(Theme.size.railWidth, 0),
+            BackgroundTransparency = 1,
+            ZIndex = 40,
+            Name = 'Chrome',
+            Parent = self.frame,
+        })
+
+        self._hint = Primitives.label({
+            Text = '',
+            TextSize = Theme.text.small,
+            TextColor3 = Theme.color.textGhost,
+            TextXAlignment = Enum.TextXAlignment.Right,
+            Position = UDim2.new(1, -72, 0, 10),
+            Size = UDim2.fromOffset(200, 15),
+            AnchorPoint = Vector2.new(1, 0),
+            ZIndex = 41,
+            Parent = self._chrome,
+        })
+
+        local function chromeButton(offsetFromRight, glyph, onClick)
+            local button = Util.new('TextButton', {
+                Size = UDim2.fromOffset(26, 26),
+                Position = UDim2.new(1, -offsetFromRight, 0, 5),
+                BackgroundColor3 = Theme.color.stroke,
+                BackgroundTransparency = 1,
+                AutoButtonColor = false,
+                Text = '',
+                ZIndex = 41,
+                Parent = self._chrome,
+            })
+            Util.corner(8, button)
+            local icon = Primitives.label({
+                Text = glyph,
+                TextSize = 15,
+                Font = Theme.font.bold,
+                TextColor3 = Theme.color.textDim,
+                TextXAlignment = Enum.TextXAlignment.Center,
+                Size = UDim2.fromScale(1, 1),
+                ZIndex = 42,
+                Parent = button,
+            })
+            button.MouseEnter:Connect(function()
+                Util.tween(button, Theme.motion.fast, { BackgroundTransparency = 0.86 })
+                icon.TextColor3 = Theme.color.text
+            end)
+            button.MouseLeave:Connect(function()
+                Util.tween(button, Theme.motion.fast, { BackgroundTransparency = 1 })
+                icon.TextColor3 = Theme.color.textDim
+            end)
+            button.Activated:Connect(onClick)
+            return button, icon
+        end
+
+        self._closeButton = chromeButton(32, 'X', function()
+            self:setVisible(false)
+        end)
+
         -- ── overlay ───────────────────────────────────────────
         -- Dropdown popups and the tooltip live here, above every page.
         self._overlay = Util.new('Frame', {
@@ -223,6 +290,103 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
 
         self.tooltip = Primitives.tooltipHost(self._overlay)
 
+        -- ── watermark ─────────────────────────────────────────
+        -- Its own ScreenGui, so it stays on screen when the menu is hidden.
+        -- This is the piece that was missing: with the window gone there was
+        -- nothing left telling you the hub was loaded or which key brings it
+        -- back. Clicking it reopens the menu, so the key is not the only way.
+        do
+            local gui = screenGui('YazuMark')
+            self._markGui = gui
+            self._maid:give(gui)
+
+            local panel = Util.new('TextButton', {
+                Size = UDim2.fromOffset(238, 30),
+                Position = UDim2.fromOffset(18, 18),
+                BackgroundColor3 = Theme.color.panelDeep,
+                BackgroundTransparency = 0.08,
+                BorderSizePixel = 0,
+                AutoButtonColor = false,
+                Text = '',
+                ZIndex = 5,
+                Parent = gui,
+            })
+            Util.corner(10, panel)
+            Util.stroke(Theme.color.stroke, 0.88, panel)
+
+            local dot = Util.new('Frame', {
+                Size = UDim2.fromOffset(6, 6),
+                Position = UDim2.fromOffset(11, 12),
+                BackgroundColor3 = Theme.color.accent,
+                BorderSizePixel = 0,
+                ZIndex = 6,
+                Parent = panel,
+            })
+            Util.corner(999, dot)
+
+            local label = Primitives.label({
+                Text = 'Yazu',
+                TextSize = Theme.text.small,
+                TextColor3 = Theme.color.textDim,
+                Position = UDim2.fromOffset(25, 0),
+                Size = UDim2.new(1, -33, 1, 0),
+                TextTruncate = Enum.TextTruncate.AtEnd,
+                ZIndex = 6,
+                Parent = panel,
+            })
+
+            Util.draggable(panel, panel)
+            panel.Activated:Connect(function()
+                self:toggle()
+            end)
+
+            local state = {
+                title = tostring(options.title or 'Yazu'),
+                key = 'End',
+                frames = 0,
+                clock = os.clock(),
+                fps = 0,
+            }
+
+            local function redraw()
+                local parts = { state.title }
+                if state.fps > 0 then parts[#parts + 1] = state.fps .. ' fps' end
+                local ping = self:_ping()
+                if ping then parts[#parts + 1] = ping .. ' ms' end
+                parts[#parts + 1] = state.key .. ' to ' .. (self._visible and 'hide' or 'show')
+                label.Text = table.concat(parts, '   ')
+                dot.BackgroundColor3 = Theme.color.accent
+            end
+
+            self._maid:give(RunService.RenderStepped:Connect(function()
+                state.frames = state.frames + 1
+                local now = os.clock()
+                if now - state.clock >= 1 then
+                    state.fps = math.floor(state.frames / (now - state.clock) + 0.5)
+                    state.frames, state.clock = 0, now
+                    redraw()
+                end
+            end))
+
+            self._watermark = {
+                gui = gui,
+                panel = panel,
+                setKey = function(name)
+                    state.key = tostring(name or 'End')
+                    redraw()
+                end,
+                setText = function(text)
+                    state.title = tostring(text or 'Yazu')
+                    redraw()
+                end,
+                setVisible = function(on)
+                    gui.Enabled = on and true or false
+                end,
+                redraw = redraw,
+            }
+            redraw()
+        end
+
         -- ── toasts ────────────────────────────────────────────
         self.notifications = Notify.new(self._toastGui, options.notifySide)
         self._maid:give(self.notifications)
@@ -236,8 +400,15 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
         end
 
         -- ── hotkey ────────────────────────────────────────────
-        self._maid:give(UserInputService.InputBegan:Connect(function(input, processed)
-            if processed then
+        -- `processed` is true for every keystroke while any text box has focus,
+        -- the game's chat included. Honouring it blindly meant the toggle key
+        -- silently did nothing once you had clicked into a box, which is the
+        -- one thing that makes a menu feel broken. Ask what is focused instead.
+        self._maid:give(UserInputService.InputBegan:Connect(function(input)
+            if input.UserInputType ~= Enum.UserInputType.Keyboard then
+                return
+            end
+            if UserInputService:GetFocusedTextBox() then
                 return
             end
             if input.KeyCode == self._hotkey then
@@ -249,6 +420,7 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
             self:_paint()
         end))
 
+        self:_refreshHint()
         self:_paint()
         return self
     end
@@ -448,6 +620,16 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
         if self._blurWanted then
             self._blur.setEnabled(visible)
         end
+        -- the watermark says "End to hide" or "End to show" depending
+        if self._watermark then self._watermark.redraw() end
+    end
+
+    function Window:setWatermark(text)
+        if self._watermark then self._watermark.setText(text) end
+    end
+
+    function Window:setWatermarkVisible(on)
+        if self._watermark then self._watermark.setVisible(on) end
     end
 
     function Window:toggle()
@@ -458,9 +640,38 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
         return self._visible
     end
 
+    --- Round-trip time in milliseconds, or nil when the client will not say.
+    function Window:_ping()
+        local ok, value = pcall(function()
+            local stats = game:GetService('Stats')
+            local item = stats and stats.Network and stats.Network.ServerStatsItem
+            local ping = item and item['Data Ping']
+            return ping and math.floor(ping:GetValue() + 0.5) or nil
+        end)
+        if ok and type(value) == 'number' and value > 0 then return value end
+        return nil
+    end
+
+    function Window:keyName()
+        local key = self._hotkey
+        if typeof(key) == 'EnumItem' then return key.Name end
+        return 'End'
+    end
+
+    function Window:_refreshHint()
+        local name = self:keyName()
+        if self._hint then
+            self._hint.Text = name .. ' to hide'
+        end
+        if self._watermark then
+            self._watermark.setKey(name)
+        end
+    end
+
     function Window:setHotkey(keyCode)
         if typeof(keyCode) == 'EnumItem' then
             self._hotkey = keyCode
+            self:_refreshHint()
             return true
         end
         return false

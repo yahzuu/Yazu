@@ -524,7 +524,13 @@ return function(Library)
 
         function shim:SetWatermark(text)
             if self._windowShim then
-                self._windowShim._window:setFooter(text)
+                self._windowShim._window:setWatermark(text)
+            end
+        end
+
+        function shim:SetWatermarkVisibility(on)
+            if self._windowShim then
+                self._windowShim._window:setWatermarkVisible(on)
             end
         end
 

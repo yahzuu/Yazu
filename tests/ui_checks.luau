@@ -329,6 +329,64 @@ print('ui: teardown')
 tryCall('Unload runs', function() Library:Unload() end)
 check('window reference cleared', Library.window == nil)
 
+
+-- fires a key the way UserInputService does
+local function uisFire(key)
+    game:GetService('UserInputService').InputBegan:fire({
+        UserInputType = Enum.UserInputType.Keyboard, KeyCode = key,
+    }, false)
+end
+
+
+print('window: the chrome that was missing')
+do
+    local W = Library:CreateWindow({ Title = 'Yazu', Subtitle = '0.1', AutoShow = true })
+    local win = W._window or W
+
+    check('there is a close button at all', win._closeButton ~= nil)
+    check('there is a hint line', win._hint ~= nil)
+    check('there is a watermark', win._watermark ~= nil)
+    check('the watermark has its own ScreenGui', win._markGui ~= nil and win._markGui ~= win._gui)
+
+    win:setHotkey(Enum.KeyCode.End)
+    check('the hint names the key', win._hint.Text == 'End to hide', win._hint.Text)
+
+    win:setHotkey(Enum.KeyCode.Insert)
+    check('and follows a rebind', win._hint.Text == 'Insert to hide', win._hint.Text)
+
+    -- the close button hides the menu
+    win:setVisible(true)
+    win._closeButton.Activated:fire()
+    check('the close button hides the menu', win:isVisible() == false)
+
+    -- the watermark brings it back
+    win._watermark.panel.Activated:fire()
+    check('clicking the watermark brings it back', win:isVisible() == true)
+
+    -- the hotkey works, and is not eaten by a focused text box
+    win:setHotkey(Enum.KeyCode.End)
+    FOCUSED_TEXTBOX = nil
+    uisFire(Enum.KeyCode.End)
+    check('the hotkey hides the menu', win:isVisible() == false)
+    uisFire(Enum.KeyCode.End)
+    check('and shows it again', win:isVisible() == true)
+
+    FOCUSED_TEXTBOX = { ClassName = 'TextBox' }
+    uisFire(Enum.KeyCode.End)
+    check('a focused text box swallows the key, as it should', win:isVisible() == true)
+    FOCUSED_TEXTBOX = nil
+
+    uisFire(Enum.KeyCode.Insert)
+    check('another key does nothing', win:isVisible() == true)
+
+    win:setWatermark('Yazu 0.2')
+    check('the watermark text can be set', win._watermark ~= nil)
+    win:setWatermarkVisible(false)
+    check('the watermark can be switched off', win._markGui.Enabled == false)
+    win:setWatermarkVisible(true)
+    check('and back on', win._markGui.Enabled == true)
+end
+
 print('')
 print(('ui checks: %d passed, %d failed'):format(pass, fail))
 if fail > 0 then
