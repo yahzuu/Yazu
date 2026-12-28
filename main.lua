@@ -23,7 +23,7 @@ local State    = load('core/state.lua')
 local RunService       = Services.RunService
 local UserInputService = Services.UserInputService
 
-local Window = Library:CreateWindow({ Title = 'Yazu 0.01297 ', Center = true, AutoShow = true })
+local Window = Library:CreateWindow({ Title = 'Yazu 0.01298 ', Center = true, AutoShow = true })
 
 UserInputService.MouseIcon = ''
 RunService.RenderStepped:Connect(function()
@@ -165,6 +165,7 @@ end
 
 if placeId == 10266164381 then
     safeLoad('features/bloodlines_combat.lua')         -- Combat: visualizer, state, hitboxes, aim, opponent book
+    safeLoad('features/bloodlines_sniper.lua')         -- Tailed Beast Sniper: find, join by Job ID, webhook
     safeLoadRetry('features/bloodlines_record.lua', 3) -- Safety > Recorder: remotes, server answers, paths, values, animations, snapshots
     safeLoad('features/bloodlines_dump.lua')           -- Safety > Reports: Full Dump (scripts, modules, remotes, world map)
 end
@@ -230,6 +231,8 @@ if placeId == 10266164381 then
         -- The two combat features that act rather than read must not come back
         -- on by themselves from a saved config.
         if idx == 'BLC_JutsuAim' or idx == 'BLC_AimAssist' then BloodlinesNoSaveIds[#BloodlinesNoSaveIds + 1] = idx end
+        -- the hunt teleports between servers, so it never comes back on by itself
+        if idx == 'BLS_Hunt' or idx == 'BLS_SweepArenas' then BloodlinesNoSaveIds[#BloodlinesNoSaveIds + 1] = idx end
     end
     -- the ESP player labels are always on; never saved, and a saved "off" is ignored while the autoload runs
     for _, idx in ipairs(State.BloodlinesEspAlways or {}) do BloodlinesNoSaveIds[#BloodlinesNoSaveIds + 1] = idx end
@@ -315,4 +318,4 @@ task.delay(1.5, function()
 end)
 -- <<< autoload gate
 
-print("version0.0132")
+print("version0.0133")
