@@ -636,6 +636,13 @@ return function(State, Tabs, Services, Library)
     -- ── UI ────────────────────────────────────────────────────
 
     local Grp = Tab:AddRightGroupbox('Player Box ESP')
+    -- Twenty controls on one card, already divided into three blocks by
+    -- two dividers. The dividers become cards: what the box looks like,
+    -- what is written on it, and how big and how far.
+    local EspBox = {
+        labels = Tab:AddLeftGroupbox('Labels'),
+        size   = Tab:AddLeftGroupbox('Size And Range'),
+    }
 
     Grp:AddToggle('BLE_Box', {
         Text = 'Player ESP',
@@ -660,32 +667,28 @@ return function(State, Tabs, Services, Library)
         Tooltip = 'Prints 847 / 1200 at the head of each rail. Off leaves the bars with no numbers.',
     })
 
-    Grp:AddDivider()
-
-    Grp:AddToggle('BLE_HealthBar', { Text = 'Health bar (left edge)', Default = true })
-    Grp:AddToggle('BLE_ChakraBar', { Text = 'Chakra bar (left, beside health)', Default = true })
-    Grp:AddToggle('BLE_BloodBar', { Text = 'Blood bar (right edge)', Default = false })
-    Grp:AddToggle('BLE_Username', { Text = '@username under the name', Default = true })
-    Grp:AddToggle('BLE_Village', { Text = 'Village and rank', Default = true })
-    Grp:AddToggle('BLE_Bloodline', { Text = 'Bloodline', Default = true })
-    Grp:AddToggle('BLE_Distance2', { Text = 'Distance (bottom)', Default = true })
-    Grp:AddToggle('BLE_Held', { Text = 'Held item (bottom)', Default = true })
-    Grp:AddToggle('BLE_Tags', {
+    EspBox.labels:AddToggle('BLE_HealthBar', { Text = 'Health bar (left edge)', Default = true })
+    EspBox.labels:AddToggle('BLE_ChakraBar', { Text = 'Chakra bar (left, beside health)', Default = true })
+    EspBox.labels:AddToggle('BLE_BloodBar', { Text = 'Blood bar (right edge)', Default = false })
+    EspBox.labels:AddToggle('BLE_Username', { Text = '@username under the name', Default = true })
+    EspBox.labels:AddToggle('BLE_Village', { Text = 'Village and rank', Default = true })
+    EspBox.labels:AddToggle('BLE_Bloodline', { Text = 'Bloodline', Default = true })
+    EspBox.labels:AddToggle('BLE_Distance2', { Text = 'Distance (bottom)', Default = true })
+    EspBox.labels:AddToggle('BLE_Held', { Text = 'Held item (bottom)', Default = true })
+    EspBox.labels:AddToggle('BLE_Tags', {
         Text = 'Tags',
         Default = true,
         Tooltip = 'Sensing, Gripping, Knocked and the rest. The row is built but draws nothing until the game value behind each one is known.',
     })
 
-    Grp:AddDivider()
-
-    Grp:AddSlider('BLE_Distance', { Text = 'Max Distance', Default = 2000, Min = 100, Max = 5000, Rounding = 0 })
-    Grp:AddSlider('BLE_MaxDrawn', {
+    EspBox.size:AddSlider('BLE_Distance', { Text = 'Max Distance', Default = 2000, Min = 100, Max = 5000, Rounding = 0 })
+    EspBox.size:AddSlider('BLE_MaxDrawn', {
         Text = 'Draw Nearest', Default = 12, Min = 1, Max = 30, Rounding = 0,
         Tooltip = 'Each player costs twenty-three drawings. Twelve is comfortable; thirty is a full server and will cost frames.',
     })
-    Grp:AddSlider('BLE_TextSize', { Text = 'Text Size', Default = 13, Min = 9, Max = 22, Rounding = 0 })
-    Grp:AddSlider('BLE_RailWidth', { Text = 'Bar Thickness', Default = 3, Min = 2, Max = 8, Rounding = 0 })
-    Grp:AddSlider('BLE_BoxRatio', { Text = 'Box Width', Default = 0.52, Min = 0.3, Max = 1, Rounding = 2 })
+    EspBox.size:AddSlider('BLE_TextSize', { Text = 'Text Size', Default = 13, Min = 9, Max = 22, Rounding = 0 })
+    EspBox.size:AddSlider('BLE_RailWidth', { Text = 'Bar Thickness', Default = 3, Min = 2, Max = 8, Rounding = 0 })
+    EspBox.size:AddSlider('BLE_BoxRatio', { Text = 'Box Width', Default = 0.52, Min = 0.3, Max = 1, Rounding = 2 })
 
     if not TAGS_READY then
         Grp:AddLabel('Tags are wired but silent: no dump names the value the game sets '

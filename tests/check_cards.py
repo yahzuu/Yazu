@@ -19,17 +19,14 @@ import sys
 LIMIT = 14
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
+# Everything left is in a universal page or another game's file.  Every
+# Bloodlines card is at or under the limit now.
 BASELINE = {
-    ('bloodlines.lua', 'Advanced'): 28,
-    ('bloodlines_record.lua', 'Recorder'): 19,
-    ('bloodlines.lua', 'Harvest'): 26,
     ('aimbot.lua', 'Config'): 24,
     ('aimbot.lua', 'Aimbot'): 22,
     ('volleyball_legends.lua', 'Auto'): 20,
-    ('bloodlines_esp.lua', 'Player Box ESP'): 20,
     ('aot.lua', 'Gear, speeds, grabs (client state)'): 18,
     ('aimbot.lua', 'Checks'): 17,
-    ('bloodlines_dodge.lua', 'Boss Dodging'): 16,
     ('misc.lua', 'Misc'): 15,
     ('esp.lua', 'ESP'): 15,
 }

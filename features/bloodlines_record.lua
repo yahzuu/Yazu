@@ -217,6 +217,15 @@ return function(State, Tabs, Services, Library)
         G = Tab:AddRightGroupbox('Recorder')
     end
 
+    -- Nineteen controls, of which thirteen are "record this as well"
+    -- switches. Those are a list, so they go on a card of their own and
+    -- the master switch and the tools stay where the eye lands first.
+    local RecTab = Tabs.blRecorder or Tabs.bloodlines
+    local RecBox = { what = G }
+    if RecTab and type(RecTab.AddLeftGroupbox) == 'function' then
+        RecBox.what = RecTab:AddLeftGroupbox('What To Record')
+    end
+
     -- ============================================================
     --  CONFIG (runtime paths and limits I chose; this game exposes no addresses to a Lua client)
     -- ============================================================
@@ -1164,26 +1173,26 @@ return function(State, Tabs, Services, Library)
         end
     end })
     pcall(function() Toggles.BLRecord:AddKeyPicker('BLRecordKey', { Default = 'None', SyncToggleState = true, Mode = 'Toggle', Text = 'Record' }) end)
-    G:AddToggle('BLROut', { Text = 'My remotes + server answers', Default = true })
-    G:AddToggle('BLRIn', { Text = 'Server events (everyone\'s effects)', Default = true })
-    G:AddToggle('BLRAnim', { Text = 'Animations', Default = true })
-    G:AddToggle('BLRWorld', { Text = 'World, status values, attributes', Default = true })
-    G:AddToggle('BLRSnap', { Text = 'Snapshots', Default = true })
-    G:AddToggle('BLRGui', { Text = 'On-screen text and chat', Default = true })
-    G:AddToggle('BLRKeys', { Text = 'My keys and clicks', Default = true })
-    G:AddToggle('BLRTrack', { Text = 'My motion (4 per second)', Default = true })
-    G:AddToggle('BLRField', { Text = 'Everyone\'s positions (4 per second)', Default = true,
+    RecBox.what:AddToggle('BLROut', { Text = 'My remotes + server answers', Default = true })
+    RecBox.what:AddToggle('BLRIn', { Text = 'Server events (everyone\'s effects)', Default = true })
+    RecBox.what:AddToggle('BLRAnim', { Text = 'Animations', Default = true })
+    RecBox.what:AddToggle('BLRWorld', { Text = 'World, status values, attributes', Default = true })
+    RecBox.what:AddToggle('BLRSnap', { Text = 'Snapshots', Default = true })
+    RecBox.what:AddToggle('BLRGui', { Text = 'On-screen text and chat', Default = true })
+    RecBox.what:AddToggle('BLRKeys', { Text = 'My keys and clicks', Default = true })
+    RecBox.what:AddToggle('BLRTrack', { Text = 'My motion (4 per second)', Default = true })
+    RecBox.what:AddToggle('BLRField', { Text = 'Everyone\'s positions (4 per second)', Default = true,
         -- Nearest 8 players and 6 NPCs within 300 studs: position, health, and their
         -- geometry relative to you. Snapshots carried this only every 5 seconds.
         Tooltip = 'Record everyone nearby four times a second' })
-    G:AddToggle('BLRDuel', { Text = 'Fight Geometry', Default = true,
+    RecBox.what:AddToggle('BLRDuel', { Text = 'Fight Geometry', Default = true,
         -- While a living hostile is within 150 studs: where it is, where you are,
         -- how far above it you are, and whether it is turned toward you. This is
         -- what lets a dodge be measured from an auto farm that never gets hit.
         Tooltip = 'Record fight geometry ten times a second' })
-    G:AddToggle('BLROurs', { Text = 'Also this script\'s own remote calls', Default = false,
+    RecBox.what:AddToggle('BLROurs', { Text = 'Also this script\'s own remote calls', Default = false,
         Tooltip = 'Off: only the game\'s own calls. On: calls made by this script are written too, marked ours = true.' })
-    G:AddToggle('BLRSpy', { Text = 'Spy: log everything another script does', Default = false,
+    RecBox.what:AddToggle('BLRSpy', { Text = 'Spy: log everything another script does', Default = false,
         -- Turn this on, switch every automation of this script OFF, then run the
         -- other script. Every remote it fires or invokes (with the server's answer),
         -- and every fireclickdetector / fireproximityprompt / firetouchinterest /
