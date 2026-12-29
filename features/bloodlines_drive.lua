@@ -21,7 +21,7 @@ local Toggles = getgenv().Toggles
 local Players = Services and Services.Players or game:GetService('Players')
 local LocalPlayer = Players.LocalPlayer
 
-local DRIVE_BUILD = 'd24'
+local DRIVE_BUILD = 'd25'
 -- Sampled immediately before the sit remote fires and read immediately after,
 -- because a reading taken at the end of the run has two farms in between it.
 local sitHadFieldBefore = nil
@@ -857,6 +857,7 @@ local function checkFarm(label, flag, seconds, extras)
     if invOk and type(inv) == 'table' then
         say(string.format('  the inventory snapshot holds %s distinct item(s), armed %s, snapshot taken %s',
             tostring(inv.distinct), tostring(inv.armed), tostring(inv.haveSnapshot)))
+        say('  it was read through: ' .. tostring(inv.source))
         if #(inv.some or {}) > 0 then
             say('    some of them: ' .. table.concat(inv.some, ', '))
         end
