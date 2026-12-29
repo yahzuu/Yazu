@@ -2483,8 +2483,26 @@ local TargetGrp  = (Tabs.blBossFarm or Tab):AddRightGroupbox('Target')
 -- Everything that tunes the farm rather than aiming it. rin could not read
 -- the Boss Farm card with thirty-seven controls in it; it has seven now and
 -- the rest sit here, in the same place, one column over.
-local FarmAdv    = (Tabs.blBossFarm or Tab):AddRightGroupbox('Advanced')
-local UtilGrp    = (Tabs.blItemFarm or Tab):AddLeftGroupbox('Harvest')
+-- Advanced carried twenty-eight controls covering three separate jobs:
+-- how the swing lands, where the character stands, and what it does with
+-- the kill. One table rather than three locals, for the register ceiling.
+local FarmAdv    = (Tabs.blBossFarm or Tab):AddRightGroupbox('Attack')
+local FarmBox = {
+    stand = (Tabs.blBossFarm or Tab):AddRightGroupbox('Positioning'),
+    after = (Tabs.blBossFarm or Tab):AddRightGroupbox('After The Kill'),
+}
+-- The page is Item Farm and so is its master toggle, so the card is too.
+-- It was called Harvest and carried twenty-six controls covering four
+-- separate jobs: harvesting, looting, fruit and the session webhook.
+-- One table rather than four locals: this file is at Luau's 200 local
+-- register ceiling at file scope.
+local UtilGrp    = (Tabs.blItemFarm or Tab):AddLeftGroupbox('Item Farm')
+local UtilBox = {
+    harvest = (Tabs.blItemFarm or Tab):AddLeftGroupbox('Harvest'),
+    loot    = (Tabs.blItemFarm or Tab):AddRightGroupbox('Loot'),
+    fruit   = (Tabs.blItemFarm or Tab):AddRightGroupbox('Fruit'),
+    session = (Tabs.blItemFarm or Tab):AddRightGroupbox('Session'),
+}
 local QuestGrp   = (Tabs.blProgress or Tab):AddLeftGroupbox('Quests')
 -- ================================================================
 --  LOAD IN
@@ -4473,27 +4491,27 @@ FarmAdv:AddToggle('BL_IgnoreAttackGate', { Text = 'Ignore Attack Gate', Default 
     -- one - no skill running, no melee or heavy cooldown, not stunned, blocking,
     -- gripping, knocked, dashing or occupied. On: send regardless.
     Tooltip = 'Swing even when the game would refuse' })
-FarmAdv:AddSlider('BL_StandDistance', { Text = 'Stand Distance', Default = 5, Min = 2, Max = 15, Rounding = 1 })
-FarmAdv:AddSlider('BL_StandHeight', { Text = 'Stand Height Offset', Default = 0, Min = -5, Max = 10, Rounding = 1 })
-FarmAdv:AddDropdown('BL_StandMode', { Text = 'Stand Position', Default = 'Hover', Values = { 'Behind', 'Front', 'Left', 'Right', 'Orbit', 'Hover' },
+FarmBox.stand:AddSlider('BL_StandDistance', { Text = 'Stand Distance', Default = 5, Min = 2, Max = 15, Rounding = 1 })
+FarmBox.stand:AddSlider('BL_StandHeight', { Text = 'Stand Height Offset', Default = 0, Min = -5, Max = 10, Rounding = 1 })
+FarmBox.stand:AddDropdown('BL_StandMode', { Text = 'Stand Position', Default = 'Hover', Values = { 'Behind', 'Front', 'Left', 'Right', 'Orbit', 'Hover' },
     -- Relative to the way the target faces. Behind is the way past a held block,
     -- if the block is directional (UNVERIFIED). Hover floats above and behind
     -- the target, facing it. The game bans (Offense 2E) for being airborne over
     -- 5 s with no ground within 9 studs below, so Hover keeps ground under you
     -- (see the Anti-Cheat dump).
     Tooltip = 'Where to stand relative to the target' })
-FarmAdv:AddToggle('BL_SmoothFollow', { Text = 'Smooth Follow', Default = true,
+FarmBox.stand:AddToggle('BL_SmoothFollow', { Text = 'Smooth Follow', Default = true,
     Tooltip = 'Moves a little every frame toward the stand spot and keeps facing the target. Off = old behaviour: one teleport per interval.' })
-FarmAdv:AddSlider('BL_FollowSpeed', { Text = 'Follow Speed', Default = 60, Min = 10, Max = 200, Rounding = 0 })
+FarmBox.stand:AddSlider('BL_FollowSpeed', { Text = 'Follow Speed', Default = 60, Min = 10, Max = 200, Rounding = 0 })
 FarmGrp:AddSlider('BL_HoverHeight', { Text = 'Hover Height', Default = 3, Min = 1, Max = 12, Rounding = 1,
     -- What you asked for. The game bans (2E) when nothing is within 9 studs
     -- below you for 5 s, so the follower measures the ground under the hover
     -- spot every frame and lowers it until the ground is within 7.5 studs.
     -- Directly above a mob counts as ground.
     Tooltip = 'Keep ground under you so 2E never fires' })
-FarmAdv:AddToggle('BL_HoverAim', { Text = 'Tilt To Aim', Default = true,
+FarmBox.stand:AddToggle('BL_HoverAim', { Text = 'Tilt To Aim', Default = true,
     Tooltip = 'Faces the target\'s body, not just its direction on the ground. Off = turns left/right only.' })
-FarmAdv:AddToggle('BL_IdleHigh', { Text = 'Float When Idle', Default = true,
+FarmBox.stand:AddToggle('BL_IdleHigh', { Text = 'Float When Idle', Default = true,
     -- While Auto Farm / Auto Target is on and there is no target to hit (between
     -- mobs, waiting, nothing loaded), you are lifted this high above the ground.
     -- You come down to the stand spot only when a target is picked, and swings
@@ -4502,30 +4520,30 @@ FarmAdv:AddToggle('BL_IdleHigh', { Text = 'Float When Idle', Default = true,
     -- on the way out by Block BanMe Reports, which this switches on; whether the
     -- server also checks height is UNVERIFIED.
     Tooltip = 'How high you float with no target' })
-FarmAdv:AddSlider('BL_IdleHeight', { Text = 'Idle Height', Default = 120, Min = 20, Max = 400, Rounding = 0 })
-FarmAdv:AddSlider('BL_PerchHeight', { Text = 'Perch Height', Default = 60, Min = 15, Max = 200, Rounding = 0,
+FarmBox.stand:AddSlider('BL_IdleHeight', { Text = 'Idle Height', Default = 120, Min = 20, Max = 400, Rounding = 0 })
+FarmBox.stand:AddSlider('BL_PerchHeight', { Text = 'Perch Height', Default = 60, Min = 15, Max = 200, Rounding = 0,
     Tooltip = 'Between swings you wait this high above the enemy (and PerchOffset to the side) and drop onto it only to swing.' })
-FarmAdv:AddSlider('BL_PerchOffset', { Text = 'Perch sideways offset (studs)', Default = 14, Min = 0, Max = 40, Rounding = 0,
+FarmBox.stand:AddSlider('BL_PerchOffset', { Text = 'Perch sideways offset (studs)', Default = 14, Min = 0, Max = 40, Rounding = 0,
     Tooltip = 'Keeps you off the spot where a jumping enemy lands for its ground slam.' })
-FarmAdv:AddSlider('BL_StrikeSpeed', { Text = 'Strike Speed', Default = 250, Min = 60, Max = 600, Rounding = 0 })
-FarmAdv:AddToggle('BL_FarmNoclip', { Text = 'No Enemy Collision', Default = true,
+FarmBox.stand:AddSlider('BL_StrikeSpeed', { Text = 'Strike Speed', Default = 250, Min = 60, Max = 600, Rounding = 0 })
+FarmBox.stand:AddToggle('BL_FarmNoclip', { Text = 'No Enemy Collision', Default = true,
     -- Turns off collision on your character while Auto Farm / Auto Target runs,
     -- so a jumping enemy cannot land on you and treat you as ground. Whether the
     -- game still counts you as standing there is UNVERIFIED.
     Tooltip = 'Enemies cannot land on you while farming' })
 FarmAdv:AddSlider('BL_IdleEngageRange', { Text = 'Swing only within (studs) while floating', Default = 30, Min = 8, Max = 80, Rounding = 0 })
-FarmAdv:AddSlider('BL_HoverOffset', { Text = 'Hover Horizontal Offset (studs)', Default = 2, Min = 0, Max = 10, Rounding = 1 })
-FarmAdv:AddSlider('BL_OrbitSpeed', { Text = 'Orbit Speed (deg/s)', Default = 180, Min = 30, Max = 720, Rounding = 0 })
+FarmBox.stand:AddSlider('BL_HoverOffset', { Text = 'Hover Horizontal Offset (studs)', Default = 2, Min = 0, Max = 10, Rounding = 1 })
+FarmBox.stand:AddSlider('BL_OrbitSpeed', { Text = 'Orbit Speed (deg/s)', Default = 180, Min = 30, Max = 720, Rounding = 0 })
 FarmAdv:AddDropdown('BL_TargetPriority', { Text = 'Target Priority', Default = 'Nearest', Values = { 'Nearest', 'Lowest Health' } })
 FarmAdv:AddSlider('BL_MaxTargetDistance', { Text = 'Max Target Distance', Default = 0, Min = 0, Max = 3000, Rounding = 0 })
 
 FarmAdv:AddToggle('BL_AutoAttack', { Text = 'Auto Attack', Default = false })
-FarmAdv:AddToggle('BL_FinishKnocked', { Text = 'Finish And Collect', Default = true,
+FarmBox.after:AddToggle('BL_FinishKnocked', { Text = 'Finish And Collect', Default = true,
     -- When the Auto Farm target is knocked, grips it; when it is gone (gripped,
     -- killed or despawned), collects loose items nearby before the next target.
     Tooltip = 'Grip the target, then collect its drops' })
-FarmAdv:AddSlider('BL_DropWait', { Text = 'Wait For Drops', Default = 3, Min = 0.5, Max = 8, Rounding = 1 })
-FarmAdv:AddSlider('BL_DropRange', { Text = 'Pickup Range', Default = 60, Min = 10, Max = 200, Rounding = 0 })
+FarmBox.after:AddSlider('BL_DropWait', { Text = 'Wait For Drops', Default = 3, Min = 0.5, Max = 8, Rounding = 1 })
+FarmBox.after:AddSlider('BL_DropRange', { Text = 'Pickup Range', Default = 60, Min = 10, Max = 200, Rounding = 0 })
 FarmGrp:AddButton({ Text = 'Only Manda', Func = function()
     Options.BL_TargetFilter:SetValue({ 'Manda' })
     Library:Notify('Auto Farm now only targets Combat NPCs with "Manda" in the name')
@@ -4540,13 +4558,13 @@ task.spawn(function()
     task.wait(6)
     pcall(refreshFarmLists, true)
 end)
-FarmAdv:AddButton({ Text = 'Set Farm Anchor Here', Func = function()
+FarmBox.after:AddButton({ Text = 'Set Farm Anchor Here', Func = function()
     local _, _, root = getCharacter()
     if not root then Library:Notify('No living character') return end
     rt.anchor = root.Position
     Library:Notify('Farm anchor saved')
 end })
-FarmAdv:AddButton({ Text = 'Clear Farm Anchor', Func = function() rt.anchor = nil end })
+FarmBox.after:AddButton({ Text = 'Clear Farm Anchor', Func = function() rt.anchor = nil end })
 
 TargetGrp:AddToggle('BL_AutoTarget', { Text = 'Auto Target Player', Default = false,
     Tooltip = 'Same engine as Auto Farm, but the targets are other players. Turns Auto Farm off. Untested in game.' })
@@ -7071,12 +7089,12 @@ end
 --  can be checked), the loot object layout (inferred from the click handler at L8201-8202) and the fruit return shape.
 -- ================================================================
 
-UtilGrp:AddInput('BL_HarvestFilter', { Default = '', Text = 'Harvest name contains', Placeholder = 'empty = any item' })
-UtilGrp:AddSlider('BL_HarvestInterval', { Text = 'Harvest Interval (s) - uncalibrated', Default = 1.5, Min = 0.5, Max = 5, Rounding = 1 })
-UtilGrp:AddSlider('BL_HarvestSkip', { Text = 'Skip Collected For', Default = 30, Min = 0, Max = 300, Rounding = 0 })
-UtilGrp:AddSlider('BL_HarvestAttempts', { Text = 'Pickup Attempts Per Item', Default = 4, Min = 1, Max = 10, Rounding = 0 })
-UtilGrp:AddSlider('BL_HarvestVerify', { Text = 'Wait For Item To Change (s)', Default = 1.2, Min = 0.3, Max = 4, Rounding = 1 })
-UtilGrp:AddSlider('BL_HarvestFailCooldown', { Text = 'Retry Failed Item After (s)', Default = 20, Min = 3, Max = 300, Rounding = 0 })
+UtilBox.harvest:AddInput('BL_HarvestFilter', { Default = '', Text = 'Harvest name contains', Placeholder = 'empty = any item' })
+UtilBox.harvest:AddSlider('BL_HarvestInterval', { Text = 'Harvest Interval (s) - uncalibrated', Default = 1.5, Min = 0.5, Max = 5, Rounding = 1 })
+UtilBox.harvest:AddSlider('BL_HarvestSkip', { Text = 'Skip Collected For', Default = 30, Min = 0, Max = 300, Rounding = 0 })
+UtilBox.harvest:AddSlider('BL_HarvestAttempts', { Text = 'Pickup Attempts Per Item', Default = 4, Min = 1, Max = 10, Rounding = 0 })
+UtilBox.harvest:AddSlider('BL_HarvestVerify', { Text = 'Wait For Item To Change (s)', Default = 1.2, Min = 0.3, Max = 4, Rounding = 1 })
+UtilBox.harvest:AddSlider('BL_HarvestFailCooldown', { Text = 'Retry Failed Item After (s)', Default = 20, Min = 3, Max = 300, Rounding = 0 })
 
 local collect = { log = {}, stats = { ok = 0, fail = 0 } }
 
@@ -7410,13 +7428,13 @@ do
 end
 
 -- ---------------- Loot drops (includes quest rewards and other players' drops) ----------------
-UtilGrp:AddSlider('BL_LootInterval', { Text = 'Loot Interval (s)', Default = 1, Min = 0.3, Max = 5, Rounding = 1 })
-UtilGrp:AddInput('BL_LootIgnore', { Default = '', Text = 'Never pick up (names)', Placeholder = 'empty = take everything',
+UtilBox.loot:AddSlider('BL_LootInterval', { Text = 'Loot Interval (s)', Default = 1, Min = 0.3, Max = 5, Rounding = 1 })
+UtilBox.loot:AddInput('BL_LootIgnore', { Default = '', Text = 'Never pick up (names)', Placeholder = 'empty = take everything',
     -- Empty = every drop is taken. The progression guide lists Sand Cloud
     -- (Gaara) as a rare drop that makes the Desert Master armor, so it is no
     -- longer skipped by default.
     Tooltip = 'Drops to leave on the ground' })
-UtilGrp:AddSlider('BL_LootRange', { Text = 'Loot Range (studs)', Default = 200, Min = 20, Max = 1500, Rounding = 0 })
+UtilBox.loot:AddSlider('BL_LootRange', { Text = 'Loot Range (studs)', Default = 200, Min = 20, Max = 1500, Rounding = 0 })
 UtilGrp:AddToggle('BL_AutoLoot', { Text = 'Auto Loot', Default = false,
     Tooltip = 'Picks up loose items: objects with an ID value and an Active flag (the PickUp click handler). Untested in game.' })
 
@@ -7495,23 +7513,23 @@ do
 end
 
 -- ---------------- Fruits ----------------
-UtilGrp:AddSlider('BL_FruitInterval', { Text = 'Fruit Scan Interval (s)', Default = 3, Min = 1, Max = 30, Rounding = 0 })
+UtilBox.fruit:AddSlider('BL_FruitInterval', { Text = 'Fruit Scan Interval (s)', Default = 3, Min = 1, Max = 30, Rounding = 0 })
 UtilGrp:AddToggle('BL_AutoFruits', { Text = 'Auto Fruits', Default = false,
     -- Takes fruit that is in the world (ID + Active, the same objects the game's
     -- own click handler uses) by walking to it and sending PickUp. The game only
     -- lets you take it from under 8 studs, so the trip ends right on top of it.
     Tooltip = 'Walk to fruit and pick it up' })
-UtilGrp:AddToggle('BL_FruitRoam', { Text = 'Revisit Fruit Spots', Default = true,
+UtilBox.fruit:AddToggle('BL_FruitRoam', { Text = 'Revisit Fruit Spots', Default = true,
     -- Every spot where a fruit was seen is remembered (and saved). When nothing
     -- is nearby, the nearest spot not visited for the respawn time is visited
     -- next. Fruit trees keep their place; the respawn time is a guess.
     Tooltip = 'Go back to spots where fruit was seen' })
-UtilGrp:AddSlider('BL_FruitRespawn', { Text = 'Fruit Respawn Guess (s)', Default = 180, Min = 30, Max = 1200, Rounding = 0 })
-UtilGrp:AddInput('BL_FruitPriority', { Default = 'Life Up, Chakra Fruit', Text = 'Fruits to take first (name contains)',
+UtilBox.fruit:AddSlider('BL_FruitRespawn', { Text = 'Fruit Respawn Guess (s)', Default = 180, Min = 30, Max = 1200, Rounding = 0 })
+UtilBox.fruit:AddInput('BL_FruitPriority', { Default = 'Life Up, Chakra Fruit', Text = 'Fruits to take first (name contains)',
     Placeholder = 'Life Up, Chakra',
     Tooltip = 'Life Up Fruit and Chakra Fruit are item names in the game\'s own item list.' })
 
-UtilGrp:AddInput('BL_FruitNames', { Default = 'Apple, Orange, Banana, Mango, Pear, Life Up Fruit, Chakra Fruit, Fruit Of Forgetfulness', Text = 'Fruit names to take',
+UtilBox.fruit:AddInput('BL_FruitNames', { Default = 'Apple, Orange, Banana, Mango, Pear, Life Up Fruit, Chakra Fruit, Fruit Of Forgetfulness', Text = 'Fruit names to take',
     Placeholder = 'Apple, Orange, ...',
     -- The game's own client script puts fruit into the world as objects with an
     -- ID, an Active flag and a Pickupable tag (it asks NearbyFruitsPlease about
@@ -7551,7 +7569,7 @@ end
 -- trinkets, quest rewards, mob drops - with its name, real name and
 -- children, to YazuDumper/BL_DropProbe_<time>.txt. Press it right after a
 -- kill or next to a fruit and paste the file back.
-UtilGrp:AddButton({ Text = 'Probe Drops and Fruits (write file)', Tooltip = 'Dump every pickable object nearby',
+UtilBox.session:AddButton({ Text = 'Probe Drops and Fruits (write file)', Tooltip = 'Dump every pickable object nearby',
     Func = function()
         ensureItemScan()
         local _, _, root = getCharacter()
@@ -7838,7 +7856,7 @@ do
     onCleanup(function() run = run + 1 if fruitSpotsDirty then saveFruitSpots() end end)
 end
 
-UtilGrp:AddButton({ Text = 'Save Collect Log', Func = saveCollectLog })
+UtilBox.session:AddButton({ Text = 'Save Collect Log', Func = saveCollectLog })
 
 -- ================================================================
 --  METHODS TAB
@@ -7985,15 +8003,15 @@ do
     watchHealth(LocalPlayer.Character)
     connect(LocalPlayer.CharacterAdded, watchHealth)
 
-    UtilGrp:AddSlider('BL_HookReport', {
+    UtilBox.session:AddSlider('BL_HookReport', {
         Text = 'Session Report Every', Default = 0, Min = 0, Max = 240, Rounding = 0,
         Tooltip = 'Posts the running totals and the item tally to the same webhook as the drop feed.',
     })
-    UtilGrp:AddButton({ Text = 'Post Session Report Now', Func = function()
+    UtilBox.session:AddButton({ Text = 'Post Session Report Now', Func = function()
         local ok, err = postReport('by hand')
         Library:Notify(ok and 'Session report sent.' or ('Session report failed: ' .. tostring(err)), 6)
     end })
-    UtilGrp:AddButton({ Text = 'Reset Session Totals', Func = function()
+    UtilBox.session:AddButton({ Text = 'Reset Session Totals', Func = function()
         dropSession.started = os.time()
         dropSession.items = 0
         dropSession.itemsBy = {}
@@ -8018,10 +8036,10 @@ do
 end
 
 -- ---------------- drop feed UI ----------------
-UtilGrp:AddLabel('Drop webhook', true)
-UtilGrp:AddToggle('BL_DropFeed', { Text = 'Post drops to the webhook', Default = false,
+UtilBox.session:AddLabel('Drop webhook', true)
+UtilBox.session:AddToggle('BL_DropFeed', { Text = 'Post drops to the webhook', Default = false,
     Tooltip = "When your held count of an item goes up, posts a 'Got <item>' embed with its icon and category, batched so a multi-drop is one message. Uses the webhook URL in the sniper's Alert tab." })
-UtilGrp:AddButton({ Text = 'Test the drop webhook', Func = function()
+UtilBox.session:AddButton({ Text = 'Test the drop webhook', Func = function()
     local request = dropRequestFn()
     if not request then
         Library:Notify('This executor has no request function, so the drop feed cannot POST.', 6)

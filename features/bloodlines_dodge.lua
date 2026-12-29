@@ -456,6 +456,12 @@ return function(State, Tabs, Services, Library)
     -- ── UI ────────────────────────────────────────────────────
 
     local Grp = Tab:AddRightGroupbox('Boss Dodging')
+    -- Sixteen controls, with the animation-to-move mapping bolted onto the
+    -- end of the dodge settings. The mapping is its own job, so it gets its
+    -- own card.
+    local DodgeBox = {
+        map = Tab:AddLeftGroupbox('Animation Mapping'),
+    }
 
     Grp:AddToggle('BLD_Enabled', {
         Text = 'Dodge boss attacks',
@@ -496,7 +502,7 @@ return function(State, Tabs, Services, Library)
     statusLabel = Grp:AddLabel('Idle.', true)
     learnLabel = Grp:AddLabel('Learned 0 animation id(s) across bosses.', true)
 
-    Grp:AddButton({ Text = 'Read Attack Tables', Func = function()
+    DodgeBox.map:AddButton({ Text = 'Read Attack Tables', Func = function()
         local bosses, rows = readAttackTables()
         if not bosses then
             Library:Notify('Dodge: ' .. tostring(rows), 6)
@@ -506,7 +512,7 @@ return function(State, Tabs, Services, Library)
             bosses, rows, READOUT_FILE), 8)
     end })
 
-    Grp:AddButton({ Text = 'Print Learned Animations', Func = function()
+    DodgeBox.map:AddButton({ Text = 'Print Learned Animations', Func = function()
         local rows = {}
         for id, row in pairs(learned) do
             rows[#rows + 1] = string.format('%s | %s | seen %d | %.2fs',
@@ -521,21 +527,21 @@ return function(State, Tabs, Services, Library)
         Library:Notify(string.format('Dodge: printed %d learned animation(s) to the console', #rows), 6)
     end })
 
-    Grp:AddInput('BLD_MapId', {
+    DodgeBox.map:AddInput('BLD_MapId', {
         Text = 'Map: animation id',
         Placeholder = 'rbxassetid://101674984466406',
     })
-    Grp:AddDropdown('BLD_MapKind', {
+    DodgeBox.map:AddDropdown('BLD_MapKind', {
         Text = 'Map: reaction',
         Default = 'lift',
         Values = { 'lift', 'leash', 'quadrant', 'sidestep' },
     })
-    Grp:AddInput('BLD_MapMove', {
+    DodgeBox.map:AddInput('BLD_MapMove', {
         Text = 'Move Name',
         Placeholder = 'Samurai Kirin',
     })
 
-    Grp:AddButton({ Text = 'Add Mapping', Func = function()
+    DodgeBox.map:AddButton({ Text = 'Add Mapping', Func = function()
         local id = Options.BLD_MapId and Options.BLD_MapId.Value or ''
         if type(id) ~= 'string' or id == '' then
             Library:Notify('Dodge: paste an animation id first', 4)
@@ -551,7 +557,7 @@ return function(State, Tabs, Services, Library)
         Library:Notify('Dodge: mapped ' .. id, 4)
     end })
 
-    Grp:AddButton({ Text = 'Clear All Mappings', Func = function()
+    DodgeBox.map:AddButton({ Text = 'Clear All Mappings', Func = function()
         reactions = {}
         tableSave()
         statusLabel:SetText(string.format('%d mapping(s), %d learned.', countMapped(), countLearned()))
