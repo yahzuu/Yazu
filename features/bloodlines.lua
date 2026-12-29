@@ -2555,7 +2555,7 @@ do
     -- caches for minutes, so without a stamp there is no way to tell from a
     -- screenshot whether the client fetched the build that was just merged
     -- or the one before it.
-    local LOADIN_BUILD = 'b4'
+    local LOADIN_BUILD = 'b5'
     local continueState = { fired = false, path = nil, looked = 0, taps = 0, seen = 0 }
 
     --- Trim, strip rich-text tags, lower. Pure.
@@ -2897,7 +2897,12 @@ do
                         -- the console is not reachable on an elevated
                         -- executor and a run that worked is worth as much
                         -- evidence as one that did not.
-                        if not reported and continueState.looked >= 3 then
+                        -- The first run reported "not pressed after 3
+                        -- passes" while the menu had simply not appeared
+                        -- yet: at that point MenuScreen.Menu.Visible is
+                        -- still false. Report when it is pressed, or once
+                        -- forty passes have gone by without it.
+                        if not reported and (pressed or continueState.looked >= 40) then
                             reported = true
                             local note = pressed
                                 and ('pressed on pass ' .. continueState.looked)
