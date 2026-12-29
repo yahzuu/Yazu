@@ -40,12 +40,40 @@ local Toggles = getgenv().Toggles
 --      UniversalSynSaveInstance https://discord.gg/wx4ThpAsmw
 --      https://github.com/luau/UniversalSynSaveInstance
 --
---  Options is left EMPTY on purpose. The project's upstream repo was
---  404 from this bench when this was written and its mirror carries
---  only the loader stub, so the option names could not be read. An
---  invented option name would either be ignored or throw. Defaults it
---  is, and where the file lands gets read off the disk afterwards
---  rather than guessed at here.
+--  The options below are read from the project's own LuaDoc, in a copy
+--  of saveinstance.luau taken from a fork (astralsc) because the
+--  upstream repo answers 404 from this bench and the mirror rin linked
+--  carries only the loader stub. A fork is not the authority on what
+--  the loader actually fetches, so every option is passed inside a
+--  pcall and the call is retried with an empty table if it throws.
+--
+--  Set deliberately, with the project's own default in brackets:
+--
+--    Binary = false        [true]  The default writes a compressed
+--                                  .rbxl. XML opens in Studio just the
+--                                  same and can be read off the disk
+--                                  from here, which a zstd binary
+--                                  cannot without decoding it first.
+--    FilePath              [false] Default auto-names the file and
+--                                  AvoidFileOverwrite adds (1), (2).
+--                                  A timestamped path under Yazu/ means
+--                                  the file does not have to be hunted
+--                                  for and two saves never collide.
+--    ContinueOnError = true [false] One unreadable property should not
+--                                  throw away a save that takes minutes.
+--
+--  Left at their defaults on purpose, all of them off:
+--
+--    SafeMode, KillAllScripts   would close this hub mid-save
+--    ShutdownWhenDone           would close rin's game
+--    Anonymous                  marked RISKY by the project: it rewrites
+--                               text matching the player's name and id
+--                               anywhere in the output
+--    TreatUnionsAsParts         marked RISKY: loses union geometry
+--    SavePlayerCharacters       off by default, so no player character
+--                               is written out. Player objects are kept
+--                               out by naming Player in IgnoreList, see
+--                               the options table below.
 -- ================================================================
 
 local USSI_SOURCES = {
@@ -95,9 +123,42 @@ local function saveWorld()
         saving = false
         return false, 'saveinstance did not return a function'
     end
+    -- rin: "for their version it doesn't include the players."
+    -- He is right, and the source says so twice:
+    --
+    --     if not IsolatePlayers and
+    --        SaveInstanceOptions_valid.SaveNotCreatable == nil then
+    --         IgnoreList.Player = true
+    --     end
+    --
+    --     if not OPTIONS.SavePlayerCharacters then
+    --         ... IgnoreList[Character] = true
+    --
+    -- So on the defaults no Player object and no character is written.
+    -- That first one is conditional, though: it stops happening the
+    -- moment anything sets SaveNotCreatable. Naming Player in the list
+    -- outright does not depend on any of that.
+    --
+    -- Setting IgnoreList replaces the default rather than adding to it,
+    -- so the default's own two entries are repeated here verbatim:
+    --     IgnoreList = { "CoreGui", "CorePackages", Packages = false }
+    local options = {
+        Binary = false,
+        FilePath = 'Yazu/world_' .. tostring(os.time()) .. '.rbxlx',
+        ContinueOnError = true,
+        IgnoreList = { 'CoreGui', 'CorePackages', 'Player', Packages = false },
+    }
     task.spawn(function()
         print('[yazu] Save World: UniversalSynSaveInstance https://discord.gg/wx4ThpAsmw')
-        local ok, err = pcall(saveinstance, {})
+        local ok, err = pcall(saveinstance, options)
+        if not ok then
+            -- The option names come from a fork's copy of the source, not
+            -- from whatever the loader just fetched. If they are wrong,
+            -- the project's own defaults are better than no save.
+            warn('[yazu] Save World refused those options (' .. tostring(err)
+                .. '), retrying on the project defaults')
+            ok, err = pcall(saveinstance, {})
+        end
         if ok then
             print('[yazu] Save World finished.')
         else
