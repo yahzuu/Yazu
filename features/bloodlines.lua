@@ -2605,9 +2605,13 @@ do
         local roots = {}
         local gui = LocalPlayer:FindFirstChildOfClass('PlayerGui')
         if gui then roots[#roots + 1] = gui end
-        local hidden = rawget(getfenv(), 'gethui')
-        if type(hidden) == 'function' then
-            local ok, container = pcall(hidden)
+        -- The bare global, not rawget(getfenv(), ...). getfenv() reaches
+        -- the executor's globals through __index, and rawget steps over
+        -- __index, so that read came back nil every time: no
+        -- getconnections, no writefile, nothing. The rest of this
+        -- repository reads these the plain way and works.
+        if type(gethui) == 'function' then
+            local ok, container = pcall(gethui)
             if ok and container then roots[#roots + 1] = container end
         end
         pcall(function()
@@ -2669,10 +2673,10 @@ do
     --- Press a button the way the game's own click would. The menu
     --- listens on MouseButton1Down, so that comes first.
     local function pressButton(instance)
-        local connections = rawget(getfenv(), 'getconnections')
-        if type(connections) ~= 'function' then
+        if type(getconnections) ~= 'function' then
             return false, 'this executor has no getconnections'
         end
+        local connections = getconnections
         for _, signalName in ipairs({ 'MouseButton1Down', 'MouseButton1Click', 'Activated' }) do
             local ok, list = pcall(function() return connections(instance[signalName]) end)
             if ok and type(list) == 'table' and #list > 0 then
@@ -2753,7 +2757,6 @@ do
     --- reachable from here: Wave runs elevated, so the file is the only
     --- way a run reports back.
     local function writeButtonReport(note)
-        local writefile = rawget(getfenv(), 'writefile')
         if type(writefile) ~= 'function' then return false end
         local lines = { '[yazu] ' .. tostring(note) }
         local gui = LocalPlayer:FindFirstChildOfClass('PlayerGui')
@@ -2805,8 +2808,8 @@ do
         for _, entry in ipairs(found) do
             lines[#lines + 1] = '  ' .. entry.name .. '  "' .. entry.text .. '"  ' .. entry.path
         end
-        local connections = rawget(getfenv(), 'getconnections')
-        lines[#lines + 1] = 'getconnections: ' .. tostring(type(connections))
+        local connections = type(getconnections) == 'function' and getconnections or nil
+        lines[#lines + 1] = 'getconnections: ' .. tostring(type(getconnections))
         if menu and connections then
             local target = menu:FindFirstChild('Continue')
             lines[#lines + 1] = 'Menu.Continue: ' .. tostring(target ~= nil)
@@ -2881,9 +2884,9 @@ do
                         -- fair number of tries, because the console is
                         -- not reachable on an elevated executor.
                         if not continueState.fired and not reported
-                            and continueState.looked == 20 then
+                            and continueState.looked >= 3 then
                             reported = true
-                            writeButtonReport('Continue not found after 20 passes')
+                            writeButtonReport('Continue not found after ' .. continueState.looked .. ' passes')
                         end
                     end
                 end
