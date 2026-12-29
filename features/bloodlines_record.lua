@@ -16,7 +16,14 @@
 --    gui     text that shows up on screen (dialogue, quest and notification labels) and chat lines
 --    prompt  ProximityPrompts you trigger;  click  what you click in the world (path, class, ClickDetector?)
 --    kf      animation keyframe names as they are reached (attack hit frames show up here)
---    hp      every change of your own health;  track  your position, velocity and state four times a second
+--    hp      every change of health: yours (no who field) and every other player's and nearby NPC's (who names them)
+--    track   your position, velocity and state four times a second
+--    duel    ten times a second while a living hostile is within 150 studs: which one, both positions, both
+--            velocities, horizontal distance, how far ABOVE it you are, and whether it is turned toward you.
+--            This is what lets an attack that misses teach as much as one that lands, which is the whole point
+--            when the farm hovers out of reach and never takes a hit.
+--    field   four times a second: the nearest 8 players and 6 NPCs within 300 studs, with position, health and
+--            their geometry relative to you. Snapshots carried this only every 5 seconds.
 --    alert   written the moment the game's own script sends BanMe: what this script had on and where you were
 --    key     keys you press (never while a text box has focus);  mark  notes from "Mark moment"
 --  Limits: other players' own remote calls never reach your client, so "out" is only you; their skills show up as
@@ -236,6 +243,7 @@ return function(State, Tabs, Services, Library)
         -- several times a second whatever is happening (1165 rows in 31 minutes).
         QUIET_OUT = { UpdateMousePosition = true },
         MAX_ANIM_WATCH = 80,
+        MAX_HEALTH_WATCH = 80,     -- HealthChanged connections on other players and nearby NPCs
         NPC_RADIUS = 300,          -- studs: NPCs inside this distance get animation watchers and snapshot lines
         SNAP_NPCS = 10, SNAP_PLAYERS = 12,
         VALUE_CAP = 120,           -- values listed per root in a snapshot
@@ -251,6 +259,14 @@ return function(State, Tabs, Services, Library)
         -- position its effect lands at, with no hit needed.
         DUEL_EVERY = 0.1,          -- seconds between engagement rows
         DUEL_RADIUS = 150,         -- studs: a hostile this close counts as the fight
+        -- Everyone else on the field. Snapshots carried other players and the
+        -- other NPCs only every 5 seconds, which is far too coarse to see
+        -- someone circling you or to time anything against a second boss in the
+        -- room. These rows carry the positions alone, four times a second.
+        FIELD_EVERY = 0.25,
+        FIELD_PLAYERS = 8,
+        FIELD_NPCS = 6,
+        FIELD_RADIUS = 300,
         QUIET = {},                -- remote names that carry nothing useful; filled from the log's top counts, not guessed
     }
     local SLOT_KEY = '__YazuBLRecSlot'
@@ -621,15 +637,50 @@ return function(State, Tabs, Services, Library)
             if not parent then animWatched[model] = nil animCount = math.max(0, animCount - 1) end
         end))
     end
+    -- Snapshots sampled everyone else's health every 5 seconds, so a 90 damage
+    -- hit on another player and three 30s looked the same. My own health was
+    -- already exact; this makes theirs exact too. An hp row with a who field is
+    -- somebody else's; one without is mine.
+    local healthWatched, healthCount = {}, 0
+    local function watchOtherHealth(model, who)
+        if not model or healthWatched[model] then return end
+        if healthCount >= CFG.MAX_HEALTH_WATCH then return end
+        local hum = model:FindFirstChildOfClass('Humanoid')
+        if not hum then return end
+        healthWatched[model] = true
+        healthCount = healthCount + 1
+        local last = hum.Health
+        keep(hum.HealthChanged:Connect(function(h)
+            if rec.on and Toggles.BLRWorld.Value then
+                local delta = math.floor((h - last) * 10) / 10
+                if delta ~= 0 then
+                    write('hp', { who = who, hp = math.floor(h * 10) / 10,
+                        max = math.floor(hum.MaxHealth), delta = delta })
+                end
+            end
+            last = h
+        end))
+        keep(model.AncestryChanged:Connect(function(_, parent)
+            if not parent then
+                healthWatched[model] = nil
+                healthCount = math.max(0, healthCount - 1)
+            end
+        end))
+    end
+
     local function refreshAnimWatch()
         if LocalPlayer.Character then watchAnimator(LocalPlayer.Character, LocalPlayer.Name) end
         for _, p in ipairs(Players:GetPlayers()) do
-            if p ~= LocalPlayer and p.Character then watchAnimator(p.Character, p.Name) end
+            if p ~= LocalPlayer and p.Character then
+                watchAnimator(p.Character, p.Name)
+                watchOtherHealth(p.Character, p.Name)
+            end
         end
         eachNpcModel(function(m)
             local d = distanceTo(m)
             if d and d <= CFG.NPC_RADIUS then
                 watchAnimator(m, m.Name)
+                watchOtherHealth(m, m.Name)
                 local settings = m:FindFirstChild('Settings')
                 if settings and not valueRoots[settings] then
                     valueRoots[settings] = true
@@ -688,6 +739,67 @@ return function(State, Tabs, Services, Library)
             npcMax = hum and math.floor(hum.MaxHealth) or nil,
             myState = myHum and tostring(myHum:GetState()) or nil,
         })
+    end
+
+    -- Positions only, no values or attributes: those are what make a snapshot
+    -- expensive, and they do not change four times a second.
+    local function fieldSample()
+        local me = myRootPosition()
+        if not me then return end
+        local mine = { x = me.X, y = me.Y, z = me.Z }
+
+        local plist = {}
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= LocalPlayer then
+                local d = distanceTo(p.Character)
+                if d and d <= CFG.FIELD_RADIUS then plist[#plist + 1] = { player = p, distance = d } end
+            end
+        end
+        local players = {}
+        for _, item in ipairs(Pure.nearest(plist, CFG.FIELD_PLAYERS)) do
+            local pc = item.player.Character
+            local r = rootOf(pc)
+            local ph = pc and pc:FindFirstChildOfClass('Humanoid')
+            if r then
+                local look = r.CFrame and r.CFrame.LookVector or nil
+                local geo = Pure.engagement(mine,
+                    { x = r.Position.X, y = r.Position.Y, z = r.Position.Z },
+                    look and { x = look.X, y = look.Y, z = look.Z } or nil)
+                players[#players + 1] = {
+                    name = item.player.Name,
+                    p = { x = math.floor(r.Position.X * 10) / 10, y = math.floor(r.Position.Y * 10) / 10, z = math.floor(r.Position.Z * 10) / 10 },
+                    hp = ph and math.floor(ph.Health) or nil,
+                    flat = geo and geo.flat, dy = geo and geo.dy, facing = geo and geo.facing,
+                }
+            end
+        end
+
+        local nlist = {}
+        eachNpcModel(function(m)
+            local d = distanceTo(m)
+            if d and d <= CFG.FIELD_RADIUS then nlist[#nlist + 1] = { model = m, distance = d } end
+        end)
+        local npcs = {}
+        for _, item in ipairs(Pure.nearest(nlist, CFG.FIELD_NPCS)) do
+            local m = item.model
+            local r = rootOf(m)
+            local nh = m:FindFirstChildOfClass('Humanoid')
+            if r then
+                local look = r.CFrame and r.CFrame.LookVector or nil
+                local geo = Pure.engagement(mine,
+                    { x = r.Position.X, y = r.Position.Y, z = r.Position.Z },
+                    look and { x = look.X, y = look.Y, z = look.Z } or nil)
+                npcs[#npcs + 1] = {
+                    name = m.Name,
+                    p = { x = math.floor(r.Position.X * 10) / 10, y = math.floor(r.Position.Y * 10) / 10, z = math.floor(r.Position.Z * 10) / 10 },
+                    hp = nh and math.floor(nh.Health) or nil,
+                    flat = geo and geo.flat, dy = geo and geo.dy, facing = geo and geo.facing,
+                }
+            end
+        end
+
+        if #players == 0 and #npcs == 0 then return end
+        write('field', { players = players, npcs = npcs })
     end
 
     -- ============================================================
@@ -964,7 +1076,7 @@ return function(State, Tabs, Services, Library)
     -- ============================================================
     --  start / stop
     -- ============================================================
-    local snapAccum, snapTick, trackAccum, duelAccum = 0, 0, 0, 0
+    local snapAccum, snapTick, trackAccum, duelAccum, fieldAccum = 0, 0, 0, 0, 0
     local function start()
         if type(writefile) ~= 'function' or type(appendfile) ~= 'function' then
             notify('writefile / appendfile missing in this executor: cannot record.')
@@ -988,7 +1100,7 @@ return function(State, Tabs, Services, Library)
         rec.started = os.clock()
         queue, counts = {}, {}
         animWatched, animCount, inConns, valueWatched, valueCount, valueRoots = {}, 0, {}, {}, 0, {}
-        snapAccum, snapTick, trackAccum, duelAccum = 0, 0, 0, 0
+        snapAccum, snapTick, trackAccum, duelAccum, fieldAccum = 0, 0, 0, 0, 0
         lastTrack = nil
         -- Every step is isolated: one failing watcher must not leave the recording half-started, and the failure is written
         -- into the file so the next run says which part is broken.
@@ -1052,6 +1164,8 @@ return function(State, Tabs, Services, Library)
     G:AddToggle('BLRGui', { Text = 'On-screen text and chat', Default = true })
     G:AddToggle('BLRKeys', { Text = 'My keys and clicks', Default = true })
     G:AddToggle('BLRTrack', { Text = 'My motion (4 per second)', Default = true })
+    G:AddToggle('BLRField', { Text = 'Everyone\'s positions (4 per second)', Default = true,
+        Tooltip = 'Nearest 8 players and 6 NPCs within 300 studs: position, health, and their geometry relative to you. Snapshots carried this only every 5 seconds.' })
     G:AddToggle('BLRDuel', { Text = 'Fight geometry (10 per second)', Default = true,
         Tooltip = 'While a living hostile is within 150 studs: where it is, where you are, how far above it you are, and whether it is turned toward you. This is what lets a dodge be measured from an auto farm that never gets hit.' })
     G:AddToggle('BLROurs', { Text = 'Also this script\'s own remote calls', Default = false,
@@ -1138,6 +1252,11 @@ return function(State, Tabs, Services, Library)
         if duelAccum >= CFG.DUEL_EVERY and Toggles.BLRDuel.Value then
             duelAccum = 0
             pcall(duelSample)
+        end
+        fieldAccum = fieldAccum + dt
+        if fieldAccum >= CFG.FIELD_EVERY and Toggles.BLRField.Value then
+            fieldAccum = 0
+            pcall(fieldSample)
         end
         if Toggles.BLRSnap.Value and snapAccum >= Options.BLRSnapEvery.Value then
             snapAccum = 0
