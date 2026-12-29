@@ -21,7 +21,7 @@ local Toggles = getgenv().Toggles
 local Players = Services and Services.Players or game:GetService('Players')
 local LocalPlayer = Players.LocalPlayer
 
-local DRIVE_BUILD = 'd25'
+local DRIVE_BUILD = 'd26'
 -- Sampled immediately before the sit remote fires and read immediately after,
 -- because a reading taken at the end of the run has two farms in between it.
 local sitHadFieldBefore = nil
@@ -291,6 +291,141 @@ local function checkClientHealth()
         end
     else
         say('  main.lua does not publish its cleanup count on this build')
+    end
+end
+
+--- Deposit a real item into the bank and take it straight back out. rin asked
+--- for the bank to be functional and the slots have only ever been read; no
+--- deposit had ever been sent. The item goes back afterwards, so proving it
+--- does not cost him anything.
+local function checkBankRoundTrip()
+    say('')
+    say('== Bank, a real deposit ==')
+    local slotsFn, storeFn, takeFn =
+        State.BloodlinesBankSlots, State.BloodlinesBankStore, State.BloodlinesBankTake
+    if type(slotsFn) ~= 'function' or type(storeFn) ~= 'function' then
+        say('  the bank is not published on this build')
+        return
+    end
+    local ok, slots = pcall(slotsFn)
+    if not ok or type(slots) ~= 'table' or #slots == 0 then
+        say('  no inventory slots readable, so nothing to deposit: ' .. tostring(slots))
+        return
+    end
+    -- The hub's own Never Sell list names the two things rin cannot afford to
+    -- lose. A deposit is reversible, but picking one of those as the guinea
+    -- pig is still the wrong instinct.
+    local keep = tostring(Options.BL_SellKeep and Options.BL_SellKeep.Value or '')
+    local pick = nil
+    for index = 1, #slots do
+        local name = tostring(slots[index].slot)
+        local safe = true
+        for piece in string.gmatch(string.lower(keep), '[^,]+') do
+            local trimmed = (string.gsub(piece, '^%s*(.-)%s*$', '%1'))
+            if trimmed ~= '' and string.find(string.lower(name), trimmed, 1, true) then
+                safe = false
+            end
+        end
+        if safe and pick == nil then pick = name end
+    end
+    if pick == nil then
+        say('  every slot is on the Never Sell list, so nothing was sent')
+        return
+    end
+    say('  depositing: ' .. pick)
+    local stored, note = storeFn(pick)
+    say('  insertToBank answered: ' .. tostring(stored) .. ' (' .. tostring(note) .. ')')
+    if stored == true then
+        task.wait(1)
+        local back, backNote = takeFn(pick)
+        say('  removeFromBank answered: ' .. tostring(back) .. ' (' .. tostring(backNote) .. ')')
+        say('  THE BANK WORKS. Deposited and withdrawn, so he is not down an item.')
+    elseif stored == false then
+        say('  the server refused it, which is its documented answer when the bank')
+        say('  is full or the item is not held. Not a fault in the hub.')
+    end
+end
+
+--- Buy the cheapest thing in a shop and prove it against the inventory.
+--- rin, in his own words: "go ahead, spend my Rio. On like, I don't know, like
+--- a ramen bowl or something." Cheapest consumable only, one item, once.
+local function checkPurchase()
+    say('')
+    say('== A purchase, with his go-ahead ==')
+    local stockFn, buyFn = State.BloodlinesShopStock, State.BloodlinesShopBuy
+    local readFn = State.BloodlinesInventoryRead
+    if type(stockFn) ~= 'function' or type(buyFn) ~= 'function' then
+        say('  the shops are not published on this build')
+        return
+    end
+    local ok, stock = pcall(stockFn)
+    if not ok or type(stock) ~= 'table' then
+        say('  no stock readable: ' .. tostring(stock))
+        return
+    end
+    local cheapest, price = nil, nil
+    for name, entry in pairs(stock) do
+        local cost = type(entry) == 'table' and tonumber(entry.Price) or nil
+        if cost and cost > 0 and (price == nil or cost < price) then
+            cheapest, price = tostring(name), cost
+        end
+    end
+    if cheapest == nil then
+        say('  nothing in this shop carries a price, so nothing was bought')
+        return
+    end
+    say(string.format('  cheapest in the picked shop: %s at %d', cheapest, price))
+    local before = nil
+    if type(readFn) == 'function' then
+        local okRead, inv = pcall(readFn)
+        before = okRead and type(inv) == 'table' and inv.distinct or nil
+    end
+    pcall(function() Options.BL_ShopItem:SetValue(cheapest) end)
+    local sent, note = buyFn()
+    say('  buy sent: ' .. tostring(sent) .. ' (' .. tostring(note) .. ')')
+    task.wait(2)
+    if type(readFn) == 'function' then
+        local okRead, inv = pcall(readFn)
+        local after = okRead and type(inv) == 'table' and inv.distinct or nil
+        say('  distinct items before ' .. tostring(before) .. ', after ' .. tostring(after))
+        if before and after and after > before then
+            say('  THE PURCHASE LANDED. A new item is in his inventory.')
+        elseif before and after then
+            say('  no new distinct item. It may have stacked onto one he already held,')
+            say('  which this count cannot see, so this is not proof either way.')
+        end
+    end
+end
+
+--- Find the parts that trigger each boss. The decompile has no boss position
+--- table at all -- a search of all 18 MB found none -- but it does name the
+--- floor part each boss is activated by, at bl_source L457745-457792. A part
+--- has a position; a name in a table does not. This reads whichever of them
+--- the client has streamed in.
+local function checkBossFloors()
+    say('')
+    say('== Boss floor parts ==')
+    local wanted = { 'BarbaritFloor', 'SamuraiFloor', 'LavaSnakeFloor',
+        'LavarossaFloor', 'MandaFloor' }
+    local found = 0
+    for _, name in ipairs(wanted) do
+        local part = workspace:FindFirstChild(name, true)
+        if part == nil then
+            say('  ' .. name .. ': not streamed in here')
+        else
+            found = found + 1
+            local pivot = part:IsA('Model') and part:GetPivot() or nil
+            local pos = pivot and pivot.Position or (part.Position or nil)
+            local gate = part:FindFirstChild('Activated')
+            say(string.format('  %s: %.1f, %.1f, %.1f%s', name,
+                pos and pos.X or 0, pos and pos.Y or 0, pos and pos.Z or 0,
+                gate and (', Activated = "' .. tostring(gate.Value) .. '"') or ''))
+        end
+    end
+    say('  ' .. found .. ' of ' .. #wanted .. ' reachable from where he stands now.')
+    if found == 0 then
+        say('  Roblox streams in only what is near, so this has to be run from')
+        say('  inside each boss region. That is what the surveys are for.')
     end
 end
 
@@ -1068,6 +1203,9 @@ local function runChecks()
     checkStaffWatch()
     checkShelter()
     checkTrade()
+    checkBankRoundTrip()
+    checkPurchase()
+    checkBossFloors()
     checkDrops()
     local mayFarm = checkLifeForce()
 

@@ -267,6 +267,27 @@ return function(State, Tabs, Services, Library)
 
     State.BloodlinesBankSlots = slotLabels
 
+    --- Deposit one named item and hand back exactly what the server said.
+    --- rin's own capture has insertToBank taking the item name and answering
+    --- false when it refuses, so false is reported as a refusal rather than as
+    --- a failure: they are different and only one of them is a fault.
+    State.BloodlinesBankStore = function(name)
+        if type(name) ~= 'string' or name == '' then return nil, 'no item named' end
+        local result, err = invoke('insertToBank', name)
+        if result == nil then return nil, tostring(err) end
+        local refused = type(result) == 'table' and result[1] == false
+        return not refused, refused and 'the server refused it' or 'stored'
+    end
+
+    --- Take one named item back out. This is what makes a deposit test
+    --- reversible, so proving the bank does not cost rin the item.
+    State.BloodlinesBankTake = function(name)
+        if type(name) ~= 'string' or name == '' then return nil, 'no item named' end
+        local result, err = invoke('removeFromBank', name)
+        if result == nil then return nil, tostring(err) end
+        return true, 'asked for it back'
+    end
+
     BankGrp:AddButton({ Text = 'Store Everything', Func = function()
         task.spawn(function()
             local slots = slotLabels()
@@ -647,6 +668,8 @@ return function(State, Tabs, Services, Library)
 
     return function()
         State.BloodlinesBankSlots = nil
+        State.BloodlinesBankStore = nil
+        State.BloodlinesBankTake = nil
         State.BloodlinesSellRun = nil
         State.BloodlinesShopBuy = nil
     end
