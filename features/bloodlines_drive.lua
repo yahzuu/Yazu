@@ -21,7 +21,7 @@ local Toggles = getgenv().Toggles
 local Players = Services and Services.Players or game:GetService('Players')
 local LocalPlayer = Players.LocalPlayer
 
-local DRIVE_BUILD = 'd18'
+local DRIVE_BUILD = 'd19'
 -- Sampled immediately before the sit remote fires and read immediately after,
 -- because a reading taken at the end of the run has two farms in between it.
 local sitHadFieldBefore = nil
@@ -798,6 +798,31 @@ local function checkFarm(label, flag, seconds, extras)
     end
     if bossesBefore and bossesAfter then
         say('  bosses killed: ' .. tostring(bossesAfter - bossesBefore))
+    end
+    -- d18 beat Cratos from 233 HP to 5 HP and logged no kill, and every boss in
+    -- the census sat at 1 HP in the knocked state. A knocked boss is not a dead
+    -- boss, and Finish And Collect is on, so the grip is either refused or sent
+    -- and not landing. These counters name which, and each refusal point has
+    -- its own name so the answer does not have to be inferred.
+    local gripOk, grip = pcall(function()
+        local reader = State.BloodlinesGripLog
+        return type(reader) == 'function' and reader() or nil
+    end)
+    if gripOk and type(grip) == 'table' then
+        say(string.format('  finisher: called %s time(s), %s were not knocked, %s deduped',
+            tostring(grip.finishCalled), tostring(grip.notKnocked), tostring(grip.deduped)))
+        say(string.format('  grip: tried %s, refused because already gripping %s, could not reach %s',
+            tostring(grip.tried), tostring(grip.alreadyGripping), tostring(grip.couldNotReach)))
+        say(string.format('  Grip fired %s time(s), the game confirmed %s of them',
+            tostring(grip.fired), tostring(grip.confirmed)))
+        say('  my own Settings.Gripping last read as: ' .. tostring(grip.lastGripping))
+        if (tonumber(grip.fired) or 0) > 0 and (tonumber(grip.confirmed) or 0) == 0 then
+            say('  the remote is being sent and the game is not acknowledging it.')
+        elseif (tonumber(grip.finishCalled) or 0) == 0 then
+            say('  the finisher never ran, so the farm never saw a target end.')
+        end
+    else
+        say('  grip counters: not readable on this build')
     end
     if moved < 1 then
         say('  the character never moved.')

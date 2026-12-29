@@ -3672,6 +3672,13 @@ do
         end
         return out
     end
+    -- Read by the feature check. BloodlinesStatus carries strings only, and
+    -- these are counts, so they need their own door.
+    State.BloodlinesGripLog = function()
+        local out = {}
+        for key, value in pairs(rt.gripLog or {}) do out[key] = value end
+        return out
+    end
     State.BloodlinesSafety = {
         force = function(why)
             if safety.active then return false end
@@ -5433,25 +5440,54 @@ do
 
     local gripped = setmetatable({}, { __mode = 'k' })
 
+    -- Every boss the d18 run beat ended at 1 HP, knocked, and then left the
+    -- world: 'Frostarossa 1 / 750 HP, knocked', 'Frostrock 1 / 900 HP,
+    -- knocked', and the farm logged 0 kills over 120 seconds. A knocked boss
+    -- is not a dead boss. Finish And Collect is on by default and the path to
+    -- Grip is there, so either the grip is refused or it is sent and does not
+    -- land, and nothing here counted which. These do. Each refusal point gets
+    -- its own name so the next run says the reason rather than leaving it to
+    -- be guessed at.
+    rt.gripLog = {
+        finishCalled = 0, notKnocked = 0, deduped = 0,
+        tried = 0, noCharacter = 0, alreadyGripping = 0, couldNotReach = 0,
+        fired = 0, confirmed = 0, lastGripping = nil,
+    }
+
     -- The caller holds the move slot as `owner`. Returns true when a Grip was sent.
     local function gripTarget(target, owner)
+        rt.gripLog.tried = rt.gripLog.tried + 1
         local _, _, root = getCharacter()
-        if not root then return false end
+        if not root then
+            rt.gripLog.noCharacter = rt.gripLog.noCharacter + 1
+            return false
+        end
         local mine = myGripping()
-        if mine ~= nil and mine ~= BUILD.GripNone then return false end
+        rt.gripLog.lastGripping = mine == nil and 'not reported' or tostring(mine)
+        if mine ~= nil and mine ~= BUILD.GripNone then
+            rt.gripLog.alreadyGripping = rt.gripLog.alreadyGripping + 1
+            return false
+        end
         local origin = root.Position
         local tp = target.root.Position
         local sx, sy, sz = Pure.standPosition(tp.X, tp.Y, tp.Z, origin.X, origin.Z, Options.BL_GripDistance.Value, 0)
-        if not travelTo(owner, CFrame.new(Vector3.new(sx, sy, sz), Vector3.new(tp.X, sy, tp.Z))) then return false end
+        if not travelTo(owner, CFrame.new(Vector3.new(sx, sy, sz), Vector3.new(tp.X, sy, tp.Z))) then
+            rt.gripLog.couldNotReach = rt.gripLog.couldNotReach + 1
+            return false
+        end
+        local landed = false
         for _ = 1, 3 do
             if not (target.model.Parent and getCharacter()) then break end
             DataEvent:FireServer(BUILD.GripAction)
+            rt.gripLog.fired = rt.gripLog.fired + 1
             task.wait(0.35)
             local mineNow = myGripping()
             if flagOf(target.model, BUILD.SettingsBeingGripped) == true or (mineNow ~= nil and mineNow ~= BUILD.GripNone) then
+                landed = true
                 break
             end
         end
+        if landed then rt.gripLog.confirmed = rt.gripLog.confirmed + 1 end
         gripped[target.model] = os.clock()
         return true
     end
@@ -5476,8 +5512,13 @@ do
     -- After a farm target ends: grip it if it was knocked, then collect loose items near where it fell. The caller holds the
     -- move slot as `owner`; it is released here because the loot pass takes its own.
     function finishTarget(target, owner)
+        rt.gripLog.finishCalled = rt.gripLog.finishCalled + 1
         local knocked = target.model.Parent and target.hum.Health > 0 and isKnocked(target)
-        if knocked and not (gripped[target.model] and os.clock() - gripped[target.model] < 8) then
+        if not knocked then
+            rt.gripLog.notKnocked = rt.gripLog.notKnocked + 1
+        elseif gripped[target.model] and os.clock() - gripped[target.model] < 8 then
+            rt.gripLog.deduped = rt.gripLog.deduped + 1
+        else
             pcall(gripTarget, target, owner)
         end
         rt.releaseMove(owner)
