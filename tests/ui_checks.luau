@@ -214,6 +214,54 @@ check('dropdown default applied', dropdown and dropdown:getValue() == 'Kunai', d
 tryCall('dropdown setValue', function() dropdown:setValue('Katana', true) end)
 check('dropdown holds value', dropdown:getValue() == 'Katana')
 
+-- A multi dropdown's default is written as a list in some feature files and
+-- as a set in others. Until 2026-12-29 only the list shape was read, so a set
+-- default selected nothing and the control looked configured while behaving
+-- as empty. It cost the staff watch both of its extra signals twice over, and
+-- was only caught by reading a live report that said
+--     staff friends: false, server followers: false
+-- with both set on by default. Both shapes are checked here so it cannot come
+-- back quietly.
+local multiList, multiSet
+tryCall('addDropdown multi from a list', function()
+    multiList = card:addDropdown({
+        text = 'Multi from a list', multi = true,
+        values = { 'Alpha', 'Beta', 'Gamma' },
+        default = { 'Alpha', 'Gamma' },
+    })
+end)
+do
+    local picked = multiList and multiList:getValue() or {}
+    local set = {}
+    for _, name in ipairs(picked) do set[name] = true end
+    check('list default selects both', set.Alpha == true and set.Gamma == true
+        and set.Beta ~= true, #picked)
+end
+
+tryCall('addDropdown multi from a set', function()
+    multiSet = card:addDropdown({
+        text = 'Multi from a set', multi = true,
+        values = { 'Alpha', 'Beta', 'Gamma' },
+        default = { ['Alpha'] = true, ['Gamma'] = true },
+    })
+end)
+do
+    local picked = multiSet and multiSet:getValue() or {}
+    local set = {}
+    for _, name in ipairs(picked) do set[name] = true end
+    check('set default selects both', set.Alpha == true and set.Gamma == true
+        and set.Beta ~= true, #picked)
+end
+
+tryCall('multi setValue from a set', function()
+    multiSet:setValue({ ['Beta'] = true }, true)
+end)
+do
+    local picked = multiSet and multiSet:getValue() or {}
+    check('set setValue holds', #picked == 1 and picked[1] == 'Beta',
+        #picked .. ' ' .. tostring(picked[1]))
+end
+
 tryCall('dropdown open', function() dropdown._hit.MouseButton1Down:fire() end)
 check('popup drawn into the overlay', dropdown._popup ~= nil
     and dropdown._popup.Parent == Window._overlay,
