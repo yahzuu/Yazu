@@ -189,10 +189,27 @@ Tabs['UI Settings'] = Window:AddTab('UI Settings')
 -- ── 5. Features ───────────────────────────────────────────────
 -- Each feature is wrapped in pcall so one failing cannot block the others
 
+-- Every load result is kept, not only warned about. Wave runs elevated and
+-- its console cannot be read from outside, so a feature file that dies on
+-- load takes a whole page down in silence -- which is exactly how the
+-- Tailed Beasts page sat dead for two builds. The self-check below writes
+-- this list to disk.
+State.YazuLoads = {}
+
+local function recordLoad(path, ok, err, attempts)
+    State.YazuLoads[#State.YazuLoads + 1] = {
+        path = path,
+        ok = ok and true or false,
+        err = (not ok) and tostring(err) or nil,
+        attempts = attempts or 1,
+    }
+end
+
 local function safeLoad(path)
     local ok, err = pcall(function()
         load(path)(State, Tabs, Services, Library)
     end)
+    recordLoad(path, ok, err, 1)
     if not ok then
         warn('[Yazu] Failed to load ' .. path .. ': ' .. tostring(err))
     end
@@ -201,12 +218,18 @@ end
 -- Like safeLoad, but a feature that must be there (the Bloodlines recorder) is tried up to three times: a failed download or a
 -- half-ready game is the usual reason it is missing on one run and present on the next.
 local function safeLoadRetry(path, tries)
+    local last
     for attempt = 1, tries do
         local ok, err = pcall(function() load(path)(State, Tabs, Services, Library) end)
-        if ok then return true end
+        if ok then
+            recordLoad(path, true, nil, attempt)
+            return true
+        end
+        last = err
         warn('[Yazu] ' .. path .. ' attempt ' .. attempt .. '/' .. tries .. ' failed: ' .. tostring(err))
         task.wait(1.5)
     end
+    recordLoad(path, false, last, tries)
     return false
 end
 
@@ -530,6 +553,108 @@ task.spawn(function()
     local key = (Options.MenuKeybind and Options.MenuKeybind.Value) or 'LeftAlt'
     task.wait(1)
     Library:Notify(tostring(key) .. ' hides the menu. Search box at the top finds any setting.', 6)
+end)
+
+-- ── 9. Self-check ─────────────────────────────────────────────
+--
+--  rin: "look for bugs, because you're controlling my entire PC, so make
+--  sure all the categories and panels are working, all the features as
+--  well."
+--
+--  Wave runs elevated, so nothing printed can be read from outside the
+--  machine. This writes what a person would otherwise have to read off
+--  the console: which feature files loaded, which died and with what
+--  error, and every page with how many cards and controls it ended up
+--  carrying. A page with no cards is a feature that died on load, which
+--  is the shape of bug that hides best -- the rail row is still there
+--  and the page is simply empty.
+--
+--  It reads. It does not switch anything on. Flipping gameplay toggles
+--  to see what happens would teleport rin's character around while he is
+--  asleep, so the sweep stops at what can be checked without acting.
+
+local function selfCheck()
+    local lines = { '[yazu] self-check, place ' .. tostring(game.PlaceId) }
+
+    local failed, loaded = {}, 0
+    for _, entry in ipairs(State.YazuLoads or {}) do
+        if entry.ok then
+            loaded = loaded + 1
+        else
+            failed[#failed + 1] = entry
+        end
+    end
+    lines[#lines + 1] = 'features loaded: ' .. loaded .. ', failed: ' .. #failed
+    for _, entry in ipairs(failed) do
+        lines[#lines + 1] = '  FAILED ' .. entry.path
+            .. ' after ' .. entry.attempts .. ' try(s): ' .. tostring(entry.err)
+    end
+
+    -- Library.Window is the class, not this window. The instance is the
+    -- local the tabs were built on, with the shim's own copy as a backup.
+    local window = (Window and (Window._window or Window)) or Library._window
+    local sections = window and window._sections
+    if not sections then
+        lines[#lines + 1] = 'the window did not hand over its sections, nothing else to check'
+        return table.concat(lines, '\n')
+    end
+
+    local emptyPages, pageCount, controlCount = {}, 0, 0
+    for _, section in ipairs(sections) do
+        lines[#lines + 1] = 'section ' .. tostring(section.name)
+            .. ': ' .. #(section.pages or {}) .. ' pages'
+        for _, page in ipairs(section.pages or {}) do
+            pageCount = pageCount + 1
+            local cards = (type(page.cards) == 'function') and page:cards() or {}
+            local onPage = 0
+            local parts = {}
+            for _, card in ipairs(cards) do
+                local count = tonumber(card._order) or 0
+                onPage = onPage + count
+                parts[#parts + 1] = tostring(card._title and card._title.Text or '?')
+                    .. ' (' .. count .. ')'
+            end
+            controlCount = controlCount + onPage
+            lines[#lines + 1] = '  ' .. tostring(page.title or page._title or '?')
+                .. ': ' .. #cards .. ' cards, ' .. onPage .. ' controls'
+                .. (#parts > 0 and ('  [' .. table.concat(parts, ', ') .. ']') or '')
+            if #cards == 0 then
+                emptyPages[#emptyPages + 1] = tostring(page.title or '?')
+            end
+        end
+    end
+
+    lines[#lines + 1] = 'pages: ' .. pageCount .. ', controls: ' .. controlCount
+    if #emptyPages > 0 then
+        lines[#lines + 1] = 'EMPTY PAGES (a feature died before it built anything):'
+        for _, name in ipairs(emptyPages) do
+            lines[#lines + 1] = '  ' .. name
+        end
+    else
+        lines[#lines + 1] = 'no empty pages'
+    end
+
+    local flags = 0
+    for _ in pairs(Toggles or {}) do flags = flags + 1 end
+    local opts = 0
+    for _ in pairs(Options or {}) do opts = opts + 1 end
+    lines[#lines + 1] = 'toggles: ' .. flags .. ', options: ' .. opts
+
+    return table.concat(lines, '\n')
+end
+
+State.YazuSelfCheck = selfCheck
+
+task.spawn(function()
+    task.wait(25)
+    local ok, text = pcall(selfCheck)
+    if not ok then
+        text = '[yazu] self-check itself failed: ' .. tostring(text)
+    end
+    print(text)
+    if type(writefile) == 'function' then
+        pcall(writefile, 'Yazu/selfcheck.txt', text)
+    end
 end)
 
 print("version0.0135")
