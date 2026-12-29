@@ -2438,29 +2438,31 @@ end
 -- then the unlock switch, then the risky features (movement and teleport exploits) behind it.
 -- Combat first: Auto Parry sits at the top of the tab, then the farm and the
 -- rest of Progression, then the read-only Information panels.
-local ParryGrp  = (Tabs.combat or Tab):AddLeftGroupbox('Auto Parry')
-local ProgBox   = Tab:AddLeftTabbox('Progression')
-local FarmGrp   = ProgBox:AddTab('Farm')
-local TargetGrp = ProgBox:AddTab('Target')
-local UtilGrp   = ProgBox:AddTab('Harvest')
-local QuestGrp  = ProgBox:AddTab('Quests')
-local InfoBox   = Tab:AddLeftTabbox('Information')
-local CharGrp   = InfoBox:AddTab('Character')
-local EspGrp    = InfoBox:AddTab('ESP')
-local VisualGrp = InfoBox:AddTab('Visual')
-local ServerGrp = InfoBox:AddTab('Server')
-local MethodGrp = InfoBox:AddTab('Methods')
+-- Flat. These used to be four tabboxes on one tab, which put a control like
+-- the auto farm at Overview > Progression > Farm, three levels down with
+-- nothing on screen saying where you were. Each groupbox now sits directly
+-- on the page named after what it does, and the page is one click from the
+-- rail. The `or Tab` fallback keeps every one of these alive if a page was
+-- not created, which is what happens in another place or in the lobby.
+local ParryGrp   = (Tabs.blParry or Tabs.combat or Tab):AddLeftGroupbox('Auto Parry')
+local FarmGrp    = (Tabs.blBossFarm or Tab):AddLeftGroupbox('Boss Farm')
+local TargetGrp  = (Tabs.blBossFarm or Tab):AddRightGroupbox('Target')
+local UtilGrp    = (Tabs.blItemFarm or Tab):AddLeftGroupbox('Harvest')
+local QuestGrp   = (Tabs.blProgress or Tab):AddLeftGroupbox('Quests')
+local CharGrp    = (Tabs.blHome or Tab):AddLeftGroupbox('Character')
+local EspGrp     = (Tabs.blItemsMobs or Tab):AddLeftGroupbox('Item ESP')
+local VisualGrp  = (Tabs.blOverlays or Tab):AddLeftGroupbox('Visual')
+local ServerGrp  = (Tabs.blServers or Tab):AddLeftGroupbox('Server')
+local MethodGrp  = (Tabs.blMisc or Tab):AddLeftGroupbox('Methods')
 
-local SafeBox    = Tab:AddRightTabbox('Safety')
-local SafeGrp    = SafeBox:AddTab('Protect')
-local RetreatGrp = SafeBox:AddTab('Retreat')
-local DiagGrp    = SafeBox:AddTab('Reports')
-local RecGrp     = SafeBox:AddTab('Recorder')
+local SafeGrp    = (Tabs.blSafety or Tab):AddLeftGroupbox('Protect')
+local RetreatGrp = (Tabs.blSafety or Tab):AddRightGroupbox('Retreat')
+local DiagGrp    = (Tabs.blReports or Tab):AddLeftGroupbox('Reports')
+local RecGrp     = (Tabs.blRecorder or Tab):AddLeftGroupbox('Recorder')
 local GateGrp    = (Tabs.blSafety or Tab):AddRightGroupbox('Risky Features')
-local RiskBox    = Tab:AddRightTabbox('Risky')
-local LocalGrp   = RiskBox:AddTab('Movement')
-local AimGrp     = RiskBox:AddTab('Aim')
-local TpGrp      = RiskBox:AddTab('Teleport')
+local LocalGrp   = (Tabs.blMovement or Tab):AddLeftGroupbox('Movement')
+local AimGrp     = (Tabs.blCombat or Tab):AddRightGroupbox('Aim')
+local TpGrp      = (Tabs.blTeleport or Tab):AddLeftGroupbox('Teleport')
 local AutoGrp    = QuestGrp
 
 State.BloodlinesUI = { Recorder = RecGrp, Reports = DiagGrp }

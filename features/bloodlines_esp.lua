@@ -57,7 +57,7 @@ return function(State, Tabs, Services, Library)
     local Workspace = Services.Workspace or game:GetService('Workspace')
     local LocalPlayer = Services.LocalPlayer or Players.LocalPlayer
 
-    local Tab = Tabs and (Tabs.blEsp or Tabs.ESP or Tabs.Esp or Tabs.esp)
+    local Tab = Tabs and (Tabs.blPlayers or Tabs.blEsp or Tabs.ESP or Tabs.Esp or Tabs.esp)
     if not Tab then
         warn('[Yazu] box esp: no ESP tab, nothing to attach to')
         return

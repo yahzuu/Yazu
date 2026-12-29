@@ -65,12 +65,28 @@ return function(Library)
         Spy = 'spy',
         ['UI Settings'] = 'settings',
         Overview = 'overview',
+        Home = 'overview',
         Farm = 'farm',
+        ['Boss Farm'] = 'farm',
+        ['Item Farm'] = 'drops',
+        ['Tailed Beasts'] = 'combat',
+        Progression = 'overview',
+        Webhooks = 'spy',
+        Parry = 'combat',
+        Builder = 'settings',
         Dodge = 'dodge',
         Combat = 'combat',
+        Movement = 'dodge',
+        Teleport = 'farm',
+        Misc = 'misc',
+        Players = 'boxesp',
+        ['Items & Mobs'] = 'esp',
+        Overlays = 'universal',
         ['Box ESP'] = 'boxesp',
         Drops = 'drops',
         Recorder = 'recorder',
+        Reports = 'dumper',
+        Servers = 'universal',
         Safety = 'safety',
     }
 
@@ -80,10 +96,25 @@ return function(Library)
     end
 
     --- Which rail section a tab belongs in. Pure.
-    -- The game's own section is named after the game rather than 'Game', so
-    -- the rail says BLOODLINES rather than a word that means nothing.
-    function Compat.sectionFor(tabName, gameName)
+    --
+    -- Order of precedence: a section the caller named outright, then the
+    -- fixed map for the universal tabs, then the game's own section.
+    --
+    -- The caller naming it is what lets a game put its tabs in several rail
+    -- groups instead of one. Bloodlines has twenty pages; under one heading
+    -- that is a list you scroll, which is the thing rin could not navigate.
+    -- @param tabName string
+    -- @param gameName string|nil
+    -- @param explicit string|nil  a section the caller asked for
+    function Compat.sectionFor(tabName, gameName, explicit)
+        -- UI Settings is never swallowed by a game group, whatever is asked.
         local fixed = SECTION_FOR[tabName]
+        if fixed == 'Settings' then
+            return fixed
+        end
+        if type(explicit) == 'string' and explicit ~= '' then
+            return explicit
+        end
         if fixed then
             return fixed
         end
@@ -502,8 +533,12 @@ return function(Library)
         return self._gameName
     end
 
-    function WindowShim:AddTab(name)
-        local sectionName = Compat.sectionFor(name, self._gameName)
+    --- Add a tab.
+    -- @param name string
+    -- @param section string|nil  which rail group it goes in; defaults to the
+    --        game's own group, or Universal for the tabs in the fixed map
+    function WindowShim:AddTab(name, section)
+        local sectionName = Compat.sectionFor(name, self._gameName, section)
         local section = self._sections[sectionName]
         if not section then
             section = self._window:addSection(sectionName, SECTION_RULES[sectionName])

@@ -110,6 +110,52 @@ do
         Aurora.window._active and Aurora.window._active.navRow.Visible == true)
 end
 
+print('compat: a game can use several rail groups')
+do
+    check('an explicit section wins over the game name',
+        Compat.sectionFor('Boss Farm', 'Bloodlines', 'Farm') == 'Farm',
+        Compat.sectionFor('Boss Farm', 'Bloodlines', 'Farm'))
+    check('and over the fixed universal map',
+        Compat.sectionFor('Misc', 'Bloodlines', 'Player') == 'Player',
+        Compat.sectionFor('Misc', 'Bloodlines', 'Player'))
+    check('but UI Settings is never moved',
+        Compat.sectionFor('UI Settings', 'Bloodlines', 'Farm') == 'Settings')
+    check('an empty section falls through to the game',
+        Compat.sectionFor('Dodge', 'Bloodlines', '') == 'Bloodlines')
+    check('a non-string section falls through',
+        Compat.sectionFor('Dodge', 'Bloodlines', 7) == 'Bloodlines')
+    check('with no game name it still lands somewhere',
+        Compat.sectionFor('Dodge') == 'Game')
+
+    local a = Window:AddTab('Boss Farm', 'Farm')
+    local b = Window:AddTab('Tailed Beasts', 'Farm')
+    local c = Window:AddTab('Teleport', 'Player')
+    check('two tabs asking for one group share it',
+        a._page.section == 'Farm' and b._page.section == 'Farm')
+    check('a third group is made for the next one', c._page.section == 'Player')
+    local farm, player
+    for _, sec in ipairs(Aurora.window._sections) do
+        if sec.name == 'Farm' then farm = sec end
+        if sec.name == 'Player' then player = sec end
+    end
+    check('the Farm group holds both its pages', farm and #farm.pages == 2, farm and #farm.pages)
+    check('the Player group holds one', player and #player.pages == 1)
+    check('both are open, not folded',
+        farm and farm:isCollapsed() == false and player:isCollapsed() == false)
+    check('and both can be folded', farm:setCollapsed(true) == true)
+    farm:setCollapsed(false)
+end
+
+print('compat: a mark for every new page')
+do
+    for _, name in ipairs({ 'Home', 'Boss Farm', 'Item Farm', 'Tailed Beasts', 'Progression',
+        'Webhooks', 'Parry', 'Builder', 'Dodge', 'Combat', 'Movement', 'Teleport', 'Misc',
+        'Players', 'Items & Mobs', 'Overlays', 'Recorder', 'Reports', 'Servers', 'Safety' }) do
+        check('a mark is named for ' .. name, Compat.markFor(name) ~= nil, name)
+    end
+    check('an unknown page asks for no mark', Compat.markFor('Nonsense') == nil)
+end
+
 print('compat: naming the open section after the game')
 do
     -- Set on the live shim rather than a second window, because building one
