@@ -5,8 +5,20 @@
 
 local repo = 'https://raw.githubusercontent.com/yahzuu/Yazu/main/'
 
+-- raw.githubusercontent caches a file for minutes after a push, and an edge
+-- near the player can hold the old copy long after the new one is live
+-- everywhere else. The hub looks identical either way, so a run on stale
+-- code is indistinguishable from a run on fresh code until something that
+-- was just fixed is still broken. Several debugging rounds went that way.
+-- A query string the CDN has not seen is a different cache key, so this
+-- always pulls what was last pushed.
+local function cacheBust(url)
+    return url .. '?cb=' .. tostring(math.floor(tick() * 1000))
+        .. tostring(math.random(100000, 999999))
+end
+
 local function load(path)
-    return loadstring(game:HttpGet(repo .. path))()
+    return loadstring(game:HttpGet(cacheBust(repo .. path)))()
 end
 
 -- ── 1. UI Library ─────────────────────────────────────────────
