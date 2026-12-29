@@ -7823,6 +7823,18 @@ end
 
 rt.lootOnce = lootOnce
 
+-- The item farm has reported "items picked up: 0" on every run for days while
+-- walking 13,000 studs and holding 180 remembered spots. The collect log knows
+-- exactly why each attempt ended and has done the whole time, and the only way
+-- to read it was a file written on his machine that nothing asked for. The
+-- feature check reads it here instead, so "0 items" comes with its reason.
+State.BloodlinesCollectLog = function()
+    local tail = {}
+    local log = collect.log
+    for i = math.max(1, #log - 11), #log do tail[#tail + 1] = log[i] end
+    return { ok = collect.stats.ok, fail = collect.stats.fail, lines = #log, tail = tail }
+end
+
 do
     local run = 0
     local function startLootLoop()

@@ -21,7 +21,7 @@ local Toggles = getgenv().Toggles
 local Players = Services and Services.Players or game:GetService('Players')
 local LocalPlayer = Players.LocalPlayer
 
-local DRIVE_BUILD = 'd21'
+local DRIVE_BUILD = 'd22'
 -- Sampled immediately before the sit remote fires and read immediately after,
 -- because a reading taken at the end of the run has two farms in between it.
 local sitHadFieldBefore = nil
@@ -828,6 +828,25 @@ local function checkFarm(label, flag, seconds, extras)
         end
     else
         say('  grip counters: not readable on this build')
+    end
+    -- Why "items picked up: 0" rather than only that it was zero. The collect
+    -- log has carried the reason for every attempt since it was written; it
+    -- was going to a file on his machine and nowhere else.
+    local logOk, collected = pcall(function()
+        local reader = State.BloodlinesCollectLog
+        return type(reader) == 'function' and reader() or nil
+    end)
+    if logOk and type(collected) == 'table' then
+        say(string.format('  collect attempts: %s succeeded, %s failed, %s line(s) logged',
+            tostring(collected.ok), tostring(collected.fail), tostring(collected.lines)))
+        for _, line in ipairs(collected.tail or {}) do
+            say('    ' .. tostring(line))
+        end
+        if (tonumber(collected.ok) or 0) == 0 and (tonumber(collected.fail) or 0) == 0 then
+            say('  nothing was ever attempted, so nothing was ever there to take.')
+        end
+    else
+        say('  the collect log: not readable on this build')
     end
     if moved < 1 then
         say('  the character never moved.')
