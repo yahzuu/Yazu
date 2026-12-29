@@ -448,6 +448,19 @@ return function(Library)
         return holder
     end
 
+    --- Rows with the game's own icons, clickable. Nothing in Linoria has
+    --- this shape, so it is spelled the way the rest of the shim is rather
+    --- than imitating a control that does not exist.
+    function Groupbox:AddIconList(options)
+        local list = self._card:addIconList(options)
+        local holder = {
+            List = list,
+            SetRows = function(_, rows) list.set(nil, rows) end,
+            SetVisible = function(_, visible) list.setVisible(nil, visible) end,
+        }
+        return holder
+    end
+
     function Groupbox:AddDivider()
         self._card:addDivider()
         return self

@@ -41,7 +41,7 @@ return function(State, Tabs, Services, Library)
 
     -- Last-run stamps for the two Heartbeat passes. A table rather than two
     -- locals because this file will grow more of them.
-    local watchAt = { life = 0, staff = 0 }
+    local watchAt = { life = 0, staff = 0, census = 0 }
 
     local connections = {}
     local function connect(signal, fn)
@@ -663,6 +663,160 @@ return function(State, Tabs, Services, Library)
         end)
     end
 
+
+    -- ================================================================
+    --  BOSS CENSUS
+    -- ================================================================
+    --  rin: "the uptime on bosses, if it's alive, how long it's been dead,
+    --  the HP, the status, the percentage. Or I don't want the percentage, I
+    --  want raw HP. But if that's too much work or too heavy a load, I don't
+    --  mind a percentage."
+    --
+    --  Raw HP costs nothing, so he gets raw HP. The watch in bloodlines.lua
+    --  already records the number every five seconds off the model's own
+    --  Humanoid; this card is the part he can actually read. Both are shown,
+    --  raw first, because "415 / 750" tells him it is worth going and "55%"
+    --  does not tell him whether that is a 300 HP boss or a 1000 HP one.
+    --
+    --  Where each column comes from, so nothing here is mistaken for a guess:
+    --      state       Knocked and Stunned off the model's own Settings
+    --                  folder, otherwise alive, dead or gone
+    --      hp, maxHp   the model's Humanoid while it is in the world, and the
+    --                  last reading the watch took once it is not
+    --      down for     stamped once, when the boss left the world
+    --      last seen    the watch's own last sighting
+    --
+    --  A boss that is not in the world is not the same as a dead one and the
+    --  card keeps them apart: Roblox streams distant models out, so "gone"
+    --  usually means too far away rather than killed.
+    do
+        local CensusGrp = (Tabs.blBossFarm or Tabs.blFarm or Grp):AddRightGroupbox('Boss Census')
+
+        local gmCache2, gmTried2 = nil, false
+        local function gmData2()
+            if gmTried2 then return gmCache2 end
+            gmTried2 = true
+            local gm = (Services.ReplicatedStorage or game:GetService('ReplicatedStorage'))
+                :FindFirstChild('GameManager')
+            local ok, data = pcall(function() return gm and require(gm) or nil end)
+            if ok and type(data) == 'table' then gmCache2 = data end
+            return gmCache2
+        end
+
+        local iconFor2
+        do
+            local cache = {}
+            iconFor2 = function(name)
+                if type(name) ~= 'string' or name == '' then return nil end
+                if cache[name] ~= nil then return cache[name] ~= false and cache[name] or nil end
+                local data = State.BloodlinesData
+                local url = nil
+                -- A boss has no entry in the item table, so this usually
+                -- comes back nil and the row draws its first letter instead.
+                -- That is the designed outcome, not a failure: inventing a
+                -- picture for a boss would be worse than a letter.
+                if data and type(data.itemIcon) == 'function' then
+                    local ok, got = pcall(data.itemIcon, name, gmData2())
+                    if ok and type(got) == 'string' then url = got end
+                end
+                cache[name] = url or false
+                return url
+            end
+        end
+
+        local function clock(seconds)
+            local n = tonumber(seconds)
+            if n == nil then return nil end
+            if n < 60 then return string.format('%ds', math.floor(n)) end
+            if n < 3600 then return string.format('%dm %02ds', math.floor(n / 60), math.floor(n % 60)) end
+            return string.format('%dh %02dm', math.floor(n / 3600), math.floor(n % 3600 / 60))
+        end
+
+        CensusGrp:AddToggle('BL_CensusLive', { Text = 'Keep The Census Live', Default = true,
+            Tooltip = 'Redraws every few seconds from the watch already running' })
+        CensusGrp:AddSlider('BL_CensusEvery', { Text = 'Redraw Every (s)', Default = 5,
+            Min = 2, Max = 60, Rounding = 0,
+            Tooltip = 'The watch itself samples every five seconds regardless' })
+        CensusGrp:AddToggle('BL_CensusAliveOnly', { Text = 'Only The Ones Standing', Default = false,
+            Tooltip = 'Hides every boss the client cannot currently see' })
+        local censusList = CensusGrp:AddIconList({
+            emptyText = 'No boss seen yet.',
+            rowHeight = 24,
+        })
+        local censusLabel = CensusGrp:AddLabel('Census: not run yet.', true)
+
+        local function rowsNow()
+            local watch = State.BloodlinesBossWatch
+            if type(watch) ~= 'function' then return nil end
+            local ok, got = pcall(watch)
+            if not ok or type(got) ~= 'table' then return nil end
+            return got
+        end
+
+        local function redraw()
+            local census = rowsNow()
+            if census == nil then
+                censusLabel:SetText('Census: the boss watch is not published on this build.')
+                return
+            end
+
+            local aliveOnly = Toggles.BL_CensusAliveOnly and Toggles.BL_CensusAliveOnly.Value
+            local rows, standing, down = {}, 0, 0
+            for _, row in ipairs(census) do
+                if row.present then standing = standing + 1 else down = down + 1 end
+                if not (aliveOnly and not row.present) then
+                    local hp = tonumber(row.hp)
+                    local maxHp = tonumber(row.maxHp)
+                    local health
+                    if hp and maxHp and maxHp > 0 then
+                        health = string.format('%d/%d', math.floor(hp), math.floor(maxHp))
+                    elseif hp then
+                        health = string.format('%d', math.floor(hp))
+                    else
+                        health = 'HP unknown'
+                    end
+
+                    local when
+                    if row.present then
+                        when = tostring(row.state)
+                    elseif row.neverSeen then
+                        when = 'never seen'
+                    else
+                        local downFor = clock(row.secondsDown)
+                        local lastSeen = clock(row.secondsSinceSeen)
+                        when = tostring(row.state)
+                            .. (downFor and (' ' .. downFor) or (lastSeen and (' seen ' .. lastSeen .. ' ago') or ''))
+                    end
+
+                    rows[#rows + 1] = {
+                        icon = iconFor2(row.name),
+                        text = row.name .. '  ' .. when,
+                        detail = health,
+                    }
+                end
+            end
+            censusList:SetRows(rows)
+            censusLabel:SetText(string.format('%d boss(es) known: %d standing, %d not in the world.',
+                #census, standing, down))
+        end
+
+        State.BloodlinesCensusRedraw = redraw
+
+        CensusGrp:AddButton({ Text = 'Redraw The Census', Func = function()
+            redraw()
+            local census = rowsNow()
+            Library:Notify(census and (tostring(#census) .. ' boss(es) in the census')
+                or 'The boss watch is not published on this build', 8)
+        end })
+
+        connect(RunService.Heartbeat, function()
+            if not (Toggles.BL_CensusLive and Toggles.BL_CensusLive.Value) then return end
+            local now = os.clock()
+            if now - (watchAt.census or 0) < (Options.BL_CensusEvery and Options.BL_CensusEvery.Value or 5) then return end
+            watchAt.census = now
+            pcall(redraw)
+        end)
+    end
 
     return function()
         for _, conn in ipairs(connections) do pcall(function() conn:Disconnect() end) end

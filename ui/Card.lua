@@ -422,6 +422,146 @@ return function(Theme, Util, Primitives, Glyph, Widgets)
         return track(self, handle)
     end
 
+    --- A list of rows, each with the game's own icon for the thing it names,
+    --- a label, a right-aligned detail and a click.
+    --
+    --  Built because rin asked for the drop scanner to show what an item
+    --  actually is: "just put the asset or the icon, whatever, so I can
+    --  understand like what item it is and I can TP to it". A row's icon is a
+    --  content string the caller supplies -- this card does not look an item
+    --  up, because the item tables live in the feature files and the library
+    --  has never known a thing about Bloodlines.
+    --
+    --  A row with no icon still draws, with the first letter of its name in
+    --  the icon's place. A blank square where a picture should be reads as a
+    --  broken list; a letter reads as an item whose picture is not known.
+    function Card:addIconList(options)
+        options = options or {}
+        local rowHeight = math.max(18, math.floor(tonumber(options.rowHeight) or 24))
+        local iconPx = rowHeight - 6
+
+        local holder = Util.new('Frame', {
+            Size = UDim2.new(1, 0, 0, 0),
+            AutomaticSize = Enum.AutomaticSize.Y,
+            BackgroundTransparency = 1,
+            BorderSizePixel = 0,
+            LayoutOrder = self:_next(),
+            Parent = self._body,
+        })
+        Util.list(3, holder)
+
+        local empty = Primitives.label({
+            Text = tostring(options.emptyText or 'Nothing yet.'),
+            TextSize = Theme.text.label,
+            TextColor3 = Theme.color.textDim,
+            Size = UDim2.new(1, 0, 0, rowHeight),
+            TextTruncate = Enum.TextTruncate.AtEnd,
+            Parent = holder,
+        })
+
+        local drawn = {}
+
+        local function clear()
+            for _, row in ipairs(drawn) do
+                pcall(function() row:Destroy() end)
+            end
+            drawn = {}
+        end
+
+        --- rows: { { icon = 'rbxassetid://..', text = 'Chakra Fruit',
+        ---           detail = '412 studs', onClick = function() end }, ... }
+        local function set(_, rows)
+            clear()
+            if type(rows) ~= 'table' or #rows == 0 then
+                empty.Visible = true
+                return
+            end
+            empty.Visible = false
+
+            for index = 1, #rows do
+                local row = rows[index]
+                local surface = Primitives.sunken({
+                    Size = UDim2.new(1, 0, 0, rowHeight),
+                    Parent = holder,
+                })
+                surface.frame.LayoutOrder = index
+                drawn[#drawn + 1] = surface.frame
+
+                if type(row.icon) == 'string' and row.icon ~= '' then
+                    Util.new('ImageLabel', {
+                        Size = UDim2.fromOffset(iconPx, iconPx),
+                        Position = UDim2.new(0, 3, 0.5, 0),
+                        AnchorPoint = Vector2.new(0, 0.5),
+                        BackgroundTransparency = 1,
+                        BorderSizePixel = 0,
+                        Image = row.icon,
+                        ScaleType = Enum.ScaleType.Fit,
+                        Parent = surface.frame,
+                    })
+                else
+                    Primitives.label({
+                        Text = string.upper(string.sub(tostring(row.text or '?'), 1, 1)),
+                        TextSize = Theme.text.label,
+                        TextColor3 = Theme.color.textDim,
+                        Size = UDim2.fromOffset(iconPx, iconPx),
+                        Position = UDim2.new(0, 3, 0.5, 0),
+                        AnchorPoint = Vector2.new(0, 0.5),
+                        TextXAlignment = Enum.TextXAlignment.Center,
+                        Parent = surface.frame,
+                    })
+                end
+
+                local detail = tostring(row.detail or '')
+                Primitives.label({
+                    Text = tostring(row.text or ''),
+                    TextSize = Theme.text.label,
+                    Size = UDim2.new(1, -(iconPx + 12 + (#detail > 0 and 96 or 0)), 1, 0),
+                    Position = UDim2.new(0, iconPx + 9, 0, 0),
+                    TextTruncate = Enum.TextTruncate.AtEnd,
+                    Parent = surface.frame,
+                })
+
+                if #detail > 0 then
+                    Primitives.label({
+                        Text = detail,
+                        TextSize = Theme.text.label,
+                        TextColor3 = Theme.color.textDim,
+                        TextXAlignment = Enum.TextXAlignment.Right,
+                        Size = UDim2.new(0, 92, 1, 0),
+                        Position = UDim2.new(1, -4, 0, 0),
+                        AnchorPoint = Vector2.new(1, 0),
+                        Parent = surface.frame,
+                    })
+                end
+
+                if type(row.onClick) == 'function' then
+                    local hit = Primitives.hit(surface.frame)
+                    Util.hover(hit,
+                        function() surface.setHover(true) end,
+                        function() surface.setHover(false) end)
+                    hit.MouseButton1Click:Connect(function()
+                        Util.safeCall(row.onClick)
+                    end)
+                end
+            end
+        end
+
+        local handle = {
+            kind = 'iconlist',
+            frame = holder,
+            set = set,
+            setRows = set,
+            setVisible = function(_, visible)
+                holder.Visible = visible and true or false
+            end,
+            destroy = function()
+                clear()
+                pcall(function() holder:Destroy() end)
+            end,
+        }
+        return track(self, handle)
+    end
+
     -- ── state ─────────────────────────────────────────────────
 
     function Card:setCollapsed(collapsed, instant)
