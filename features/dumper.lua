@@ -239,16 +239,49 @@ State.YazuSaveWorld = saveWorldAndReport
 
 -- A file is the only way to tell a run on an elevated executor to do
 -- something, because nothing outside the machine can press a button on a
--- Roblox canvas. If Yazu/run_save_world.txt is there, the save runs once
--- and the file is deleted, so it never fires twice by itself.
+-- Roblox canvas. If Yazu/run_save_world.txt is there, the save runs and
+-- the file is deleted, so it never fires twice off one write.
+--
+-- This polls rather than checking once at a fixed delay. A single check
+-- 30 seconds in meant the file had to be on the disk before the launch,
+-- and 30 seconds in is the loading screen: the save would have run
+-- against a world with almost nothing streamed into it. Polling means
+-- the file can be dropped at any point in a session that is already
+-- running and already loaded in.
 task.spawn(function()
-    task.wait(30)
-    if type(readfile) ~= 'function' then return end
-    local ok = pcall(readfile, 'Yazu/run_save_world.txt')
-    if not ok then return end
-    pcall(delfile, 'Yazu/run_save_world.txt')
-    print('[yazu] run_save_world.txt was here, saving the world')
-    saveWorldAndReport()
+    local function loadedIn()
+        local me = PlayersService.LocalPlayer
+        if not me then
+            return false
+        end
+        local character = me.Character
+        if not character then
+            return false
+        end
+        return character:FindFirstChild('HumanoidRootPart') ~= nil
+    end
+
+    while true do
+        task.wait(5)
+        if type(readfile) == 'function' then
+            local ok = pcall(readfile, 'Yazu/run_save_world.txt')
+            if ok then
+                pcall(delfile, 'Yazu/run_save_world.txt')
+                print('[yazu] run_save_world.txt was here, saving the world')
+                -- Nothing is worth saving until the character exists: the
+                -- map streams in around it.
+                local waited = 0
+                while not loadedIn() and waited < 180 do
+                    task.wait(2)
+                    waited = waited + 2
+                end
+                print('[yazu] loaded in: ' .. tostring(loadedIn())
+                    .. ', waited ' .. tostring(waited) .. 's')
+                task.wait(10)
+                saveWorldAndReport()
+            end
+        end
+    end
 end)
 
 local FOLDER_ROOT    = "YazuDumper"
