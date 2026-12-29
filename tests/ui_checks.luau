@@ -886,6 +886,32 @@ do
     check('clear empties the stack', #win.notifications._live == 0)
 end
 
+print('the watermark says less while the menu is open')
+do
+    local W = Library.Window
+    local open = W.markSegments('Yazu', 60, 42, 'LeftAlt', true)
+    check('with the menu open it is title, fps and ping', #open == 3, #open)
+    check('and the hide key is not among them', table.concat(open, ' '):find('LeftAlt') == nil,
+        table.concat(open, ' '))
+
+    local hidden = W.markSegments('Yazu', 60, 42, 'LeftAlt', false)
+    check('with the menu hidden the key comes back', #hidden == 4, #hidden)
+    check('and it says how to get it back',
+        hidden[4] == 'LeftAlt to show', hidden[4])
+    check('it never says how to hide', table.concat(hidden, ' '):find('to hide') == nil)
+
+    check('fps is left out before it is measured',
+        #W.markSegments('Yazu', 0, 42, 'LeftAlt', true) == 2)
+    check('ping is left out when the client will not say',
+        #W.markSegments('Yazu', 60, nil, 'LeftAlt', true) == 2)
+    check('a bare watermark is just the title',
+        #W.markSegments('Yazu', 0, nil, 'LeftAlt', true) == 1)
+    check('a custom title is kept', W.markSegments('Snow', 0, nil, 'K', true)[1] == 'Snow')
+    check('a missing title falls back', W.markSegments(nil, 0, nil, 'K', true)[1] == 'Yazu')
+    check('a missing key falls back', W.markSegments('Yazu', 0, nil, nil, false)[2] == 'LeftAlt to show')
+    check('a non-number fps is left out', #W.markSegments('Yazu', 'lots', nil, 'K', true) == 1)
+end
+
 print('theme: the two looks')
 do
     local names = Library.Theme.presets()
