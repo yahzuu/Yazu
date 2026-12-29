@@ -480,4 +480,191 @@ return function(State, Tabs, Services, Library)
                 status('Full Dump: failed, ' .. tostring(err))
             end
         end) end })
+
+-- ================================================================
+--  GAME ICONS
+--  rin has asked twice for the game's own icons. The first answer was that
+--  they are not in the world save, and that was true: the save carries 494
+--  named images and every one of them is UI furniture -- SlotBorder,
+--  ButtonHover -- with no zone, boss or NPC picture among them, and no table
+--  anywhere mapping a name to one. The item icons came out a different way,
+--  off GameManager.Items[Key].ID.
+--
+--  What the save cannot show is what the running client builds. The GUIs are
+--  assembled at runtime, so a zone or boss picture exists as an ImageLabel's
+--  Image property in a live session and nowhere on disk. That is readable now
+--  that this hub can be reloaded from outside without touching the executor,
+--  which it could not be when the first answer was given.
+--
+--  So this walks the live GUI tree and writes down every image it finds with
+--  the path it sits at. Nothing is inferred: the path is what identifies a
+--  picture, and a picture whose path says nothing useful is still written
+--  down rather than guessed at.
+do
+    local HttpService = game:GetService('HttpService')
+    local CoreGui = game:GetService('CoreGui')
+    local ICON_TRIGGER = 'Yazu/run_icon_dump.txt'
+    local ICON_TEXT = 'Yazu/game_icons.txt'
+    local ICON_JSON = 'Yazu/game_icons.json'
+
+    local function assetDigits(value)
+        return string.match(tostring(value or ''), '%d+')
+    end
+
+    --- Every image in one root, with where it lives. Bounded: a GUI tree with
+    --- a cycle or a hundred thousand descendants must not hang the session.
+    local function sweepRoot(root, label, rows, seen, cap)
+        local ok, descendants = pcall(function() return root:GetDescendants() end)
+        if not ok or type(descendants) ~= 'table' then return 0 end
+        local added = 0
+        for _, inst in ipairs(descendants) do
+            if #rows >= cap then return added end
+            local class = inst.ClassName
+            if class == 'ImageLabel' or class == 'ImageButton' or class == 'Decal'
+                or class == 'Texture' or class == 'MeshPart' then
+                local image
+                if class == 'MeshPart' then
+                    image = pcall(function() return inst.TextureID end) and inst.TextureID or nil
+                else
+                    image = pcall(function() return inst.Image end) and inst.Image or nil
+                    if image == nil then
+                        image = pcall(function() return inst.Texture end) and inst.Texture or nil
+                    end
+                end
+                local id = assetDigits(image)
+                if id and id ~= '' and id ~= '0' then
+                    local path = inst:GetFullName()
+                    local key = path .. '|' .. id
+                    if not seen[key] then
+                        seen[key] = true
+                        rows[#rows + 1] = {
+                            id = id,
+                            name = inst.Name,
+                            class = class,
+                            root = label,
+                            path = path,
+                            parent = inst.Parent and inst.Parent.Name or nil,
+                            grandparent = (inst.Parent and inst.Parent.Parent)
+                                and inst.Parent.Parent.Name or nil,
+                            visible = (class == 'ImageLabel' or class == 'ImageButton')
+                                and inst.Visible or nil,
+                        }
+                        added = added + 1
+                    end
+                end
+            end
+        end
+        return added
+    end
+
+    local function runIconDump()
+        local rows, seen = {}, {}
+        local cap = 20000
+        local roots = {}
+        local gui = LocalPlayer:FindFirstChildOfClass('PlayerGui')
+        if gui then
+            for _, child in ipairs(gui:GetChildren()) do
+                roots[#roots + 1] = { child, 'PlayerGui.' .. child.Name }
+            end
+        end
+        roots[#roots + 1] = { game:GetService('ReplicatedStorage'), 'ReplicatedStorage' }
+        roots[#roots + 1] = { game:GetService('StarterGui'), 'StarterGui' }
+        -- CoreGui holds this hub's own window. Its icons are not the game's, so
+        -- the YazuHub subtree is skipped rather than padding the list with our
+        -- own furniture.
+        for _, child in ipairs(CoreGui:GetChildren()) do
+            if child.Name ~= 'YazuHub' then
+                roots[#roots + 1] = { child, 'CoreGui.' .. child.Name }
+            end
+        end
+
+        local perRoot = {}
+        for _, entry in ipairs(roots) do
+            local added = sweepRoot(entry[1], entry[2], rows, seen, cap)
+            if added > 0 then perRoot[#perRoot + 1] = entry[2] .. ': ' .. added end
+        end
+
+        -- Grouped by id, because one picture is reused in many places and the
+        -- set of places it appears is what names it.
+        local byId = {}
+        for _, row in ipairs(rows) do
+            local bucket = byId[row.id]
+            if not bucket then
+                bucket = { id = row.id, places = {}, names = {} }
+                byId[row.id] = bucket
+            end
+            bucket.places[#bucket.places + 1] = row.path
+            bucket.names[row.name] = true
+        end
+        local ids = {}
+        for id in pairs(byId) do ids[#ids + 1] = id end
+        table.sort(ids)
+
+        local lines = {}
+        lines[#lines + 1] = '[yazu] game icons, place ' .. tostring(game.PlaceId)
+        lines[#lines + 1] = 'written ' .. tostring(os.time())
+        lines[#lines + 1] = 'images found: ' .. #rows .. ' at ' .. #ids .. ' distinct asset ids'
+        if #rows >= cap then
+            lines[#lines + 1] = 'STOPPED AT THE CAP of ' .. cap .. ': this list is partial'
+        end
+        lines[#lines + 1] = 'roots that had any: ' .. table.concat(perRoot, ', ')
+        lines[#lines + 1] = ''
+        for _, id in ipairs(ids) do
+            local bucket = byId[id]
+            local names = {}
+            for name in pairs(bucket.names) do names[#names + 1] = name end
+            table.sort(names)
+            lines[#lines + 1] = 'rbxassetid://' .. id .. '  (' .. #bucket.places .. ' place(s))'
+            lines[#lines + 1] = '  named: ' .. table.concat(names, ', ')
+            for index, place in ipairs(bucket.places) do
+                if index > 6 then
+                    lines[#lines + 1] = '  ... and ' .. (#bucket.places - 6) .. ' more'
+                    break
+                end
+                lines[#lines + 1] = '  at ' .. place
+            end
+            lines[#lines + 1] = ''
+        end
+
+        pcall(function()
+            if type(isfolder) == 'function' and not isfolder('Yazu') then makefolder('Yazu') end
+        end)
+        pcall(writefile, ICON_TEXT, table.concat(lines, '\n'))
+        local okJson, json = pcall(function() return HttpService:JSONEncode(rows) end)
+        if okJson then pcall(writefile, ICON_JSON, json) end
+        return #rows, #ids
+    end
+
+    State.BloodlinesIconDump = runIconDump
+
+    G:AddButton({ Text = 'Dump Game Icons', Tooltip = 'Walks the live GUI tree and writes every image it finds with the path it sits at',
+        Func = function()
+            task.spawn(function()
+                local found, distinct = runIconDump()
+                notify('icons: ' .. tostring(found) .. ' images, '
+                    .. tostring(distinct) .. ' distinct ids -> Yazu/game_icons.txt')
+            end)
+        end })
+
+    -- A file is the only way in from outside, the same as every other trigger
+    -- here: nothing beyond this machine can press a button on a Roblox canvas.
+    task.spawn(function()
+        while true do
+            task.wait(5)
+            if type(readfile) == 'function' then
+                local there = pcall(readfile, ICON_TRIGGER)
+                if there then
+                    pcall(delfile, ICON_TRIGGER)
+                    local ok, found, distinct = pcall(runIconDump)
+                    if ok then
+                        notify('icons: ' .. tostring(found) .. ' images, '
+                            .. tostring(distinct) .. ' distinct ids')
+                    else
+                        warn('[Yazu] icon dump failed: ' .. tostring(found))
+                    end
+                end
+            end
+        end
+    end)
+end
 end

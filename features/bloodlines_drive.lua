@@ -21,7 +21,7 @@ local Toggles = getgenv().Toggles
 local Players = Services and Services.Players or game:GetService('Players')
 local LocalPlayer = Players.LocalPlayer
 
-local DRIVE_BUILD = 'd7'
+local DRIVE_BUILD = 'd9'
 local TRIGGER = 'Yazu/run_feature_check.txt'
 local REPORT = 'Yazu/feature_check.txt'
 local SETTLE = 60
@@ -190,6 +190,27 @@ local function checkServerAge()
     say('  ServerName: ' .. tostring(name) .. ', ServerRegion: ' .. tostring(region))
 end
 
+--- The game's own icons, read off the live GUI tree. rin has asked twice. The
+--- world save could not answer it; a running client can, because the GUIs are
+--- built at runtime.
+local function checkGameIcons()
+    say('')
+    say('== Game icons')
+    local dump = State.BloodlinesIconDump
+    if type(dump) ~= 'function' then
+        say('  could not run: bloodlines_dump.lua did not publish the sweep')
+        return
+    end
+    local ok, found, distinct = pcall(dump)
+    if not ok then
+        say('  failed: ' .. tostring(found))
+        return
+    end
+    say('  images found: ' .. tostring(found))
+    say('  distinct asset ids: ' .. tostring(distinct))
+    say('  written to Yazu/game_icons.txt and Yazu/game_icons.json')
+end
+
 --- Sit at a chakra point: travel, unlock, sit, and read the Humanoid
 --- back to see whether the server actually seated the character.
 local function checkChakraSit(pointName)
@@ -221,7 +242,14 @@ local function checkChakraSit(pointName)
     local after = here()
     say('  travelled: ' .. tostring(movedBetween(before, after)) .. ' studs')
     say('  remotes: ' .. tostring(why))
-    say('  Humanoid.Sit is now ' .. tostring(hum and hum.Sit))
+    -- Humanoid.Sit was the wrong thing to read and made a successful sit look
+    -- half-failed: the game's chakra-point rest does not seat the Humanoid at
+    -- all. ClientGui anchors the root part and plays SittingCrossLegged, so
+    -- Anchored is what says whether the rest took.
+    local char = Players.LocalPlayer and Players.LocalPlayer.Character
+    local root = char and char:FindFirstChild('HumanoidRootPart')
+    say('  HumanoidRootPart.Anchored is now ' .. tostring(root and root.Anchored))
+    say('  (Humanoid.Sit stays false by design: the game anchors instead of seating)')
     say('  result: ' .. (ok and 'sat' or 'did not sit'))
 end
 
@@ -559,6 +587,7 @@ local function runChecks()
     -- no reason to run it inside a window where a farm is switched on.
     checkSubstitution()
     checkServerAge()
+    checkGameIcons()
 
     runSerial = runSerial + 1
     local restore = openGates()

@@ -10,12 +10,23 @@ of that class a script can see:
   2. a feature that is on by default and can hold every other feature
   3. ipairs over a table that is filled by string key, which reads nothing
 
-Two more were tried and thrown out rather than shipped: a mode offered in a
-dropdown with no branch, and a field read off a row that nothing writes. Both
-reported dozens of working controls as broken, because a two-value dropdown
-handles its second value in an else and because rows are built in one file and
-read in another. A sweep that cries wolf is worse than no sweep; the wiring
-sweep taught that the first time.
+Three more were tried and thrown out rather than shipped:
+
+  * a mode offered in a dropdown with no branch -- a two-value dropdown
+    handles its second value in an else, so working controls read as broken
+  * a field read off a row that nothing writes -- rows are built in one file
+    and read in another
+  * a capitalised global that nothing in the file defines. This one was
+    written to catch a real fault: bloodlines_drive.lua reached for
+    PlayersService.LocalPlayer in a file whose own binding is called Players,
+    which compiles and then throws at the one moment the check was supposed to
+    report. Four attempts could not separate a global from a member reached
+    through something else, or from a name a parent scope passes in. The fault
+    was caught by hand instead, and this is a note that a check for it is
+    still owed.
+
+A sweep that cries wolf is worse than no sweep; the wiring sweep taught that
+the first time, when its first run accused fifty working controls.
 
 Run from the repository root. Exit 1 on any failure.
 """
@@ -189,8 +200,8 @@ def main():
 
     for line in failures:
         print('FAIL ' + line)
-    print('sense sweep: %d published table(s), %d retreating loop(s), %d keyed table(s), over %d file(s)'
-          % (tables, vetoes, maps, len(sources)))
+    print('sense sweep: %d published table(s), %d retreating loop(s), %d keyed table(s), '
+          'over %d file(s)' % (tables, vetoes, maps, len(sources)))
     if failures:
         print('%d failure(s)' % len(failures))
         return 1

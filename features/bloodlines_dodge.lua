@@ -486,9 +486,23 @@ return function(State, Tabs, Services, Library)
         ['Ring Of Substitution +3'] = 2,
     }
 
+    --- CONFIRMED, and this is the game's own lookup copied exactly:
+    ---     function Data2.getSettings(Arg1, Object)
+    ---         if not Object then return end
+    ---         return Object:FindFirstChild("Settings")
+    ---             or ReplicatedStorage.Settings:FindFirstChild(Object.Name)
+    ---     end
+    --- The first live check looked only on the character, found no folder, and
+    --- reported the substitution as unreadable on this build. It is readable;
+    --- the folder was in the second place, which the game checks and this did
+    --- not.
     local function ownSettings()
         local char = LocalPlayer.Character
-        local folder = char and char:FindFirstChild('Settings')
+        if not char then return nil end
+        local folder = char:FindFirstChild('Settings')
+        if folder and folder:IsA('Folder') then return folder end
+        local shared = ReplicatedStorage and ReplicatedStorage:FindFirstChild('Settings')
+        folder = shared and shared:FindFirstChild(char.Name)
         if folder and folder:IsA('Folder') then return folder end
         return nil
     end

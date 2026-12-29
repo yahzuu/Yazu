@@ -346,9 +346,19 @@ local STRINGS = { 'CurrentSkill', 'CombatType', 'CurrentWeapon', 'Awakened', 'Bl
 local NUMBERS = { 'StunPriority', 'StunID', 'KnockedTime', 'RecentDamage', 'OutOfCombat',
     'SubCooldown', 'AwakeningCooldown', 'JumpCounters', 'CombatCount' }
 
+-- The game's own lookup has two places, and this had one:
+--     Object:FindFirstChild("Settings")
+--       or ReplicatedStorage.Settings:FindFirstChild(Object.Name)
+-- A character whose folder lives in ReplicatedStorage read as having no
+-- settings at all, which is every value on this page quietly missing rather
+-- than wrong. The local player's own folder turned out to be exactly that
+-- case, found when the substitution readout came back unreadable.
 local function settingsOf(model)
     if not model then return nil end
     local folder = model:FindFirstChild('Settings')
+    if folder and folder:IsA('Folder') then return folder end
+    local shared = game:GetService('ReplicatedStorage'):FindFirstChild('Settings')
+    folder = shared and shared:FindFirstChild(model.Name)
     if folder and folder:IsA('Folder') then return folder end
     return nil
 end
