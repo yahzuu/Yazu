@@ -21,7 +21,7 @@ local Toggles = getgenv().Toggles
 local Players = Services and Services.Players or game:GetService('Players')
 local LocalPlayer = Players.LocalPlayer
 
-local DRIVE_BUILD = 'd11'
+local DRIVE_BUILD = 'd12'
 local TRIGGER = 'Yazu/run_feature_check.txt'
 local REPORT = 'Yazu/feature_check.txt'
 local SETTLE = 60
@@ -127,6 +127,50 @@ end
 --- server. A nil is the interesting answer: it means the sum the dodge now
 --- leans on cannot be evaluated on this build, and the children of the
 --- Settings folder say why.
+--  rin was relying on a staff kick that did not exist. Now that it does, it
+--  gets reported every run rather than assumed, because the thing that made
+--  it look like it worked was nobody ever asking it a question.
+local function checkStaffWatch()
+    say('')
+    say('== Staff watch ==')
+    local scan = State.BloodlinesStaffScan
+    if type(scan) ~= 'function' then
+        say('  FAULT: the hub publishes no staff scan on this build')
+        return
+    end
+    local rows, info = scan()
+    info = info or {}
+    say('  watching: ' .. tostring(info.watching) .. ', on staff: ' .. tostring(info.action))
+    say('  id list: ' .. tostring(info.listed) .. ' ids from ' .. tostring(info.source))
+    say('  staff friends: ' .. tostring(info.friendsOn)
+        .. ', server followers: ' .. tostring(info.followersOn))
+    -- Parenthesised deliberately. Concatenation binds tighter than the
+    -- comparison, so the obvious spelling of this line compiles and then
+    -- throws on comparing a string to a number.
+    local groupId = tonumber(info.groupId) or 0
+    if groupId > 0 then
+        say('  group rank: group ' .. tostring(groupId) .. ' at rank '
+            .. tostring(Options.BL_StaffMinRank and Options.BL_StaffMinRank.Value))
+    else
+        say('  group rank: unset, no group id is known for this game')
+    end
+    say('  features switched off on a hit: ' .. tostring(info.panicList))
+    say('  players here: ' .. tostring(info.players))
+    if (tonumber(info.friendLookupsFailed) or 0) > 0 then
+        -- Worth saying out loud: a failed friend lookup is a signal that did
+        -- not run, not a player who came back clean.
+        say('  friend lookups that failed: ' .. tostring(info.friendLookupsFailed)
+            .. ' (those players were checked on the other signals only)')
+    end
+    if #rows == 0 then
+        say('  flagged: nobody')
+        return
+    end
+    for _, row in ipairs(rows) do
+        say('  FLAGGED: ' .. tostring(row.name) .. ' (' .. tostring(row.userId) .. ') -- ' .. tostring(row.why))
+    end
+end
+
 --  rin asked for a hard guard on his life force before any more testing on
 --  his account: read the real number, and stop rather than guess at it.
 --  The floor and the stop live in the hub itself, on the Safety page, so the
@@ -666,6 +710,7 @@ local function runChecks()
     checkSubstitution()
     checkServerAge()
     checkGameIcons()
+    checkStaffWatch()
     local mayFarm = checkLifeForce()
 
     runSerial = runSerial + 1

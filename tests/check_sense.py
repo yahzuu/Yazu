@@ -49,7 +49,10 @@ ALLOWED_UNREAD_TABLES = {
     'VillageCrests': 'read through D.zoneIcon, not by name; the four village crests '
                      'came off the live GUI tree and the travel icons came off '
                      'GameManager.TeleportLocations, so both back one lookup',
-    'StaffIds': 'read through D.isStaff, not by name',
+    # This reason was false until 2026-12-29 and hid a real fault: D.isStaff
+    # existed but nothing called it either, so the allow-list excused a table
+    # that genuinely reached nothing. bloodlines_guard.lua calls it now.
+    'StaffIds': 'read through D.isStaff, which bloodlines_guard.lua calls',
     'ItemIcons': 'read through D.itemIcon, not by name',
     'RewardRooms': 'read through D.rewardRoomFor as well as by name',
     'BossLoot': 'read through D.lootFor as well as by name',
