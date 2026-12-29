@@ -794,12 +794,47 @@ return function(State, Tabs, Services, Library)
         -- turn something on that he had off.
         local PULLERS = { 'BL_AutoContinue', 'BL_PressAnything', 'BL_AutoProgress' }
 
+        -- Where he actually was, sampled by the shelter loop. A toggle being
+        -- on is not the same as the character being busy: the d17 run on his
+        -- client stood the shelter down for the whole session because
+        -- BL_FruitRoam was on, while the character sat in one place. He asked
+        -- to be safe when he is not moving, so movement is what is measured.
+        local lastSpot = nil
+        local lastMovedAt = os.clock()
+        local STILL_STUDS = 8
+
+        --- Updates the movement record and answers whether he has moved in the
+        --- last `window` seconds. nil position (no character) counts as not
+        --- moving, because a character that is not there cannot be mid-fight.
+        local function movedWithin(window)
+            local char = LocalPlayer.Character
+            local root = char and char:FindFirstChild('HumanoidRootPart')
+            local spot = root and root.Position or nil
+            local now = os.clock()
+            if spot then
+                if lastSpot == nil or (spot - lastSpot).Magnitude > STILL_STUDS then
+                    lastSpot = spot
+                    lastMovedAt = now
+                end
+            end
+            return (now - lastMovedAt) < window, now - lastMovedAt
+        end
+
         local function testing()
+            local onKey = nil
             for _, key in ipairs(TESTING_TOGGLES) do
                 local toggle = Toggles[key]
-                if toggle and toggle.Value then return true, key end
+                if toggle and toggle.Value then onKey = key break end
             end
-            return false
+            if onKey == nil then return false, nil, 0 end
+            -- 'Never' is the old behaviour: any farm toggle holds the shelter
+            -- off, whatever the character is doing.
+            local when = Options.BL_ShelterWhileFarming
+                and Options.BL_ShelterWhileFarming.Value or 'When he stops moving'
+            if when == 'Never' then return true, onKey, 0 end
+            local moving, stillFor = movedWithin(Options.BL_ShelterAfter
+                and Options.BL_ShelterAfter.Value or 20)
+            return moving, onKey, stillFor
         end
 
         --- Whether the character is carrying a force field right now.
@@ -819,11 +854,14 @@ return function(State, Tabs, Services, Library)
 
         State.BloodlinesShelter = function()
             local on = protected()
-            local busy, which = testing()
+            local busy, which, stillFor = testing()
             return {
                 protected = on,
                 testing = busy,
                 testingBecause = which,
+                stillFor = stillFor,
+                whileFarming = Options.BL_ShelterWhileFarming
+                    and Options.BL_ShelterWhileFarming.Value or nil,
                 sits = record.sits,
                 sitsThatGranted = record.sitsThatGranted,
                 lastSit = record.lastSit,
@@ -839,6 +877,10 @@ return function(State, Tabs, Services, Library)
         ShelterGrp:AddDropdown('BL_ShelterMode', { Text = 'How', Default = 'Both',
             Values = { 'Only stay still', 'Sit at a chakra point', 'Both' },
             Tooltip = 'Staying still cannot be what loses the field if nothing moves him' })
+        ShelterGrp:AddDropdown('BL_ShelterWhileFarming', { Text = 'While Farming',
+            Default = 'When he stops moving',
+            Values = { 'Never', 'When he stops moving' },
+            Tooltip = 'Never leaves him exposed whenever a farm toggle is on' })
         ShelterGrp:AddSlider('BL_ShelterAfter', { Text = 'Idle For (s)', Default = 20,
             Min = 5, Max = 300, Rounding = 0,
             Tooltip = 'How long with no test running before he is parked' })
@@ -933,7 +975,7 @@ return function(State, Tabs, Services, Library)
                 record.losses = record.losses + 1
             end
 
-            local busy, which = testing()
+            local busy, which, stillFor = testing()
             if busy then
                 idleSince = nil
                 if sheltering then
@@ -941,7 +983,7 @@ return function(State, Tabs, Services, Library)
                     State.BL_ShelterHold = nil
                     restorePullers()
                 end
-                shelterLabel:SetText(string.format('Shelter: standing down, %s is running.%s',
+                shelterLabel:SetText(string.format('Shelter: standing down, %s is moving him.%s',
                     tostring(which), on and ' He is protected anyway.' or ''))
                 State.BL_ShelterNote = 'standing down for ' .. tostring(which)
                 return
@@ -970,10 +1012,15 @@ return function(State, Tabs, Services, Library)
                 task.spawn(sitAndCheck)
             end
 
+            local held = ''
+            if which ~= nil then
+                held = string.format(' %s is on but has not moved him for %.0fs, so it is held.',
+                    tostring(which), stillFor or 0)
+            end
             shelterLabel:SetText(string.format(
-                '%s. Sat %d time(s), %d granted a field. Lost it %d time(s).',
+                '%s. Sat %d time(s), %d granted a field. Lost it %d time(s).%s',
                 on and 'Sheltering, protected' or 'Sheltering, NOT protected',
-                record.sits, record.sitsThatGranted, record.losses))
+                record.sits, record.sitsThatGranted, record.losses, held))
             State.BL_ShelterNote = on and 'sheltered and protected' or 'sheltered, no field'
         end)
     end
