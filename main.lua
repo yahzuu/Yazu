@@ -65,14 +65,22 @@ end)
 -- ── 4. Tabs ───────────────────────────────────────────────────
 local placeId = game.PlaceId
 
-local Tabs = {
-    Aimbot = Window:AddTab('Aimbot'),
-    ESP    = Window:AddTab('ESP'),
-    Misc   = Window:AddTab('Misc'),
-    Dumper = Window:AddTab('Dumper'),
-    Spy    = Window:AddTab('Spy'),
-    
-}
+-- rin approved this shape from the design. Six rows used to sit above the
+-- rail groups with no group of their own, which made the rail read as a list
+-- with a pile on top of it, and one of them was a second page also called
+-- Misc. Every row is now in a group, and no name appears twice.
+--
+-- The group a universal page lands in depends on the place, because a game
+-- with no groups at all gets a flat list and must not grow headers for two
+-- pages. UNIVERSAL_GROUP is nil everywhere but Bloodlines.
+local UNIVERSAL_GROUP = nil
+local TOOLS_GROUP = nil
+if placeId == 10266164381 then
+    UNIVERSAL_GROUP = 'Any Game'
+    TOOLS_GROUP = 'Tools'
+end
+
+local Tabs = {}
 
 -- Place-specific tabs added BEFORE UI Settings
 if placeId == 185655149 then
@@ -98,9 +106,11 @@ if placeId == 10266164381 then
     -- Autoplay. Reports, not Diagnostics.
     Window:SetGameName('Bloodlines')
 
-    -- MAIN
+    -- MAIN. Safety comes here from its own World group: it is the first
+    -- thing rin checks, not a corner of the world.
     Tabs.blHome       = Window:AddTab('Home', 'Main')
     Tabs.blCombat     = Window:AddTab('Combat', 'Main')
+    Tabs.blSafety     = Window:AddTab('Safety', 'Main')
     Tabs.combat       = Tabs.blCombat
 
     -- FARM
@@ -110,30 +120,29 @@ if placeId == 10266164381 then
     Tabs.blProgress   = Window:AddTab('Progression', 'Farm')
     Tabs.blWebhooks   = Window:AddTab('Webhooks', 'Farm')
 
-    -- AUTO PARRY: using it and teaching it are different jobs
-    Tabs.blParry      = Window:AddTab('Parry', 'Auto Parry')
-    Tabs.blBuilder    = Window:AddTab('Builder', 'Auto Parry')
+    -- DEFENCE. Parry, the thing that teaches it, and Dodge. Dodge used to be
+    -- a group holding exactly one page, which costs a row to say nothing.
+    Tabs.blParry      = Window:AddTab('Parry', 'Defence')
+    Tabs.blBuilder    = Window:AddTab('Builder', 'Defence')
+    Tabs.blDodge      = Window:AddTab('Dodge', 'Defence')
 
-    -- DODGE
-    Tabs.blDodge      = Window:AddTab('Dodge', 'Dodge')
-
-    -- PLAYER
+    -- PLAYER. 'Utility', because the universal page is the one called Extras
+    -- and neither of them should be called Misc.
     Tabs.blMovement   = Window:AddTab('Movement', 'Player')
     Tabs.blTeleport   = Window:AddTab('Teleport', 'Player')
-    Tabs.blMisc       = Window:AddTab('Misc', 'Player')
+    Tabs.blMisc       = Window:AddTab('Utility', 'Player')
 
     -- VISUALS
     Tabs.blPlayers    = Window:AddTab('Players', 'Visuals')
     Tabs.blItemsMobs  = Window:AddTab('Items & Mobs', 'Visuals')
     Tabs.blOverlays   = Window:AddTab('Overlays', 'Visuals')
 
-    -- WORLD
-    Tabs.blSafety     = Window:AddTab('Safety', 'World')
-    Tabs.blServers    = Window:AddTab('Servers', 'World')
-
-    -- TOOLS
-    Tabs.blRecorder   = Window:AddTab('Recorder', 'Tools')
+    -- TOOLS. Dumper and Spy were already made above, into this group.
     Tabs.blReports    = Window:AddTab('Reports', 'Tools')
+    Tabs.blServers    = Window:AddTab('Servers', 'Tools')
+    -- Recording is what makes a report, so they share a page rather than
+    -- costing two rows for one job.
+    Tabs.blRecorder   = Tabs.blReports
 
     -- Older names every feature file still falls back to, so a groupbox that
     -- was not re-routed lands on a real page instead of erroring on a nil.
@@ -195,8 +204,22 @@ local isVolleyball = placeId == 73956553001240 or game.GameId == 6931042565
 if isVolleyball then
     Tabs.Volleyball = Window:AddTab('Volleyball')
 end
--- UI Settings must always be last
-Tabs['UI Settings'] = Window:AddTab('UI Settings')
+-- The pages that show whatever rin is playing come after the ones that only
+-- show here. They used to be first and ungrouped, which put a pile of rows
+-- above the rail's own headings.
+--
+-- 'Extras', not 'Misc'. Bloodlines has a Player page that was also called
+-- Misc, and a rail that answers the same word twice is a rail you have to
+-- open both to tell apart.
+Tabs.Aimbot = Window:AddTab('Aimbot', UNIVERSAL_GROUP)
+Tabs.ESP    = Window:AddTab('ESP', UNIVERSAL_GROUP)
+Tabs.Misc   = Window:AddTab('Extras', UNIVERSAL_GROUP)
+Tabs.Dumper = Window:AddTab('Dumper', TOOLS_GROUP)
+Tabs.Spy    = Window:AddTab('Spy', TOOLS_GROUP)
+
+-- UI Settings must always be last, and keeps its own heading: sectionFor
+-- returns Settings for it whatever group is asked for, which is right.
+Tabs['UI Settings'] = Window:AddTab('UI Settings', UNIVERSAL_GROUP)
 
 -- ── 5. Features ───────────────────────────────────────────────
 -- Each feature is wrapped in pcall so one failing cannot block the others

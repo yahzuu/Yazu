@@ -41,7 +41,7 @@ return function(Library)
     local SECTION_FOR = {
         Aimbot = 'Universal',
         ESP = 'Universal',
-        Misc = 'Universal',
+        Extras = 'Universal',
         Dumper = 'Universal',
         Spy = 'Universal',
         ['UI Settings'] = 'Settings',
@@ -50,17 +50,20 @@ return function(Library)
     -- Per-section rail behaviour. An unlisted section is open and foldable.
     local SECTION_RULES = {
         Universal = { collapsed = true },
+        ['Any Game'] = { collapsed = true },
         Settings = { collapsed = false },
     }
-
-    local SECTION_ORDER = { 'Universal', 'Game', 'Settings' }
 
     -- Which drawn mark a tab gets on the rail. A tab with no entry keeps the
     -- dot, which is what every tab had before.
     local MARK_FOR = {
         Aimbot = 'aimbot',
         ESP = 'esp',
-        Misc = 'misc',
+        -- 'Misc' appeared twice in this table, once here and once among the
+        -- Bloodlines pages, so the second quietly won. Both pages are now
+        -- named for what they hold and neither is called Misc.
+        Extras = 'misc',
+        Utility = 'misc',
         Dumper = 'dumper',
         Spy = 'spy',
         ['UI Settings'] = 'settings',
@@ -78,7 +81,6 @@ return function(Library)
         Combat = 'combat',
         Movement = 'dodge',
         Teleport = 'farm',
-        Misc = 'misc',
         Players = 'boxesp',
         ['Items & Mobs'] = 'esp',
         Overlays = 'universal',
@@ -600,12 +602,14 @@ return function(Library)
             self.Window = window
             self.AuroraWindow = window
 
-            -- Sections are created on demand, in rail order, so the headings
-            -- do not come out in whatever order the features happen to load.
+            -- Sections are created on demand, in the order AddTab first names
+            -- each one, which is the order main.lua declares the pages in.
+            --
+            -- There used to be a loop here over a SECTION_ORDER list that set
+            -- each name to nil in an empty table, so it ordered nothing and
+            -- the comment above it was wrong. The order was always the
+            -- declaration order; now that is the only thing claiming to set it.
             local sections = {}
-            for index = 1, #SECTION_ORDER do
-                sections[SECTION_ORDER[index]] = nil
-            end
 
             local windowShim = setmetatable({
                 _window = window,
