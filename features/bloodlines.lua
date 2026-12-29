@@ -3211,10 +3211,38 @@ do
     local SNOW_SENSEI_CF = CFrame.new(-3213.6985, -41.2733, -5037.3188)
         * CFrame.Angles(0, math.pi, 0)
     local SNOW_SENSEI_NAME = 'Snow Sensei'
-    -- The Snow one is "Snow Sensei", so the Durana one is most likely
-    -- "Durana Sensei". That is a guess about a name, not about a place:
-    -- if nothing in the world answers to it, nothing moves there.
-    local DURANA_SENSEI_NAMES = { 'Durana Sensei', 'Durana Village Sensei' }
+    --  CONFIRMED, and it is no longer a guess. The world save taken on
+    --  rin's machine on 2026-12-29 carries 18.1 MB of the game's own
+    --  decompiled source, and the NPC dialog table in it names all four:
+    --
+    --      Data1063["Sorythia Sensei"] = { BodyType = "Humanoid", ... }
+    --      Data1063["Durana Sensei"]   = { BodyType = "Humanoid", ... }
+    --      Data1063["Rain Sensei"]     = { BodyType = "Humanoid", ... }
+    --      Data1063["Snow Sensei"]     = { BodyType = "Humanoid", ... }
+    --
+    --  [world_1798533195.rbxlx | place 10266164381 | 2026-12-29]
+    --
+    --  The spelling that was guessed here, "Durana Village Sensei", is
+    --  not one of them, so it is gone.
+    local DURANA_SENSEI_NAMES = { 'Durana Sensei' }
+    --  The other two are real senseis in the same table and serve as
+    --  further fallbacks if neither of the first two is loaded.
+    local OTHER_SENSEI_NAMES = { 'Sorythia Sensei', 'Rain Sensei' }
+
+    --  UNKNOWN: where the Durana sensei stands. That save was taken in
+    --  Snow Village and Roblox streams in only what is near the player,
+    --  so the model was not in it. Its village was, though: this is the
+    --  map point the game itself labels "Durana Village".
+    --
+    --      <string name="Value"><![CDATA[Durana Village]]></string>
+    --        PointName, part at 1887.2225, -128.1394, 1020.4687
+    --
+    --  [world_1798533195.rbxlx | place 10266164381 | 2026-12-29]
+    --
+    --  It is the village, not the sensei, so nothing retreats to it
+    --  blind. It is what a second save has to be taken at to measure
+    --  the sensei properly.
+    local DURANA_VILLAGE = Vector3.new(1887.2225, -128.1394, 1020.4687)
 
     --- A model's own CFrame, whatever part it keeps it on.
     local function modelCF(model)
@@ -3248,6 +3276,17 @@ do
         return nil
     end
 
+    --- Any other sensei the game knows about, if neither of the first
+    --- two is loaded. Named, never guessed: the four names come from the
+    --- game's own NPC table.
+    local function otherSenseiCF()
+        for _, name in ipairs(OTHER_SENSEI_NAMES) do
+            local cf = senseiCF(name)
+            if cf then return cf, name end
+        end
+        return nil
+    end
+
     --- Anyone but us standing within `range` of `position`. Returns a name.
     local function someoneNear(position, range)
         for _, player in ipairs(Players:GetPlayers()) do
@@ -3274,8 +3313,20 @@ do
         if durana then
             return inFrontOf(durana), 'the Durana Village sensei, ' .. who .. ' is at the Snow one'
         end
+        local other, otherName = otherSenseiCF()
+        if other then
+            return inFrontOf(other), 'the ' .. tostring(otherName)
+                .. ', ' .. who .. ' is at the Snow one and the Durana one is not loaded'
+        end
+        -- Standing beside a busy sensei is still better than standing on a
+        -- coordinate nobody has measured, so the village is not used as a
+        -- destination here. It is reported instead, because knowing which
+        -- village to walk to is the whole of what is missing.
         return inFrontOf(snow),
-            'the Snow Village sensei anyway: the Durana one is not loaded here'
+            'the Snow Village sensei anyway: no other sensei is loaded. '
+            .. 'Durana Village is at '
+            .. string.format('%.1f, %.1f, %.1f',
+                DURANA_VILLAGE.X, DURANA_VILLAGE.Y, DURANA_VILLAGE.Z)
     end
 
     --- Every model in the world whose name carries "sensei", with where
