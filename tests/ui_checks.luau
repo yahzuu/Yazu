@@ -821,6 +821,23 @@ do
     check('clampMax caps at six', N.clampMax(99) == 6, N.clampMax(99))
     check('clampMax falls back on nonsense', N.clampMax({}) == 2, N.clampMax({}))
 
+    -- the real message from rin's screenshot, which wrapped to three lines
+    local REAL = 'Saved config has movement toggles ON: BL_AutoSafety (Bloodlines > Safety > Turn Off Movement Toggles)'
+    local cut = N.trimBody(REAL, 178)
+    check('a long body is cut to one line', #cut < #REAL, #cut)
+    check('and ends in an ellipsis', string.sub(cut, -3) == '\u{2026}', cut)
+    check('a short body is left alone', N.trimBody('Dodged Fern Dance', 178) == 'Dodged Fern Dance')
+    check('a narrower toast cuts harder', #N.trimBody(REAL, 130) < #N.trimBody(REAL, 290))
+    check('newlines are flattened', N.trimBody('one\ntwo', 178) == 'one two',
+        N.trimBody('one\ntwo', 178))
+    check('runs of space collapse', N.trimBody('a     b', 178) == 'a b')
+    check('surrounding space is trimmed', N.trimBody('  hi  ', 178) == 'hi')
+    check('an empty body becomes nil', N.trimBody('   ', 178) == nil)
+    check('nil stays nil', N.trimBody(nil, 178) == nil)
+    check('a number is accepted', N.trimBody(42, 178) == '42')
+    check('the cut never exceeds the room', #N.trimBody(string.rep('x', 400), 120) < 40,
+        #N.trimBody(string.rep('x', 400), 120))
+
     local tiny, small, mid, big = N.textFor(130), N.textFor(178), N.textFor(230), N.textFor(290)
     check('a narrow toast gets the smallest type', tiny.title == 11 and tiny.body == 10)
     check('the default toast gets 12 over 11', small.title == 12 and small.body == 11)

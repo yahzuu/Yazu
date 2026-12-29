@@ -8317,7 +8317,15 @@ end
 task.delay(3, function()
     local on = enabledMovementToggles()
     if #on > 0 then
-        Library:Notify('Saved config has movement toggles ON: ' .. table.concat(on, ', ') .. ' (Bloodlines > Safety > Turn Off Movement Toggles)', 12)
+        -- The toast says the one thing that matters. The flag ids and where
+        -- to turn them off go to the console, which is where a list belongs.
+        local count = #on
+        Library:Notify(count == 1
+            and '1 movement toggle is on from your config'
+            or (count .. ' movement toggles are on from your config'), 6)
+        print('[yazu] movement toggles on from the saved config: '
+            .. table.concat(on, ', ')
+            .. ' -- turn them off under Bloodlines > Safety > Turn Off Movement Toggles')
     end
 end)
 
