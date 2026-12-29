@@ -182,9 +182,10 @@ local function saveWorld()
     -- Setting IgnoreList replaces the default rather than adding to it,
     -- so the default's own two entries are repeated here verbatim:
     --     IgnoreList = { "CoreGui", "CorePackages", Packages = false }
+    local wanted = 'Yazu/world_' .. tostring(os.time()) .. '.rbxlx'
     local options = {
         Binary = false,
-        FilePath = 'Yazu/world_' .. tostring(os.time()) .. '.rbxlx',
+        FilePath = wanted,
         ContinueOnError = true,
         IgnoreList = { 'CoreGui', 'CorePackages', 'Player', Packages = false },
     }
@@ -214,71 +215,67 @@ local function saveWorld()
         end
         saving = false
     end)
-    return true
+    return true, wanted
 end
 
 --- Every file the executor's workspace holds, as a set. listfiles only
 --- walks one level, so this walks the folders it names as well.
-local function workspaceFiles()
-    local seen = {}
-    if type(listfiles) ~= 'function' then return seen end
-    local function walk(folder, depth)
-        if depth > 2 then return end
-        local ok, entries = pcall(listfiles, folder)
-        if not ok or type(entries) ~= 'table' then return end
-        for _, entry in ipairs(entries) do
-            seen[entry] = true
-            if type(isfolder) == 'function' and isfolder(entry) then
-                walk(entry, depth + 1)
-            end
-        end
-    end
-    walk('', 0)
-    return seen
-end
 
 --- Run the save and write down where the file actually landed. The
 --- project's options were left at their defaults because they could not
 --- be read, so the output path is found rather than assumed: the folder
 --- is listed before and after, and whatever is new is the answer.
+-- No directory walk in here, and that is deliberate. The first version
+-- listed every file in the Wave workspace before and after the save, to
+-- name what was new. listfiles on that folder returns thousands of
+-- entries and the walk called isfolder on each one without yielding,
+-- which Roblox ends by terminating the thread outright. A terminated
+-- thread is not an error: pcall does not catch it, nothing is raised,
+-- and the save simply never happened. Three runs died that way without
+-- a line of output. The save already knows the path it asked for, so
+-- the path is all this needs to watch.
 local function saveWorldAndReport()
-    local okBefore, before = pcall(workspaceFiles)
-    if not okBefore or type(before) ~= 'table' then
-        stage('listing the workspace threw: ' .. tostring(before))
-        before = {}
-    end
-    local ok, err = saveWorld()
+    local ok, wanted = saveWorld()
     if not ok then
         if type(writefile) == 'function' then
             pcall(writefile, 'Yazu/saveworld_report.txt',
-                '[yazu] Save World did not start: ' .. tostring(err))
+                '[yazu] Save World did not start: ' .. tostring(wanted))
         end
-        return false, err
+        return false, wanted
     end
     task.spawn(function()
-        local lines = { '[yazu] Save World, started at ' .. tostring(os.time()) }
-        lines[#lines + 1] = 'files before: ' .. tostring(next(before) and 'listed' or 'listfiles unavailable')
+        local lines = {
+            '[yazu] Save World, started at ' .. tostring(os.time()),
+            'asked for: ' .. tostring(wanted),
+        }
         local waited = 0
-        while saving and waited < 900 do
+        while saving and waited < 1800 do
             task.wait(5)
             waited = waited + 5
         end
         lines[#lines + 1] = 'finished after about ' .. waited .. 's'
-        local after = workspaceFiles()
-        local fresh = {}
-        for name in pairs(after) do
-            if not before[name] then fresh[#fresh + 1] = name end
+
+        local landed, size = nil, 'unknown'
+        if type(isfile) == 'function' then
+            local okFile, there = pcall(isfile, wanted)
+            landed = okFile and there or false
         end
-        table.sort(fresh)
-        lines[#lines + 1] = 'new files: ' .. #fresh
-        for _, name in ipairs(fresh) do
-            local size = 'unknown'
-            if type(getfilesize) == 'function' then
-                local okSize, bytes = pcall(getfilesize, name)
-                if okSize then size = tostring(bytes) .. ' bytes' end
+        if type(getfilesize) == 'function' then
+            local okSize, bytes = pcall(getfilesize, wanted)
+            if okSize then size = tostring(bytes) .. ' bytes' end
+        end
+        if landed == nil then
+            -- No isfile on this executor: reading it is the only test.
+            local okRead, body = pcall(readfile, wanted)
+            landed = okRead and type(body) == 'string' and body ~= ''
+            if landed and size == 'unknown' then
+                size = tostring(#body) .. ' bytes'
             end
-            lines[#lines + 1] = '  ' .. name .. '  ' .. size
         end
+        lines[#lines + 1] = 'file there: ' .. tostring(landed)
+        lines[#lines + 1] = 'size: ' .. size
+        stage('report: there=' .. tostring(landed) .. ' size=' .. size)
+
         if type(writefile) == 'function' then
             pcall(writefile, 'Yazu/saveworld_report.txt', table.concat(lines, '\n'))
         end
