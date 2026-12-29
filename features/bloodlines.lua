@@ -5046,6 +5046,24 @@ do
         local target = state.target
         if target and (not target.model.Parent or target.hum.Health <= 0 or isKnocked(target)) then
             local ended = target
+            -- dropSession.bosses was declared, published, carried into the
+            -- webhook embed and read by the feature check, and nothing in this
+            -- file ever wrote to it: every run reported 0 kills whatever
+            -- happened. d19 took Frostarossa from 683 HP to 29 and still said
+            -- 0. Counted here, where the hub's own target ends, so the figure
+            -- means "a boss this hub was fighting went down" and nothing
+            -- wider. A knocked boss is not counted as killed, because it is
+            -- not dead; the finisher counters cover that case separately.
+            if kind == 'npc' and ended.name then
+                -- Health at or below zero only. A boss that simply left the
+                -- world could have been streamed out by distance rather than
+                -- killed, and a tally that counts those is worse than one
+                -- that reads zero: the grip counters below say what really
+                -- happened to a knocked one.
+                if ended.hum.Health <= 0 then
+                    dropSession.bosses[ended.name] = (dropSession.bosses[ended.name] or 0) + 1
+                end
+            end
             state.target = nil
             target = nil
             if kind == 'npc' and Toggles.BL_FinishKnocked.Value and finishTarget then
@@ -5383,13 +5401,15 @@ do
     -- ---------------- Auto Grip ----------------
     -- Preconditions are read from the local player's Settings when that folder can be found (candidates below);
     -- UNVERIFIED where it lives. Success is read from the target's BeingGripped flag or my own Gripping value.
+    -- This used to keep its own lookup, covering the character and the player
+    -- and not the other two homes, which is why d19 answered "my own
+    -- Settings.Gripping last read as: not reported" while the sit check two
+    -- sections earlier read Knocked and Stunned out of the same folder
+    -- without trouble. That is fault 6 again, in a second place: a settings
+    -- lookup with half the homes. There is one lookup in this file that knows
+    -- all four, so it is the one that gets called.
     local function mySettings()
-        local char = LocalPlayer.Character
-        local candidates = { char and char:FindFirstChild(BUILD.SettingsFolder), LocalPlayer:FindFirstChild(BUILD.SettingsFolder) }
-        for _, folder in pairs(candidates) do
-            if folder then return folder end
-        end
-        return nil
+        return mySettingsFolder()
     end
 
     local function myGripping()

@@ -108,6 +108,69 @@ def check_unread_tables(sources, failures):
     return checked
 
 
+# A counter that is read and reported but never incremented. The reason each of
+# these is allowed to have no writer has to be a fact about the code, not a
+# restatement of the name: that is how the StaffIds allow-list hid the missing
+# staff watch for a day.
+ALLOWED_UNWRITTEN_COUNTERS = {
+    # Set wholesale from a table built elsewhere in the same pass, never by
+    # arithmetic, so there is no += to find.
+    'itemsBy': 'assigned per key from the gained list at the pickup site',
+    # Both of these are appended to through a local alias taken one line
+    # earlier -- 'local recent = parry.recent' then 'recent[#recent + 1] = ...'
+    # -- so the write is real and the table name is simply not on that line.
+    # Checked by reading both sites, not by trusting the name.
+    'recent': 'appended through the local alias at bloodlines.lua:6026',
+    'trail': 'appended through the local alias at bloodlines.lua:1729',
+}
+
+
+def check_unwritten_counters(sources, failures):
+    """A field of a session table that something reads and nothing ever writes.
+
+    This is the dropSession.bosses fault: the boss kill tally was declared,
+    published through BloodlinesSessionStats, carried into the webhook embed
+    and printed by the feature check, and no line in any file ever incremented
+    it. Every run reported 0 kills whatever happened in the game, including the
+    run that took Frostarossa from 683 HP to 29.
+    """
+    checked = 0
+    for path, text in sources.items():
+        for table in re.findall(r'^local ([a-zA-Z][A-Za-z0-9_]*)\s*=\s*\{\s*$', text, re.M):
+            block = text.split('local %s = {' % table, 1)[1]
+            block = block.split('\n}', 1)[0]
+            for field, _ in re.findall(
+                    r'^\s{4}([a-zA-Z][A-Za-z0-9_]*)\s*=\s*(\{\}|0),', block, re.M):
+                checked += 1
+                if field in ALLOWED_UNWRITTEN_COUNTERS:
+                    continue
+                dotted = re.escape(table) + r'\.' + field
+                writes = 0
+                for other in sources.values():
+                    # A reset at session start -- '= {}' or '= 0' -- restores
+                    # the field rather than recording anything in it, so it is
+                    # not a write for this purpose. That exclusion is the whole
+                    # point: dropSession.bosses had exactly one assignment in
+                    # the file, its reset, and counting it was what let a tally
+                    # nothing ever incremented look wired.
+                    for rhs in re.findall(dotted + r'\s*=\s*([^\n]*)', other):
+                        if rhs.strip() not in ('{}', '0', '{},', '0,'):
+                            writes += 1
+                    writes += len(re.findall(dotted + r'\s*\[[^\]]+\]\s*=', other))
+                reads = 0
+                for other in sources.values():
+                    reads += len(re.findall(dotted + r'\b', other))
+                # The declaration itself is not a write, and one write is the
+                # reset at session start, which restores a value rather than
+                # recording anything. A field with reads and no real write is
+                # the fault.
+                if reads > 1 and writes == 0:
+                    failures.append(
+                        '%s :: %s.%s is read %d time(s) and never written'
+                        % (os.path.basename(path), table, field, reads))
+    return checked
+
+
 def check_default_on_vetoes(sources, failures):
     """Any feature that is on by default and can stop every other feature has
     to be declared here, with a reason.
@@ -203,11 +266,12 @@ def main():
     tables = check_unread_tables(sources, failures)
     vetoes = check_default_on_vetoes(sources, failures)
     maps = check_ipairs_over_maps(sources, failures)
+    counters = check_unwritten_counters(sources, failures)
 
     for line in failures:
         print('FAIL ' + line)
     print('sense sweep: %d published table(s), %d retreating loop(s), %d keyed table(s), '
-          'over %d file(s)' % (tables, vetoes, maps, len(sources)))
+          '%d counter(s), over %d file(s)' % (tables, vetoes, maps, counters, len(sources)))
     if failures:
         print('%d failure(s)' % len(failures))
         return 1
