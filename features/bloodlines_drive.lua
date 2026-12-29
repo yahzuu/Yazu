@@ -21,7 +21,7 @@ local Toggles = getgenv().Toggles
 local Players = Services and Services.Players or game:GetService('Players')
 local LocalPlayer = Players.LocalPlayer
 
-local DRIVE_BUILD = 'd8'
+local DRIVE_BUILD = 'd9'
 local TRIGGER = 'Yazu/run_feature_check.txt'
 local REPORT = 'Yazu/feature_check.txt'
 local SETTLE = 60
@@ -188,6 +188,27 @@ local function checkServerAge()
     local name = select(2, pcall(function() return workspace:GetAttribute('ServerName') end))
     local region = select(2, pcall(function() return workspace:GetAttribute('ServerRegion') end))
     say('  ServerName: ' .. tostring(name) .. ', ServerRegion: ' .. tostring(region))
+end
+
+--- The game's own icons, read off the live GUI tree. rin has asked twice. The
+--- world save could not answer it; a running client can, because the GUIs are
+--- built at runtime.
+local function checkGameIcons()
+    say('')
+    say('== Game icons')
+    local dump = State.BloodlinesIconDump
+    if type(dump) ~= 'function' then
+        say('  could not run: bloodlines_dump.lua did not publish the sweep')
+        return
+    end
+    local ok, found, distinct = pcall(dump)
+    if not ok then
+        say('  failed: ' .. tostring(found))
+        return
+    end
+    say('  images found: ' .. tostring(found))
+    say('  distinct asset ids: ' .. tostring(distinct))
+    say('  written to Yazu/game_icons.txt and Yazu/game_icons.json')
 end
 
 --- Sit at a chakra point: travel, unlock, sit, and read the Humanoid
@@ -566,6 +587,7 @@ local function runChecks()
     -- no reason to run it inside a window where a farm is switched on.
     checkSubstitution()
     checkServerAge()
+    checkGameIcons()
 
     runSerial = runSerial + 1
     local restore = openGates()
