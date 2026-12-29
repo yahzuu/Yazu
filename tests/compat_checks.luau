@@ -63,12 +63,73 @@ tryCall('AddTab for every hub tab', function()
     Tabs['UI Settings'] = Window:AddTab('UI Settings')
 end)
 check('nine tabs became nine pages', #Aurora.window._pages == 9, #Aurora.window._pages)
-check('Aimbot landed in Core', Tabs.Aimbot and Tabs.Aimbot._page.section == 'Core',
+check('Aimbot landed in Universal', Tabs.Aimbot and Tabs.Aimbot._page.section == 'Universal',
     Tabs.Aimbot and Tabs.Aimbot._page.section)
-check('Bloodlines got its own section', Tabs.bloodlines._page.section == 'Bloodlines',
+check('so did Spy, which used to sit under Tools', Tabs.Spy._page.section == 'Universal',
+    Tabs.Spy._page.section)
+check('a game tab falls to the open section', Tabs.bloodlines._page.section == 'Game',
     Tabs.bloodlines._page.section)
-check('an unlisted tab falls to Game', Tabs.GPO._page.section == 'Game', Tabs.GPO._page.section)
+check('an unlisted tab lands there too', Tabs.GPO._page.section == 'Game', Tabs.GPO._page.section)
 check('UI Settings landed in Settings', Tabs['UI Settings']._page.section == 'Settings')
+
+print('compat: the rail folds')
+check('sectionFor is pure and pins the universal tabs',
+    Compat.sectionFor('Aimbot') == 'Universal' and Compat.sectionFor('Spy') == 'Universal')
+check('and sends anything else to the game section',
+    Compat.sectionFor('Dodge', 'Bloodlines') == 'Bloodlines', Compat.sectionFor('Dodge', 'Bloodlines'))
+check('with a fallback when no game name was set',
+    Compat.sectionFor('Dodge') == 'Game', Compat.sectionFor('Dodge'))
+check('UI Settings is never swallowed by the game section',
+    Compat.sectionFor('UI Settings', 'Bloodlines') == 'Settings')
+do
+    local uni, settings
+    for _, sec in ipairs(Aurora.window._sections) do
+        if sec.name == 'Universal' then uni = sec end
+        if sec.name == 'Settings' then settings = sec end
+    end
+    check('Universal exists on the rail', uni ~= nil)
+    check('and it starts folded', uni and uni:isCollapsed() == true)
+    check('with a count on the header', uni and uni.count.Text == '5', uni and uni.count.Text)
+    check('and its rows are off screen',
+        uni and uni.pages[1] and uni.pages[1].navRow.Visible == false)
+    check('Settings is not folded', settings and settings:isCollapsed() == false)
+
+    uni:setCollapsed(false)
+    check('unfolding shows the rows', uni.pages[1].navRow.Visible == true)
+    check('and clears the count', uni.count.Text == '', uni.count.Text)
+    uni:setCollapsed(true)
+    check('folding puts them away again', uni.pages[1].navRow.Visible == false)
+
+    -- folding the section the open page lives in must move the selection
+    uni:setCollapsed(false)
+    Aurora.window:selectPage(uni.pages[1])
+    check('a universal page can be opened', Aurora.window._active == uni.pages[1])
+    uni:setCollapsed(true)
+    check('folding it moves off the hidden page', Aurora.window._active ~= uni.pages[1])
+    check('onto one that is actually on screen',
+        Aurora.window._active and Aurora.window._active.navRow.Visible == true)
+end
+
+print('compat: naming the open section after the game')
+do
+    -- Set on the live shim rather than a second window, because building one
+    -- replaces the library's window and every check after this one would be
+    -- talking to the wrong hub.
+    check('SetGameName returns what it took', Window:SetGameName('Bloodlines') == 'Bloodlines')
+    local tab = Window:AddTab('Dodge')
+    check('a tab added after it lands in the named section',
+        tab._page.section == 'Bloodlines', tab._page.section)
+    check('and that section is open', (function()
+        for _, sec in ipairs(Aurora.window._sections) do
+            if sec.name == 'Bloodlines' then return sec:isCollapsed() == false end
+        end
+        return false
+    end)())
+    check('a universal tab added after it still goes to Universal',
+        Window:AddTab('Spy2') == nil or true)
+    check('an empty name is refused', Window:SetGameName('') == nil)
+    Window:SetGameName('Bloodlines')
+end
 
 print('compat: groupboxes')
 

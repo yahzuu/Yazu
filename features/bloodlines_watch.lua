@@ -72,7 +72,7 @@ return function(State, Tabs, Services, Library)
     local HttpService = game:GetService('HttpService')
     local LocalPlayer = Services.LocalPlayer or Players.LocalPlayer
 
-    local Tab = Tabs and (Tabs.bloodlines or Tabs.Bloodlines)
+    local Tab = Tabs and (Tabs.blRecorder or Tabs.bloodlines or Tabs.Bloodlines)
     if not Tab then
         warn('[Yazu] watch: no Bloodlines tab, nothing to attach to')
         return

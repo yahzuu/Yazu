@@ -76,10 +76,23 @@ if placeId == 6348640020 then
 end
 
 if placeId == 10266164381 then
-    -- Combat first: the visualizer, state HUD, hitboxes, aim and opponent book
-    -- get the leading tab; the main Bloodlines tab (parry, farm, safety) next.
-    Tabs.combat = Window:AddTab('Combat')
-    Tabs.bloodlines = Window:AddTab('Bloodlines')
+    -- Eight tabs, not one. This used to be a single Bloodlines tab holding
+    -- thirteen groupboxes, which meant scrolling past Auto Parry to reach the
+    -- Recorder. The rail section is named after the game, so it reads
+    -- BLOODLINES with these underneath.
+    Window:SetGameName('Bloodlines')
+    Tabs.blOverview = Window:AddTab('Overview')   -- status, where you are, what is on
+    Tabs.blFarm     = Window:AddTab('Farm')       -- autoplay, the tailed beast sniper
+    Tabs.blDodge    = Window:AddTab('Dodge')      -- boss dodging off the measured tables
+    Tabs.combat     = Window:AddTab('Combat')     -- visualizer, parry, hitboxes, reach
+    Tabs.blEsp      = Window:AddTab('Box ESP')    -- the player box, format eighteen
+    Tabs.blDrops    = Window:AddTab('Drops')      -- drop recovery
+    Tabs.blRecorder = Window:AddTab('Recorder')   -- the recorder and session watch
+    Tabs.blSafety   = Window:AddTab('Safety')     -- risky features, probe, full dump
+    -- Every feature file still looks for Tabs.bloodlines as its last
+    -- fallback. Pointing it at Overview means anything not yet routed lands
+    -- on a real tab rather than erroring on a nil.
+    Tabs.bloodlines = Tabs.blOverview
 end
 
 -- Bloodlines lobby, the menu place you land in after a failed hop:
@@ -312,6 +325,17 @@ UIGrp:AddSlider('YazuScale', { Text = 'Menu size', Default = 100, Min = 50, Max 
     Rounding = 0, Suffix = '%',
     Tooltip = 'Scales the whole hub, menu, toasts and watermark together. Drag it until it fits your screen.',
     Callback = function(value) pcall(function() Library:SetScale(value) end) end })
+-- The look. Tactical is the dense monospace idiom the serious menus use and
+-- is what ships; Aurora is the rounded one every earlier screenshot was taken
+-- against. Widgets already drawn keep the size they were built at, so a swap
+-- shows fully on the next execute.
+UIGrp:AddDropdown('YazuLook', { Text = 'Look', Values = { 'Tactical', 'Aurora' },
+    Default = 'Tactical',
+    Tooltip = 'Tactical is monospace with square corners and tight spacing. Aurora is the rounded look. Colours change at once; sizes settle on the next execute.',
+    Callback = function(value)
+        pcall(function() Aurora.Theme.setPreset(tostring(value)) end)
+    end })
+
 -- Toast size lives next to menu size because they are the same complaint.
 -- The default is 178 wide with two on screen, down from 232 and three.
 UIGrp:AddSlider('YazuToastWidth', { Text = 'Notification width', Default = 178, Min = 120, Max = 300,

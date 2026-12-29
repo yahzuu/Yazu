@@ -240,7 +240,7 @@ local TeleportService   = game:GetService('TeleportService')
 local PLACE_ID = 10266164381
 if game.PlaceId ~= PLACE_ID then return end
 
-local Tab = Tabs.bloodlines or Tabs.combat
+local Tab = Tabs.blFarm or Tabs.bloodlines or Tabs.combat
 if not Tab then
     pcall(function() warn('[Yazu] bloodlines_sniper: no tab to attach to') end)
     return
