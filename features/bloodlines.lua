@@ -4582,7 +4582,11 @@ do
                 table.sort(out)
                 return out
             end)(),
-            distinct = count, units = units, stacked = rt.inventoryStacked and true or false,
+            -- Computed from the snapshot, not from the GUI reader: d33 read
+            -- 148 units across 10 names off the client state table and still
+            -- reported stacked false, because that flag was only ever set on
+            -- the GUI path and the GUI path no longer runs.
+            distinct = count, units = units, stacked = units > count,
             some = names, source = rt.inventorySource or 'not read yet',
             armed = armed, haveSnapshot = lastSnap ~= nil,
             sessionItems = dropSession.items, sessionBy = gained,

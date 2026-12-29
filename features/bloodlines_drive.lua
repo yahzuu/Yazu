@@ -21,7 +21,7 @@ local Toggles = getgenv().Toggles
 local Players = Services and Services.Players or game:GetService('Players')
 local LocalPlayer = Players.LocalPlayer
 
-local DRIVE_BUILD = 'd33'
+local DRIVE_BUILD = 'd34'
 -- Sampled immediately before the sit remote fires and read immediately after,
 -- because a reading taken at the end of the run has two farms in between it.
 local sitHadFieldBefore = nil
@@ -332,13 +332,40 @@ local function checkBankRoundTrip()
         say('  every slot is on the Never Sell list, so nothing was sent')
         return
     end
-    say('  depositing: ' .. pick)
+    -- The last open question about the item tally: does the reader update
+    -- live, or does it hold whatever it held when the hub loaded? A deposit
+    -- is a known, reversible inventory change with a server answer attached,
+    -- which makes it the one clean way to ask. If units drop by one here and
+    -- come back, the reader is live and a harvest that moves nothing moved
+    -- nothing. If they do not, every harvest reading so far proves nothing
+    -- and the reader is the fault, not the game.
+    local function units()
+        local readFn = State.BloodlinesInventoryRead
+        if type(readFn) ~= 'function' then return nil end
+        local okRead, inv = pcall(readFn)
+        return okRead and type(inv) == 'table' and tonumber(inv.units) or nil
+    end
+    local unitsBefore = units()
+    say('  depositing: ' .. pick .. ' (units held right now: ' .. tostring(unitsBefore) .. ')')
     local stored, note = storeFn(pick)
     say('  insertToBank answered: ' .. tostring(stored) .. ' (' .. tostring(note) .. ')')
     if stored == true then
-        task.wait(1)
+        task.wait(2)
+        local unitsAfter = units()
+        say('  units after the deposit: ' .. tostring(unitsAfter))
+        if unitsBefore and unitsAfter then
+            if unitsAfter < unitsBefore then
+                say('  THE READER IS LIVE. It saw the deposit leave, so a harvest that')
+                say('  moves nothing really granted nothing.')
+            else
+                say('  THE READER IS NOT LIVE. It did not see a deposit the server')
+                say('  confirmed, so every harvest reading so far proves nothing.')
+            end
+        end
         local back, backNote = takeFn(pick)
         say('  removeFromBank answered: ' .. tostring(back) .. ' (' .. tostring(backNote) .. ')')
+        task.wait(2)
+        say('  units after taking it back: ' .. tostring(units()))
         say('  THE BANK WORKS. Deposited and withdrawn, so he is not down an item.')
     elseif stored == false then
         say('  the server refused it, which is its documented answer when the bank')
