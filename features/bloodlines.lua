@@ -3715,6 +3715,29 @@ end
 local function refreshFarmLists(quiet)
     local weapons, onBar, inBag = weaponNames()
     local bosses = combatNpcNames()
+    -- The board by default, the whole fighter list when rin asks for it. The
+    -- board is declared further down the file, so it is read through State at
+    -- call time rather than captured here.
+    local everything = Toggles.BL_EveryFighter and Toggles.BL_EveryFighter.Value
+    if not everything and type(State.BloodlinesBossBoard) == 'function' then
+        local board = State.BloodlinesBossBoard()
+        if type(board) == 'table' and #board > 0 then
+            -- Only the ones the game actually has, so a renamed boss drops out
+            -- of the list instead of sitting there doing nothing.
+            local have = {}
+            for _, name in ipairs(bosses) do have[name] = true end
+            local kept, dropped = {}, {}
+            for _, name in ipairs(board) do
+                if have[name] then kept[#kept + 1] = name else dropped[#dropped + 1] = name end
+            end
+            if #kept > 0 then
+                bosses = kept
+                if #dropped > 0 then
+                    print('[yazu] board names GameManager does not have: ' .. table.concat(dropped, ', '))
+                end
+            end
+        end
+    end
     if Options.BL_Weapon then Options.BL_Weapon:SetValues(weapons) end
     if Options.BL_TargetFilter then Options.BL_TargetFilter:SetValues(bosses) end
     if Options.BL_PriorityNames then Options.BL_PriorityNames:SetValues(bosses) end
@@ -3745,7 +3768,35 @@ FarmGrp:AddDropdown('BL_TargetFilter', { Text = 'Boss', Values = {}, Multi = tru
     -- Every NPC in GameManager that has a Combat table. Nothing picked =
     -- whichever Combat NPC is nearest.
     Tooltip = 'Which bosses to fight. None = the nearest one' })
+FarmGrp:AddToggle('BL_EveryFighter', { Text = 'Show Every Fighter', Default = false,
+    -- Off = Zero Hub's board. On = every NPC in GameManager with a Combat
+    -- table, trash mobs included.
+    Tooltip = 'List every fighter, not just the bosses' })
 FarmGrp:AddButton({ Text = 'Refresh Lists', Func = function() refreshFarmLists(false) end })
+FarmGrp:AddButton({ Text = 'Save This Spot', Func = function()
+    -- For the board entries Zero Hub's scan never saw. Standing at the boss
+    -- and pressing this is the only way to get a real coordinate.
+    local picked = Pure.asFilter(Options.BL_TargetFilter and Options.BL_TargetFilter.Value)
+    local name = string.match(picked, '^%s*([^,;\n]-)%s*$') or string.match(picked, '^%s*([^,;\n]+)')
+    if not name or name == '' then
+        Library:Notify('Pick a boss first', 4)
+        return
+    end
+    local _, _, root = getCharacter()
+    if not root then
+        Library:Notify('No character', 4)
+        return
+    end
+    local spots = State.BloodlinesBossSpots
+    if type(spots) ~= 'table' then
+        Library:Notify('Spots are not ready yet', 4)
+        return
+    end
+    spots[name] = root.Position
+    Library:Notify('Saved ' .. name, 4)
+    print(string.format('[yazu] saved spot for %s: %.1f, %.1f, %.1f',
+        name, root.Position.X, root.Position.Y, root.Position.Z))
+end })
 FarmAdv:AddButton({ Text = "Identify the nearest enemy", Func = function()
     local _, _, root = getCharacter()
     local best, bestDist
@@ -3887,6 +3938,81 @@ do
         Library:Notify(message)
     end
 
+    -- ============================================================
+    --  THE BOSS BOARD
+    --
+    --  rin: "the boss drop-down list, can you just copy Zero Hub's boss
+    --  board, it shows 12, go ahead and copy those."
+    --
+    --  These names are lifted from the Zero Hub workspace folder rin handed
+    --  over on 2026-12-28: boss_loot.json carries ten of them as its own
+    --  keys, and reach_heights.json adds Frostarossa. Frostrock shares
+    --  Tairock's coordinate, so it is the same arena under another model
+    --  name. That is eleven; rin counted twelve on their board, so one is
+    --  still missing and the dropdown can show the whole fighter list
+    --  instead until it is named.
+    --
+    --  The coordinates come from the same folder's npc_spots.json, which is
+    --  Zero Hub's own scan of where each one stood. Only five of the eleven
+    --  have one: the rest were never seen by that scan, so they are left
+    --  nil rather than guessed, and Travel To Boss stays gated for them
+    --  until rin stands there once and presses Save This Spot.
+    -- ============================================================
+    local BOSS_BOARD = {
+        'Barbarit The Rose',
+        'Chakra Knight',
+        'Frostarossa',
+        'Frostrock',
+        'Haku Boss',
+        'Hyuga Boss',
+        'Lava Snake',
+        'Lavarossa',
+        'Manda',
+        'Tairock',
+        'The Ringed Samurai',
+        'Wooden Golem',
+    }
+
+    -- [npc_spots.json | Zero Hub workspace | handed over 2026-12-28 | not
+    -- verified live by this bench]. nil means the scan never saw it.
+    local BOSS_SPOT = {
+        ['Chakra Knight'] = Vector3.new(2659.5, -118.7, -1057.8),
+        ['Frostrock']     = Vector3.new(-121, -207, -1071.4),
+        ['Haku Boss']     = Vector3.new(-3827.5, -228, -9704),
+        ['Hyuga Boss']    = Vector3.new(-674.9, -359, -773),
+        ['Tairock']       = Vector3.new(-121, -207, -1071.4),
+        ['Wooden Golem']  = Vector3.new(-4679.5, 364.2, -2935.5),
+    }
+
+    -- Spots rin saves himself, which outrank the table above because they
+    -- were measured on this build rather than lifted from someone's scan.
+    local savedSpots = {}
+    State.BloodlinesBossSpots = savedSpots
+
+    --- Where a named boss stands, or nil when nothing knows. Pure except for
+    --- the two tables it reads.
+    local function bossSpot(name)
+        if type(name) ~= 'string' or name == '' then return nil end
+        return savedSpots[name] or BOSS_SPOT[name]
+    end
+
+    --- The first picked boss that has a spot, and the first that has none.
+    local function pickedBossSpot()
+        local picked = Pure.asFilter(Options.BL_TargetFilter and Options.BL_TargetFilter.Value)
+        local missing
+        for token in string.gmatch(picked, '[^,;\n]+') do
+            local name = string.match(token, '^%s*(.-)%s*$')
+            if name ~= '' then
+                local spot = bossSpot(name)
+                if spot then return spot, name end
+                missing = missing or name
+            end
+        end
+        return nil, nil, missing
+    end
+
+    State.BloodlinesBossBoard = function() return BOSS_BOARD end
+
     -- Nothing living is loaded: go back to a remembered spawn, else to the farm anchor.
     local function fallbackTravel(state, owner)
         local _, _, root = getCharacter()
@@ -3911,7 +4037,24 @@ do
             travelTo(owner, CFrame.new(rt.anchor))
             return 1.5
         end
-        notifyOnce(state, 'Auto Farm: no living Combat NPC is loaded or remembered; walk to a mob area once, or set a farm anchor')
+        -- Nothing remembered either. This is the case rin hit: he picked a
+        -- boss he had never stood next to, so rt.known.combat was empty and
+        -- the farm just said "walk to a mob area once". The board's own
+        -- coordinate covers it.
+        local spot, named, missing = pickedBossSpot()
+        if spot then
+            if (spot - origin).Magnitude > 20 then
+                notifyOnce(state, 'Going to ' .. named)
+                travelTo(owner, CFrame.new(spot + Vector3.new(0, 3, 0)))
+                return 1.5
+            end
+            return 0.3
+        end
+        if missing then
+            notifyOnce(state, 'No spot saved for ' .. missing .. '. Stand there and press Save This Spot.')
+            return 3
+        end
+        notifyOnce(state, 'Nothing loaded. Pick a boss, or set a farm anchor.')
         return 1
     end
 
@@ -4179,6 +4322,8 @@ do
         end
     end
     onCleanup(clearPlatform)
+
+    Toggles.BL_EveryFighter:OnChanged(function() pcall(refreshFarmLists, true) end)
 
     Toggles.BL_AutoFarm:OnChanged(function()
         if Toggles.BL_AutoFarm.Value and Toggles.BL_AutoTarget.Value then Toggles.BL_AutoTarget:SetValue(false) end

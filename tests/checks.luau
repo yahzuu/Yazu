@@ -385,3 +385,28 @@ do
     assert(picked == nil or type(picked) == 'table', 'the boss dropdown holds a list')
     print(string.format('  the lists filled themselves: %d weapons, %d bosses', weapons, bosses))
 end
+
+-- ── the boss board ────────────────────────────────────────────
+-- rin asked for Zero Hub's board rather than every NPC in the game that
+-- happens to fight.
+do
+    assert(type(State.BloodlinesBossBoard) == 'function', 'the board is not exported')
+    local board = State.BloodlinesBossBoard()
+    assert(type(board) == 'table', 'the board is a list')
+    assert(#board == 12, 'the board has twelve names, got ' .. tostring(#board))
+    local seen = {}
+    for _, name in ipairs(board) do
+        assert(type(name) == 'string' and name ~= '', 'every board entry is a name')
+        assert(not seen[name], 'no name appears twice: ' .. name)
+        seen[name] = true
+    end
+    for _, name in ipairs({ 'Manda', 'Lava Snake', 'Hyuga Boss', 'Haku Boss',
+        'Tairock', 'Wooden Golem', 'Chakra Knight' }) do
+        assert(seen[name], 'the board is missing ' .. name)
+    end
+    print('  the boss board carries ' .. #board .. ' names')
+
+    assert(type(State.BloodlinesBossSpots) == 'table',
+        'saved boss spots are not exported')
+    print('  Save This Spot has somewhere to write')
+end

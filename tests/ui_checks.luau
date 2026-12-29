@@ -876,6 +876,31 @@ do
         first ~= nil and win.notifications._holder.Size.X.Offset == 150,
         win.notifications._holder.Size.X.Offset)
 
+    -- The stretch. A UIListLayout on the card itself put the accent stripe in
+    -- the flow, and the stripe's height is a fraction of the card, so the card
+    -- grew to fit it and it grew to match the card. The rows live in their own
+    -- frame now and the card carries no layout at all.
+    do
+        local card = win.notifications._holder:FindFirstChild('Toast')
+        check('a toast was built', card ~= nil)
+        if card then
+            local layoutOnCard, rows
+            for _, child in ipairs(card:GetChildren()) do
+                if child.ClassName == 'UIListLayout' then layoutOnCard = child end
+                if child.Name == 'Rows' then rows = child end
+            end
+            check('the toast card carries no layout of its own', layoutOnCard == nil)
+            check('the rows live in their own frame', rows ~= nil)
+            check('the rows frame grows in Y only', rows ~= nil
+                and rows.Size.Y.Scale == 0 and rows.Size.X.Scale == 1
+                and rows.AutomaticSize == Enum.AutomaticSize.Y,
+                rows and tostring(rows.Size) or 'no rows frame')
+            -- and the card itself is still a fixed width that grows in Y
+            check('the card is a fixed width', card.Size.X.Scale == 0
+                and card.Size.X.Offset == 150, tostring(card.Size))
+        end
+    end
+
     -- six in a row, two survive, and the two that survive are the newest
     for index = 2, 7 do
         win.notifications:post({ title = 'Toast ' .. index, duration = 0 })
