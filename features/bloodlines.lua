@@ -1350,6 +1350,14 @@ local BUILD = {
     BlockArg         = 3,
     BlockStartKnown  = false,          -- set true again only when a live recording shows the real start call
     EndBlockAction   = 'EndBlock',     -- DataFunction:InvokeServer("EndBlock"), L1927 and L12706 (CONFIRMED 1695)
+    -- Chakra points. CONFIRMED from rin's own captured traffic in the
+    -- 2026-12-28 attack-table session: both are InvokeServer, both took
+    -- the ChakraPoint model itself as their only argument, and both
+    -- answered true.
+    --     ChakraPointUnlock("<Model Workspace.ChakraPoints.ChakraPoint>") -> true
+    --     ChakraPointSit("<Model Workspace.ChakraPoints.ChakraPoint>")    -> true
+    ChakraUnlockAction = 'ChakraPointUnlock',
+    ChakraSitAction    = 'ChakraPointSit',
     -- The client's own block state, for the parry logic to read instead of guessing.
     ClientBlocking       = 'Blocking',          -- _G.v.Blocking
     ClientBlockCooldown  = 'BlockCooldown',     -- _G.v.BlockCooldown
@@ -2178,18 +2186,6 @@ local function teleportTo(cf)
         Library:Notify('Teleports are locked: turn on "Unlock risky features" first', 5)
         return false
     end
-    return travelTo('manual', cf + Vector3.new(0, 3, 0))
-end
-
---- Move there without the risky-features gate, for a measurement the bench
---- asked for rather than a teleport rin pressed.
----
---- The gate on teleportTo exists so a stray click does not fling the
---- character across the map. It is not a safety boundary: this is the same
---- call underneath, reached only from a trigger file that the bench wrote.
---- 'manual' is the owner so a retreat in progress does not refuse the move.
-State.BloodlinesTravelTo = function(cf)
-    if typeof(cf) ~= 'CFrame' then return false end
     return travelTo('manual', cf + Vector3.new(0, 3, 0))
 end
 
@@ -9115,6 +9111,51 @@ TpGrp:AddButton({ Text = 'Teleport To Chakra Point', Func = function()
         Library:Notify('Chakra point not available (press Refresh Lists)')
     end
 end })
+--  Sitting at a chakra point is the game's own rest: it unlocks the point
+--  as a spawn and seats the character. Both calls are CONFIRMED from rin's
+--  own captured traffic, and both answered true, so this is his game's
+--  mechanic driven the way his client drives it rather than a position
+--  anybody guessed at.
+-- Wrapped: this file sits on Luau's 200-local ceiling at file scope, so
+-- new work goes in a block of its own and reaches the rest through State.
+do
+local function chakraSit(point)
+    if not (point and point.Parent) then
+        return false, 'that chakra point is not in the world right now'
+    end
+    local unlocked = remoteInvoke(BUILD.ChakraUnlockAction, point)
+    local sat = remoteInvoke(BUILD.ChakraSitAction, point)
+    local satOk = sat ~= nil and sat ~= false
+    return satOk, string.format('unlock %s, sit %s',
+        tostring(unlocked), tostring(sat))
+end
+
+--- Teleport to a chakra point, then unlock it and sit on it.
+--- Travel first: the server will not seat a character that is not there.
+local function chakraRest(point)
+    if not (point and point.Parent) then
+        return false, 'that chakra point is not in the world right now'
+    end
+    local cf = pivotOf(point)
+    if cf and not teleportTo(cf) then
+        return false, 'could not travel to it'
+    end
+    task.wait(1)
+    return chakraSit(point)
+end
+
+TpGrp:AddButton({ Text = 'Sit At Chakra Point', Func = function()
+    local key = Options.BL_ChakraPoint.Value
+    local point = key and State.BL_ChakraMap and State.BL_ChakraMap[key]
+    local ok, why = chakraRest(point)
+    Library:Notify(ok and ('Sat at ' .. tostring(key) .. ': ' .. tostring(why))
+        or ('Could not sit: ' .. tostring(why)), 6)
+end })
+
+State.BloodlinesChakraRest = chakraRest
+State.BloodlinesChakraSit = chakraSit
+end
+
 TpGrp:AddDropdown('BL_Npc', { Text = 'Dialog NPC', Values = {}, AllowNull = true })
 TpGrp:AddButton({ Text = 'Teleport To NPC', Func = function()
     local entry = State.BL_NpcMap and State.BL_NpcMap[Options.BL_Npc.Value]
