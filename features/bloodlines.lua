@@ -3241,19 +3241,25 @@ do
     --  further fallbacks if neither of the first two is loaded.
     local OTHER_SENSEI_NAMES = { 'Sorythia Sensei', 'Rain Sensei' }
 
-    --  UNKNOWN: where the Durana sensei stands. That save was taken in
-    --  Snow Village and Roblox streams in only what is near the player,
-    --  so the model was not in it. Its village was, though: this is the
-    --  map point the game itself labels "Durana Village".
+    --  CONFIRMED, measured rather than guessed. The hub walked the
+    --  character to Durana Village and took a second world save there.
+    --  "Durana Sensei" streamed in after five seconds, and this is its
+    --  Model's own PrimaryPart, read out of that file:
     --
-    --      <string name="Value"><![CDATA[Durana Village]]></string>
-    --        PointName, part at 1887.2225, -128.1394, 1020.4687
+    --      PrimaryPart referent 18663, HumanoidRootPart
+    --        X 2079.7900390625
+    --        Y  -11.749000549316406
+    --        Z 1172.5560302734375
+    --        R00 -0.7071342  R02 -0.7070793   -> yaw -135.002 degrees
     --
+    --  [world_1798534348.rbxlx | place 10266164381 | 2026-12-29]
+    local DURANA_SENSEI_CF = CFrame.new(2079.79004, -11.74900, 1172.55603)
+        * CFrame.Angles(0, math.rad(-135.002), 0)
+
+    --  The village itself, from the game's own map table. Kept because a
+    --  later survey starts from it, not because anything retreats to it.
+    --      PointName part at 1887.2225, -128.1394, 1020.4687
     --  [world_1798533195.rbxlx | place 10266164381 | 2026-12-29]
-    --
-    --  It is the village, not the sensei, so nothing retreats to it
-    --  blind. It is what a second save has to be taken at to measure
-    --  the sensei properly.
     local DURANA_VILLAGE = Vector3.new(1887.2225, -128.1394, 1020.4687)
 
     --- A model's own CFrame, whatever part it keeps it on.
@@ -3280,12 +3286,15 @@ do
         return modelCF(node)
     end
 
+    --- The live model if it is streamed in, the measured CFrame if it is
+    --- not. Same shape as the Snow one: a measurement stands in for a
+    --- model that is simply out of range, never for one nobody measured.
     local function duranaSenseiCF()
         for _, name in ipairs(DURANA_SENSEI_NAMES) do
             local cf = senseiCF(name)
             if cf then return cf end
         end
-        return nil
+        return DURANA_SENSEI_CF
     end
 
     --- Any other sensei the game knows about, if neither of the first
