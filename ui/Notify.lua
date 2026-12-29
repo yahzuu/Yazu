@@ -54,6 +54,41 @@ return function(Theme, Util, Primitives, Glyph)
         return math.clamp(math.floor(n + 0.5), MIN_LIVE, MAX_STACK)
     end
 
+    -- How many characters of body fit on one line at a given width. The
+    -- monospace-ish average for Gotham at 11px is about 5.6px a character;
+    -- this is deliberately conservative so a cap never produces two lines.
+    local CHARS_PER_PX = 1 / 6.2
+
+    --- Cut a toast body down to one line. Pure.
+    -- rin sent a screenshot of a toast reading "Saved config has movement
+    -- toggles ON: BL_AutoSafety (Bloodlines > Safety > Turn Off Movement
+    -- Toggles)" wrapped over three lines. The width was not the problem --
+    -- eighteen words of flag ids and a breadcrumb was. A toast is a glance,
+    -- so the body is now one line and anything longer is cut here rather
+    -- than left to wrap.
+    -- @param text string|nil
+    -- @param width number
+    -- @return string|nil
+    function Notify.trimBody(text, width)
+        if text == nil then
+            return nil
+        end
+        local body = tostring(text)
+        -- A newline in a toast body is always a mistake; it is a glance.
+        body = string.gsub(body, '%s+', ' ')
+        body = string.gsub(body, '^%s*(.-)%s*$', '%1')
+        if body == '' then
+            return nil
+        end
+        local w = Notify.clampWidth(width)
+        local type_ = Notify.textFor(w)
+        local room = math.max(8, math.floor((w - type_.padX * 2) * CHARS_PER_PX * (11 / type_.body)))
+        if #body <= room then
+            return body
+        end
+        return string.sub(body, 1, math.max(1, room - 1)) .. '\u{2026}'
+    end
+
     --- Text sizes and padding for a given toast width. Pure.
     -- A 140px toast with 13px text and 10px padding has room for about four
     -- characters, so the type ladder has to move with the box.
@@ -181,6 +216,7 @@ return function(Theme, Util, Primitives, Glyph)
 
         local width = self._width
         local type_ = Notify.textFor(width)
+        body = Notify.trimBody(body, width)
 
         local card = Primitives.panel({
             Size = UDim2.new(0, width, 0, 0),
@@ -239,9 +275,11 @@ return function(Theme, Util, Primitives, Glyph)
                 Text = body,
                 TextSize = type_.body,
                 TextColor3 = Theme.color.textDim,
-                TextWrapped = true,
-                AutomaticSize = Enum.AutomaticSize.Y,
-                Size = UDim2.new(1, 0, 0, 0),
+                -- One line, truncated. Wrapping is what made a toast three
+                -- lines tall and the width slider could not fix it.
+                TextWrapped = false,
+                TextTruncate = Enum.TextTruncate.AtEnd,
+                Size = UDim2.new(1, 0, 0, type_.body + 3),
                 TextYAlignment = Enum.TextYAlignment.Top,
                 LayoutOrder = 2,
                 ZIndex = 402,
