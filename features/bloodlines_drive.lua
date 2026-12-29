@@ -21,7 +21,7 @@ local Toggles = getgenv().Toggles
 local Players = Services and Services.Players or game:GetService('Players')
 local LocalPlayer = Players.LocalPlayer
 
-local DRIVE_BUILD = 'd12'
+local DRIVE_BUILD = 'd13'
 local TRIGGER = 'Yazu/run_feature_check.txt'
 local REPORT = 'Yazu/feature_check.txt'
 local SETTLE = 60
@@ -115,7 +115,21 @@ local function itemsPicked()
     if type(stats) ~= 'function' then return nil end
     local ok, got = pcall(stats)
     if not ok or type(got) ~= 'table' then return nil end
-    return got.items, got.bosses
+    -- got.bosses is a per-boss tally, not a count, and subtracting one tally
+    -- from another threw mid-run on 2026-12-29 and took the Item Farm and
+    -- webhook checks down with it:
+    --   attempt to perform arithmetic (sub) on table
+    -- Counted here instead, and anything that is neither a number nor a table
+    -- comes back nil so the caller prints "not counted" rather than throwing.
+    local bosses = got.bosses
+    if type(bosses) == 'table' then
+        local n = 0
+        for _, value in pairs(bosses) do n = n + (tonumber(value) or 1) end
+        bosses = n
+    elseif type(bosses) ~= 'number' then
+        bosses = nil
+    end
+    return tonumber(got.items), bosses
 end
 
 -- ================================================================
@@ -192,8 +206,14 @@ local function checkLifeForce()
     info = info or {}
     local floor = tonumber(info.floor) or 25
     say('  guard: ' .. tostring(info.guarding) .. ', floor ' .. tostring(floor))
-    say('  ' .. tostring(info.fruitHeld) .. ' ' .. tostring(info.fruitName)
-        .. ' held, worth ' .. tostring(info.fruitAddition) .. ' each')
+    say('  held: ' .. tostring(info.fruitLine) .. ', worth '
+        .. tostring(info.fruitWorth) .. ' life force in total')
+    if type(info.restores) == 'table' then
+        for _, row in ipairs(info.restores) do
+            say('    ' .. tostring(row.name) .. ' +' .. tostring(row.amount)
+                .. '  [' .. tostring(row.source) .. ']')
+        end
+    end
     if info.reanimated ~= nil then say('  reanimated: ' .. tostring(info.reanimated)) end
     if value == nil then
         say('  life force: NOT READABLE (' .. tostring(info.source) .. ')')
