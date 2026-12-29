@@ -233,14 +233,35 @@ return function(Theme, Util, Primitives, Glyph)
         card.frame.BackgroundTransparency = 0.06
         maid:give(card.frame)
 
-        Util.padding(card.frame, type_.padY, type_.padY, type_.padX, type_.padX)
-        Util.list(3, card.frame)
+        -- The rows live in their own frame, and the card holds nothing else
+        -- that the layout can see.
+        --
+        -- This is what made the toast grow down the screen. The card carried
+        -- the UIListLayout itself, so every child was in the flow, the accent
+        -- stripe included -- and the stripe is sized (1, -(padY*2-2)) in Y. A
+        -- child whose height is a fraction of its parent, inside a parent
+        -- whose height is the sum of its children, is a loop: the card grew to
+        -- fit the stripe, the stripe grew to match the card. rin: "you got the
+        -- X axis good but not the Y axis, it's just so stretchy, it covers the
+        -- entire screen." The width was never the problem, twice over.
+        local content = Util.new('Frame', {
+            Size = UDim2.new(1, 0, 0, 0),
+            AutomaticSize = Enum.AutomaticSize.Y,
+            BackgroundTransparency = 1,
+            ZIndex = 402,
+            Name = 'Rows',
+            Parent = card.frame,
+        })
+        Util.padding(content, type_.padY, type_.padY, type_.padX, type_.padX)
+        Util.list(3, content)
 
-        -- Accent stripe down the leading edge, tinted by kind.
+        -- Accent stripe down the leading edge, tinted by kind. Outside the
+        -- flow now, so its scale height measures the card and nothing
+        -- measures it back.
         local stripeColour = Theme.color[KINDS[kindKey]]
         local stripe = Util.new('Frame', {
             Size = UDim2.new(0, 2, 1, -(type_.padY * 2 - 2)),
-            Position = UDim2.new(0, -(type_.padX - 3), 0, type_.padY - 1),
+            Position = UDim2.new(0, 3, 0, type_.padY - 1),
             BackgroundColor3 = stripeColour,
             BorderSizePixel = 0,
             ZIndex = 403,
@@ -253,7 +274,7 @@ return function(Theme, Util, Primitives, Glyph)
             BackgroundTransparency = 1,
             LayoutOrder = 1,
             ZIndex = 402,
-            Parent = card.frame,
+            Parent = content,
         })
 
         Primitives.label({
@@ -286,7 +307,7 @@ return function(Theme, Util, Primitives, Glyph)
                 TextYAlignment = Enum.TextYAlignment.Top,
                 LayoutOrder = 2,
                 ZIndex = 402,
-                Parent = card.frame,
+                Parent = content,
             })
         end
 
@@ -301,7 +322,7 @@ return function(Theme, Util, Primitives, Glyph)
                 LayoutOrder = 3,
                 -- the countdown rule, 1px: a toast does not need a progress bar
                 ZIndex = 402,
-                Parent = card.frame,
+                Parent = content,
             })
             Util.corner(1, track)
             bar = Util.new('Frame', {
