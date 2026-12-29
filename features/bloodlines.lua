@@ -5017,8 +5017,8 @@ do
         -- trading the last of it for one more boss. The hold is set by the
         -- LIFE FORCE block further down the file and is nil until it runs,
         -- and nil means nothing is holding.
-        if rt.lifeHold then
-            rt.status.farm = rt.lifeHold
+        if State.BL_LifeHold then
+            rt.status.farm = State.BL_LifeHold
             return 1
         end
         local origin = root.Position
@@ -9218,7 +9218,8 @@ do
             .. '\nQuests this session: ' .. tostring(rt.status.started) .. ' started, ' .. tostring(rt.status.finished) .. ' finished'
             .. '\nFarm: ' .. tostring(rt.status.farm) .. '\nFruit: ' .. tostring(rt.status.fruit)
             .. '\nPlayers: ' .. tostring(rt.status.avoid)
-            .. (rt.status.life and ('\nLife: ' .. rt.status.life) or '')
+            .. (State.BL_LifeNote and ('\nLife: ' .. State.BL_LifeNote) or '')
+            .. (State.BL_StaffNote and ('\nStaff: ' .. State.BL_StaffNote) or '')
             .. '\nState: ' .. reason
         pcall(function() progressLabel:SetText(text) end)
     end)
@@ -9323,6 +9324,7 @@ local function findSmallServer()
 end
 
 ServerGrp:AddButton({ Text = 'Find Small Server', Func = function() task.spawn(findSmallServer) end })
+State.BloodlinesHop = findSmallServer
 ServerGrp:AddButton({ Text = 'Show Smallest Servers', Func = function()
     task.spawn(function()
         local servers, err = fetchServers(Options.BL_HopPages.Value)
@@ -9430,177 +9432,6 @@ do
             Library:Notify('Server is ' .. clock(age) .. ' old; hopping before it goes down', 8)
             task.spawn(findSmallServer)
         end
-    end)
-end
-
--- ================================================================
---  LIFE FORCE
--- ================================================================
---  rin: he is around 45 and does not want testing to take him under 25.
---
---  CONFIRMED, read from the client twice over. The decompile binds it as
---
---      local HUD = Loadout:WaitForChild("HUD")
---      local LifeForce = HUD:WaitForChild("LifeForce")
---      HUD:WaitForChild("LifeForce"):WaitForChild("Value").Value = Value.LifeForce
---
---  and its own HUD script reads script.Parent.Value.Value to fill
---  LifeForceAmountHolder.LifeForce.Text. The icon sweep of his running
---  client found the same path standing there:
---
---      PlayerGui.ClientGui.Mainframe.Loadout.HUD.LifeForce.LifeForceBack
---
---  with the numbered ImageButtons 10, 20, 30 beside it, which is how the
---  HUD draws the bar. So the number is the game's own, not an estimate.
---
---  The value object is read first and the text second. The text is what he
---  is actually looking at on screen, so it is worth having as a fallback,
---  but it is a string the HUD writes and can lag a frame behind the value.
---
---  nil is not zero here, and that matters more than usual. A life force
---  that cannot be read must never satisfy a floor check by reading as 0 and
---  never pass one by reading as 100. Unreadable means the guard holds.
---
---  UNKNOWN: nothing in the client says what spends life force or at what
---  rate. Exactly one item in the whole item table restores it --
---  Life Up Fruit, LifeForceAddition = 25. Chakra Fruit has no such field.
-do
-    local LifeGuardGrp = (Tabs.blSafety or Tab):AddLeftGroupbox('Life Force')
-
-    local LIFE_UP_FRUIT = 'Life Up Fruit'      -- the only item with LifeForceAddition
-    local LIFE_UP_ADDITION = 25                -- CONFIRMED from GameManager.Items
-
-    local function lifeForceHolder()
-        local gui = LocalPlayer and LocalPlayer:FindFirstChild('PlayerGui')
-        local client = gui and gui:FindFirstChild('ClientGui')
-        local mainframe = client and client:FindFirstChild('Mainframe')
-        local loadout = mainframe and mainframe:FindFirstChild('Loadout')
-        local hud = loadout and loadout:FindFirstChild('HUD')
-        return hud and hud:FindFirstChild('LifeForce') or nil
-    end
-
-    --- Life force, and where the number came from. nil when it cannot be read
-    --- at all, which the guard treats as a stop rather than as a pass.
-    local function lifeForce()
-        local holder = lifeForceHolder()
-        if not holder then return nil, 'no HUD' end
-
-        local value = holder:FindFirstChild('Value')
-        if value then
-            local number = tonumber(value.Value)
-            if type(number) == 'number' and number == number then return number, 'Value' end
-        end
-
-        local amount = holder:FindFirstChild('LifeForceAmountHolder')
-        local text = amount and amount:FindFirstChild('LifeForce')
-        if text then
-            local number = tonumber(text.Text)
-            if type(number) == 'number' and number == number then return number, 'Text' end
-        end
-
-        return nil, 'HUD found, no readable number'
-    end
-
-    local function reanimated()
-        local holder = lifeForceHolder()
-        local flag = holder and holder:FindFirstChild('Reanimated')
-        if not flag then return nil end
-        return flag.Value == true
-    end
-
-    --- How many Life Up Fruit are in the backpack right now, by name.
-    local function lifeUpFruitHeld()
-        local held = 0
-        local backpack = LocalPlayer and LocalPlayer:FindFirstChild('Backpack')
-        if backpack then
-            for _, item in ipairs(backpack:GetChildren()) do
-                if item.Name == LIFE_UP_FRUIT then held = held + 1 end
-            end
-        end
-        local char = LocalPlayer and LocalPlayer.Character
-        if char then
-            for _, item in ipairs(char:GetChildren()) do
-                if item:IsA('Tool') and item.Name == LIFE_UP_FRUIT then held = held + 1 end
-            end
-        end
-        return held
-    end
-
-    State.BloodlinesLifeForce = function()
-        local value, source = lifeForce()
-        return value, {
-            source = source,
-            floor = Options.BL_LifeFloor and Options.BL_LifeFloor.Value or nil,
-            guarding = Toggles.BL_LifeGuard and Toggles.BL_LifeGuard.Value or false,
-            reanimated = reanimated(),
-            fruitHeld = lifeUpFruitHeld(),
-            fruitName = LIFE_UP_FRUIT,
-            fruitAddition = LIFE_UP_ADDITION,
-            holding = rt.lifeHold,
-        }
-    end
-
-    LifeGuardGrp:AddToggle('BL_LifeGuard', { Text = 'Guard Life Force', Default = true,
-        Tooltip = 'Stops the farm once life force reaches the floor, or cannot be read' })
-    LifeGuardGrp:AddSlider('BL_LifeFloor', { Text = 'Stop At Life Force', Default = 25,
-        Min = 0, Max = 100, Rounding = 0,
-        Tooltip = 'rin\'s own floor. The game says nothing about what spends life force.' })
-    local lifeText = LifeGuardGrp:AddLabel('Life force: not read yet.', true)
-
-    LifeGuardGrp:AddButton({ Text = 'Read Life Force Now', Func = function()
-        local value, source = lifeForce()
-        if value == nil then
-            Library:Notify('Life force could not be read (' .. tostring(source) .. ')', 8)
-            return
-        end
-        Library:Notify(string.format('Life force %d, read off the HUD %s. %d %s held.',
-            value, tostring(source), lifeUpFruitHeld(), LIFE_UP_FRUIT), 8)
-    end })
-
-    local warnedAt = nil
-    connect(RunService.Heartbeat, function()
-        local now = os.clock()
-        if now - (rt.lifeWatchAt or 0) < 5 then return end
-        rt.lifeWatchAt = now
-
-        if not (Toggles.BL_LifeGuard and Toggles.BL_LifeGuard.Value) then
-            rt.lifeHold = nil
-            lifeText:SetText('Life force: guard off.')
-            rt.status.life = nil
-            return
-        end
-
-        local value, source = lifeForce()
-        local floor = Options.BL_LifeFloor.Value
-
-        if value == nil then
-            -- Unreadable holds. Guessing a number here is the one thing that
-            -- would cost him the life force the guard exists to protect.
-            rt.lifeHold = 'life force cannot be read (' .. tostring(source) .. '); holding'
-            lifeText:SetText('Life force: cannot be read (' .. tostring(source) .. '). Holding.')
-            rt.status.life = 'life force unreadable, holding'
-            return
-        end
-
-        local held = lifeUpFruitHeld()
-        lifeText:SetText(string.format('Life force %d, floor %d, %d %s held.',
-            value, floor, held, LIFE_UP_FRUIT))
-        rt.status.life = string.format('life force %d / floor %d', value, floor)
-
-        if value <= floor then
-            rt.lifeHold = string.format('life force %d is at the floor of %d; stopped', value, floor)
-            if warnedAt == nil or now - warnedAt > 60 then
-                warnedAt = now
-                local extra = held > 0
-                    and string.format(' You are holding %d %s, worth %d each.', held, LIFE_UP_FRUIT, LIFE_UP_ADDITION)
-                    or (' No ' .. LIFE_UP_FRUIT .. ' in the backpack.')
-                Library:Notify(string.format('Life force %d has reached your floor of %d. Farming stopped.%s',
-                    value, floor, extra), 12)
-            end
-            return
-        end
-
-        rt.lifeHold = nil
     end)
 end
 

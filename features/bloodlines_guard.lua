@@ -1,0 +1,632 @@
+-- ================================================================
+--  Yazu | features/bloodlines_guard.lua
+--  The two guards that stop a run rather than drive one: rin's life force
+--  floor, and the staff watch.
+--
+--  They live here and not in features/bloodlines.lua for a mechanical
+--  reason worth writing down, because it will come up again. That file is on
+--  Luau's ceiling of 200 locals at chunk scope. Adding these two blocks to it
+--  compiled until it did not, with
+--
+--      CompileError: Out of local registers when trying to allocate
+--      player: exceeded limit 200
+--
+--  and wrapping each block in a called closure did not save it either. A
+--  separate feature file is a function body of its own, with its own 200, and
+--  is the answer rather than a workaround.
+--
+--  What crosses the file boundary, all through State, because rt is private
+--  to bloodlines.lua:
+--      State.BL_LifeHold   a reason string while the farm is held, else nil
+--      State.BL_LifeNote   one line for the status panel
+--      State.BL_StaffNote  one line for the status panel
+--      State.BloodlinesHop the server picker bloodlines.lua already owns
+--
+--  combatTick in bloodlines.lua returns early on State.BL_LifeHold, so the
+--  hold stops swings whoever switched the farm on.
+-- ================================================================
+
+return function(State, Tabs, Services, Library)
+    local genv = (type(getgenv) == 'function' and getgenv()) or _G
+    local Toggles = genv.Toggles or Toggles
+    local Options = genv.Options or Options
+
+    local Players = Services.Players or game:GetService('Players')
+    local RunService = Services.RunService or game:GetService('RunService')
+    local LocalPlayer = Players.LocalPlayer
+
+    local Tab = Tabs.blSafety or Tabs.bloodlines or Tabs.main
+    if not Tab then return end
+    local Grp = Tab
+
+    -- Last-run stamps for the two Heartbeat passes. A table rather than two
+    -- locals because this file will grow more of them.
+    local watchAt = { life = 0, staff = 0 }
+
+    local connections = {}
+    local function connect(signal, fn)
+        local conn = signal:Connect(fn)
+        connections[#connections + 1] = conn
+        return conn
+    end
+
+    --- The hop bloodlines.lua owns. Doing nothing is the right failure here:
+    --- a staff watch that cannot hop must not invent its own teleport.
+    local function hop()
+        local picker = State.BloodlinesHop
+        if type(picker) == 'function' then return picker() end
+        Library:Notify('Cannot hop: bloodlines.lua did not publish a server picker', 8)
+    end
+
+    -- ================================================================
+    --  LIFE FORCE
+    -- ================================================================
+    --  rin: he is around 45 and does not want testing to take him under 25.
+    --
+    --  CONFIRMED, read from the client twice over. The decompile binds it as
+    --
+    --      local HUD = Loadout:WaitForChild("HUD")
+    --      local LifeForce = HUD:WaitForChild("LifeForce")
+    --      HUD:WaitForChild("LifeForce"):WaitForChild("Value").Value = Value.LifeForce
+    --
+    --  and its own HUD script reads script.Parent.Value.Value to fill
+    --  LifeForceAmountHolder.LifeForce.Text. The icon sweep of his running
+    --  client found the same path standing there:
+    --
+    --      PlayerGui.ClientGui.Mainframe.Loadout.HUD.LifeForce.LifeForceBack
+    --
+    --  with the numbered ImageButtons 10, 20, 30 beside it, which is how the
+    --  HUD draws the bar. So the number is the game's own, not an estimate.
+    --
+    --  The value object is read first and the text second. The text is what he
+    --  is actually looking at on screen, so it is worth having as a fallback,
+    --  but it is a string the HUD writes and can lag a frame behind the value.
+    --
+    --  nil is not zero here, and that matters more than usual. A life force
+    --  that cannot be read must never satisfy a floor check by reading as 0 and
+    --  never pass one by reading as 100. Unreadable means the guard holds.
+    --
+    --  UNKNOWN: nothing in the client says what spends life force or at what
+    --  rate. Exactly one item in the whole item table restores it --
+    --  Life Up Fruit, LifeForceAddition = 25. Chakra Fruit has no such field.
+    do
+        local LifeGuardGrp = Grp:AddLeftGroupbox('Life Force')
+
+        local LIFE_UP_FRUIT = 'Life Up Fruit'      -- the only item with LifeForceAddition
+        local LIFE_UP_ADDITION = 25                -- CONFIRMED from GameManager.Items
+
+        local function lifeForceHolder()
+            local gui = LocalPlayer and LocalPlayer:FindFirstChild('PlayerGui')
+            local client = gui and gui:FindFirstChild('ClientGui')
+            local mainframe = client and client:FindFirstChild('Mainframe')
+            local loadout = mainframe and mainframe:FindFirstChild('Loadout')
+            local hud = loadout and loadout:FindFirstChild('HUD')
+            return hud and hud:FindFirstChild('LifeForce') or nil
+        end
+
+        --- Life force, and where the number came from. nil when it cannot be read
+        --- at all, which the guard treats as a stop rather than as a pass.
+        local function lifeForce()
+            local holder = lifeForceHolder()
+            if not holder then return nil, 'no HUD' end
+
+            local value = holder:FindFirstChild('Value')
+            if value then
+                local number = tonumber(value.Value)
+                if type(number) == 'number' and number == number then return number, 'Value' end
+            end
+
+            local amount = holder:FindFirstChild('LifeForceAmountHolder')
+            local text = amount and amount:FindFirstChild('LifeForce')
+            if text then
+                local number = tonumber(text.Text)
+                if type(number) == 'number' and number == number then return number, 'Text' end
+            end
+
+            return nil, 'HUD found, no readable number'
+        end
+
+        local function reanimated()
+            local holder = lifeForceHolder()
+            local flag = holder and holder:FindFirstChild('Reanimated')
+            if not flag then return nil end
+            return flag.Value == true
+        end
+
+        --- How many Life Up Fruit are in the backpack right now, by name.
+        local function lifeUpFruitHeld()
+            local held = 0
+            local backpack = LocalPlayer and LocalPlayer:FindFirstChild('Backpack')
+            if backpack then
+                for _, item in ipairs(backpack:GetChildren()) do
+                    if item.Name == LIFE_UP_FRUIT then held = held + 1 end
+                end
+            end
+            local char = LocalPlayer and LocalPlayer.Character
+            if char then
+                for _, item in ipairs(char:GetChildren()) do
+                    if item:IsA('Tool') and item.Name == LIFE_UP_FRUIT then held = held + 1 end
+                end
+            end
+            return held
+        end
+
+        State.BloodlinesLifeForce = function()
+            local value, source = lifeForce()
+            return value, {
+                source = source,
+                floor = Options.BL_LifeFloor and Options.BL_LifeFloor.Value or nil,
+                guarding = Toggles.BL_LifeGuard and Toggles.BL_LifeGuard.Value or false,
+                reanimated = reanimated(),
+                fruitHeld = lifeUpFruitHeld(),
+                fruitName = LIFE_UP_FRUIT,
+                fruitAddition = LIFE_UP_ADDITION,
+                holding = State.BL_LifeHold,
+            }
+        end
+
+        LifeGuardGrp:AddToggle('BL_LifeGuard', { Text = 'Guard Life Force', Default = true,
+            Tooltip = 'Stops the farm once life force reaches the floor, or cannot be read' })
+        LifeGuardGrp:AddSlider('BL_LifeFloor', { Text = 'Stop At Life Force', Default = 25,
+            Min = 0, Max = 100, Rounding = 0,
+            Tooltip = 'rin\'s own floor. The game says nothing about what spends life force.' })
+        local lifeText = LifeGuardGrp:AddLabel('Life force: not read yet.', true)
+
+        LifeGuardGrp:AddButton({ Text = 'Read Life Force Now', Func = function()
+            local value, source = lifeForce()
+            if value == nil then
+                Library:Notify('Life force could not be read (' .. tostring(source) .. ')', 8)
+                return
+            end
+            Library:Notify(string.format('Life force %d, read off the HUD %s. %d %s held.',
+                value, tostring(source), lifeUpFruitHeld(), LIFE_UP_FRUIT), 8)
+        end })
+
+        local warnedAt = nil
+        connect(RunService.Heartbeat, function()
+            local now = os.clock()
+            if now - (watchAt.life or 0) < 5 then return end
+            watchAt.life = now
+
+            if not (Toggles.BL_LifeGuard and Toggles.BL_LifeGuard.Value) then
+                State.BL_LifeHold = nil
+                lifeText:SetText('Life force: guard off.')
+                State.BL_LifeNote = nil
+                return
+            end
+
+            local value, source = lifeForce()
+            local floor = Options.BL_LifeFloor.Value
+
+            if value == nil then
+                -- Unreadable holds. Guessing a number here is the one thing that
+                -- would cost him the life force the guard exists to protect.
+                State.BL_LifeHold = 'life force cannot be read (' .. tostring(source) .. '); holding'
+                lifeText:SetText('Life force: cannot be read (' .. tostring(source) .. '). Holding.')
+                State.BL_LifeNote = 'life force unreadable, holding'
+                return
+            end
+
+            local held = lifeUpFruitHeld()
+            lifeText:SetText(string.format('Life force %d, floor %d, %d %s held.',
+                value, floor, held, LIFE_UP_FRUIT))
+            State.BL_LifeNote = string.format('life force %d / floor %d', value, floor)
+
+            if value <= floor then
+                State.BL_LifeHold = string.format('life force %d is at the floor of %d; stopped', value, floor)
+                if warnedAt == nil or now - warnedAt > 60 then
+                    warnedAt = now
+                    local extra = held > 0
+                        and string.format(' You are holding %d %s, worth %d each.', held, LIFE_UP_FRUIT, LIFE_UP_ADDITION)
+                        or (' No ' .. LIFE_UP_FRUIT .. ' in the backpack.')
+                    Library:Notify(string.format('Life force %d has reached your floor of %d. Farming stopped.%s',
+                        value, floor, extra), 12)
+                end
+                return
+            end
+
+            State.BL_LifeHold = nil
+        end)
+    end
+
+    -- ================================================================
+    --  STAFF WATCH
+    -- ================================================================
+    --  rin asked whether the hub kicks him when a staff member joins, and
+    --  whether the safety is up to date. The honest answer before this was no,
+    --  on every count, and it is worth writing down how it looked like a yes.
+    --
+    --  features/bloodlines_data.lua publishes D.StaffIds, 119 user ids with
+    --  names beside them, out of the Zero Hub workspace dump of 2026-12-28,
+    --  and defines D.isStaff(userId) over it. Nothing called D.isStaff.
+    --  Nothing watched Players.PlayerAdded. Nothing left, hopped or warned.
+    --  The ESP's own tag row has a chip labelled STAFF whose reader is
+    --  literally function() return false end, so the only visible sign of the
+    --  feature was a tag that could never light. The comment over D.StaffIds
+    --  claimed "the runtime also checks group rank"; it did not, and IsInGroup
+    --  appears once in this whole hub, in the aimbot's generic whitelist.
+    --
+    --  Worse: tests/check_sense.py allow-listed StaffIds with the reason
+    --  "read through D.isStaff, not by name", true of the name and false of
+    --  the fact, because D.isStaff had no callers either. The check that
+    --  exists to catch this fault was the thing hiding it.
+    --
+    --  WHAT ZERO HUB ACTUALLY DOES, and what it does not.
+    --
+    --  rin said theirs checks ranks and friends, so theirs was read rather
+    --  than guessed at. What his dump holds is Zero Hub's saved config, not
+    --  its source, so this is their option surface and not their code. From
+    --  configs/Auto.json, verbatim:
+    --
+    --      "BlStaffTreat": { "Staff Friends": true, "Server Followers": true }
+    --      "BlStaffWhitelist": ""
+    --      "BlKnownStaff": ""
+    --      "BlNotifyPick": { "Staff Join": true, ... }
+    --      "BlEspTagShow": { "Staff": true, "Village / rank": true, ... }
+    --
+    --  So two signals beyond an id list are CONFIRMED to exist in theirs:
+    --  friends of known staff, and server followers. Plus two inputs, one for
+    --  staff rin knows about himself and one to exempt people.
+    --
+    --  One correction, because it changes what gets built. Nothing in the
+    --  dump shows a Roblox group rank check. Their ESP tag "Village / rank"
+    --  is the in-game village rank -- the game's own rank table keys rewards
+    --  by Anbu, Akatsuki, Kage and Akatsuki Leader -- which is a Bloodlines
+    --  rank, not a Roblox group one. Their group id and rank threshold are
+    --  not in the dump either, and neither is their id list. So the rank
+    --  check here is built and left UNKNOWN at the group id, as an input
+    --  defaulting to 0, meaning unset rather than group zero.
+    --
+    --  Reproduced from theirs: id list, known-staff input, whitelist, staff
+    --  friends, server followers. Not reproduced: whatever their id list
+    --  holds beyond the 119 in the dump, and their group id, because neither
+    --  is in anything rin has given.
+    do
+        local StaffGrp = Grp:AddLeftGroupbox('Staff Watch')
+
+        -- Explicitly listed rather than "every toggle", because the config,
+        -- webhook and UI toggles are toggles too, and flipping those would
+        -- lose his settings on the way out the door. These are the ones that
+        -- move the character, hit something or send a remote.
+        local PANIC_TOGGLES = {
+            'BL_AutoFarm', 'BL_AutoAttack', 'BL_AutoTarget', 'BL_AutoHarvest',
+            'BL_AutoLoot', 'BL_AutoFruits', 'BL_AutoGrip', 'BL_AutoQuest',
+            'BL_AutoProgress', 'BL_AutoParry', 'BL_AutoChakraRest', 'BL_FruitRoam',
+            'BL_GripNpcs', 'BL_GripPlayers', 'BL_GripAnyNpc', 'BL_Fly', 'BL_Speed',
+            'BL_Noclip', 'BL_FarmNoclip', 'BL_MultiJump', 'BL_NoFall', 'BL_Platform',
+            'BL_SilentAim', 'BL_IdleHigh', 'BL_SmoothFollow', 'BL_NoCooldowns',
+            'BL_FireDash', 'BL_AvoidPlayers',
+        }
+
+        local function panic()
+            local off = 0
+            for _, key in ipairs(PANIC_TOGGLES) do
+                local toggle = Toggles[key]
+                if toggle and toggle.Value then
+                    pcall(function() toggle:SetValue(false) end)
+                    off = off + 1
+                end
+            end
+            return off
+        end
+
+        --- The staff id list as a set, so a friend list can be intersected
+        --- with it in one pass instead of 119 IsFriendsWith calls per player.
+        local staffSet, staffSetFrom = nil, nil
+        local function staffIds()
+            local data = State.BloodlinesData
+            local list = data and data.StaffIds
+            if type(list) ~= 'table' then return nil end
+            if staffSet and staffSetFrom == list then return staffSet end
+            local set = {}
+            for id, name in pairs(list) do
+                local number = tonumber(id)
+                if number then set[number] = name end
+            end
+            staffSet, staffSetFrom = set, list
+            return set
+        end
+
+        --- Split one of rin's own text inputs into a set of ids and a set of
+        --- lowercased names. He may type either, and typing a name is the
+        --- normal case because that is what he sees on screen.
+        local function parseList(text)
+            local ids, names = {}, {}
+            for piece in string.gmatch(tostring(text or ''), '[^,%s]+') do
+                local number = tonumber(piece)
+                if number then ids[number] = true else names[string.lower(piece)] = true end
+            end
+            return ids, names
+        end
+
+        local function whitelisted(player)
+            local ids, names = parseList(Options.BL_StaffWhitelist and Options.BL_StaffWhitelist.Value)
+            if ids[player.UserId] then return true end
+            if names[string.lower(player.Name)] then return true end
+            if player.DisplayName and names[string.lower(player.DisplayName)] then return true end
+            return false
+        end
+
+        -- A friend lookup is a web call. Caching it per user id is not an
+        -- optimisation here, it is the difference between the watch working
+        -- and the watch being throttled into silence in a full server.
+        local friendCache = {}
+
+        --- Which listed staff this player is friends with, or nil when the
+        --- lookup could not be made. nil is not "no friends": a throttled or
+        --- blocked lookup must not read as a clean result.
+        local function staffFriendsOf(player)
+            local cached = friendCache[player.UserId]
+            if cached ~= nil then
+                if cached == false then return nil end
+                return cached
+            end
+
+            local set = staffIds()
+            if not set then return nil end
+
+            local ok, pages = pcall(function() return Players:GetFriendsAsync(player.UserId) end)
+            if not ok or pages == nil then
+                friendCache[player.UserId] = false
+                return nil
+            end
+
+            local hits = {}
+            local scanned, guard = 0, 0
+            local fine = pcall(function()
+                while true do
+                    for _, friend in ipairs(pages:GetCurrentPage()) do
+                        scanned = scanned + 1
+                        local id = tonumber(friend.Id)
+                        if id and set[id] then
+                            hits[#hits + 1] = set[id] or tostring(id)
+                        end
+                    end
+                    -- Bounded, because a friend list has no documented
+                    -- ceiling and a runaway page walk here would hang the
+                    -- Heartbeat pass that called it.
+                    guard = guard + 1
+                    if pages.IsFinished or guard >= 20 then break end
+                    pages:AdvanceToNextPageAsync()
+                end
+            end)
+            if not fine and #hits == 0 then
+                friendCache[player.UserId] = false
+                return nil
+            end
+            friendCache[player.UserId] = hits
+            return hits
+        end
+
+        --- FollowUserId is the user this player followed into the game, or 0.
+        --- Zero Hub's "Server Followers" is this: somebody who did not find
+        --- the server, they found you.
+        local function followedMe(player)
+            local ok, id = pcall(function() return player.FollowUserId end)
+            if not ok then return false end
+            local number = tonumber(id) or 0
+            return number ~= 0 and number == LocalPlayer.UserId
+        end
+
+        local function treating(which)
+            local pick = Options.BL_StaffTreat and Options.BL_StaffTreat.Value
+            if type(pick) ~= 'table' then return false end
+            return pick[which] == true
+        end
+
+        --- Whether a player counts as staff, and the reason it fired on.
+        --- Reasons are returned so a notify can say which signal it was,
+        --- because "staff detected" with no reason is unauditable.
+        local function staffReason(player)
+            if player == nil or player == LocalPlayer then return false end
+            if whitelisted(player) then return false end
+
+            local set = staffIds()
+            if set and set[player.UserId] then
+                local name = set[player.UserId]
+                return true, 'in the staff id list'
+                    .. (type(name) == 'string' and (' as ' .. name) or '')
+            end
+
+            local ids, names = parseList(Options.BL_KnownStaff and Options.BL_KnownStaff.Value)
+            if ids[player.UserId] or names[string.lower(player.Name)] then
+                return true, 'on your own known-staff list'
+            end
+
+            -- The group check is the half that does not go stale, and it only
+            -- runs once rin supplies a group id. 0 means unset, not group 0.
+            local groupId = tonumber(Options.BL_StaffGroupId and Options.BL_StaffGroupId.Value) or 0
+            if groupId > 0 then
+                local ok, rank = pcall(function() return player:GetRankInGroup(groupId) end)
+                if ok and type(rank) == 'number' and rank >= Options.BL_StaffMinRank.Value then
+                    return true, string.format('rank %d in group %d', rank, groupId)
+                end
+            end
+
+            if treating('Server Followers') and followedMe(player) then
+                return true, 'followed you into this server'
+            end
+
+            if treating('Staff Friends') then
+                local friends = staffFriendsOf(player)
+                if friends and #friends > 0 then
+                    local shown = {}
+                    for index = 1, math.min(#friends, 3) do shown[index] = friends[index] end
+                    return true, 'friends with listed staff (' .. table.concat(shown, ', ')
+                        .. (#friends > 3 and (' and %d more'):format(#friends - 3) or '') .. ')'
+                end
+            end
+
+            return false
+        end
+
+        State.BloodlinesStaffScan = function()
+            local rows = {}
+            for _, player in ipairs(Players:GetPlayers()) do
+                local hit, why = staffReason(player)
+                if hit then
+                    rows[#rows + 1] = { name = player.Name, userId = player.UserId, why = why }
+                end
+            end
+            local set = staffIds()
+            local listed = 0
+            if set then for _ in pairs(set) do listed = listed + 1 end end
+            local lookupsFailed = 0
+            for _, value in pairs(friendCache) do
+                if value == false then lookupsFailed = lookupsFailed + 1 end
+            end
+            local data = State.BloodlinesData
+            return rows, {
+                players = #Players:GetPlayers(),
+                listed = listed,
+                source = data and data.SOURCE or nil,
+                groupId = tonumber(Options.BL_StaffGroupId and Options.BL_StaffGroupId.Value) or 0,
+                watching = Toggles.BL_StaffWatch and Toggles.BL_StaffWatch.Value or false,
+                action = Options.BL_StaffAction and Options.BL_StaffAction.Value or nil,
+                friendsOn = treating('Staff Friends'),
+                followersOn = treating('Server Followers'),
+                friendLookupsFailed = lookupsFailed,
+                panicList = #PANIC_TOGGLES,
+            }
+        end
+
+        StaffGrp:AddToggle('BL_StaffWatch', { Text = 'Watch For Staff', Default = true,
+            Tooltip = 'Checks everyone here and everyone who joins' })
+        StaffGrp:AddDropdown('BL_StaffTreat', { Text = 'Also Treat As Staff', Multi = true,
+            Values = { 'Staff Friends', 'Server Followers' },
+            Default = { ['Staff Friends'] = true, ['Server Followers'] = true },
+            Tooltip = 'Both signals Zero Hub\'s own config carries beside its id list' })
+        StaffGrp:AddDropdown('BL_StaffAction', { Text = 'On Staff', Default = 'Leave the game',
+            Values = { 'Leave the game', 'Hop to another server', 'Warn only' },
+            Tooltip = 'Everything that moves you is switched off first, whichever you pick' })
+        StaffGrp:AddInput('BL_KnownStaff', { Text = 'Known Staff', Default = '',
+            Placeholder = 'Names or ids, comma separated',
+            Tooltip = 'Anyone you know of that the dumped list is too old to hold' })
+        StaffGrp:AddInput('BL_StaffWhitelist', { Text = 'Never Staff', Default = '',
+            Placeholder = 'Names or ids, comma separated',
+            Tooltip = 'Checked first, so a false positive can be silenced without the watch off' })
+        StaffGrp:AddInput('BL_StaffGroupId', { Text = 'Staff Group ID', Default = '0', Numeric = true,
+            Placeholder = 'Unknown, 0 is off',
+            Tooltip = 'No dump names the group, so the rank check waits for you' })
+        StaffGrp:AddSlider('BL_StaffMinRank', { Text = 'Staff Rank At Least', Default = 1,
+            Min = 1, Max = 255, Rounding = 0,
+            Tooltip = 'Only used once a group id is set above' })
+        local staffLabel = StaffGrp:AddLabel('Staff watch: not run yet.', true)
+
+        local acted = false
+
+        local function act(player, why)
+            local off = panic()
+            local action = Options.BL_StaffAction.Value
+            local line = string.format('%s (%d) is %s.', player.Name, player.UserId, tostring(why))
+            State.BL_StaffNote = line
+
+            if action == 'Warn only' then
+                Library:Notify(line .. ' ' .. off .. ' feature(s) switched off. Not leaving: set to warn only.', 15)
+                return
+            end
+
+            -- Once is enough. Two staff arriving together must not fire two
+            -- teleports, and a kick already asked for needs no second ask.
+            if acted then return end
+            acted = true
+
+            if action == 'Hop to another server' then
+                Library:Notify(line .. ' ' .. off .. ' feature(s) off, hopping.', 10)
+                task.spawn(hop)
+                return
+            end
+
+            Library:Notify(line .. ' ' .. off .. ' feature(s) off, leaving.', 10)
+            task.delay(0.5, function()
+                pcall(function()
+                    LocalPlayer:Kick('Yazu: ' .. line .. ' Left on the staff watch.')
+                end)
+            end)
+        end
+
+        local function consider(player)
+            if not (Toggles.BL_StaffWatch and Toggles.BL_StaffWatch.Value) then return end
+            local hit, why = staffReason(player)
+            if hit then act(player, why) end
+        end
+
+        local function describe()
+            local rows, info = State.BloodlinesStaffScan()
+            if #rows == 0 then
+                staffLabel:SetText(string.format(
+                    'Staff watch: %d player(s), none flagged. %d ids from %s.%s',
+                    info.players, info.listed, tostring(info.source),
+                    info.friendLookupsFailed > 0
+                        and (' ' .. info.friendLookupsFailed .. ' friend lookup(s) failed.') or ''))
+                return rows
+            end
+            local names = {}
+            for _, row in ipairs(rows) do names[#names + 1] = row.name .. ' (' .. row.why .. ')' end
+            staffLabel:SetText('Staff here: ' .. table.concat(names, ', '))
+            return rows
+        end
+
+        StaffGrp:AddButton({ Text = 'Check Who Is Here Now', Func = function()
+            local rows, info = State.BloodlinesStaffScan()
+            describe()
+            if #rows > 0 then
+                Library:Notify('Flagged in this server: ' .. tostring(#rows), 10)
+                return
+            end
+            Library:Notify(string.format(
+                'Nobody flagged among %d player(s). %d ids from %s. Friends %s, followers %s, group %s.%s',
+                info.players, info.listed, tostring(info.source),
+                info.friendsOn and 'on' or 'off', info.followersOn and 'on' or 'off',
+                info.groupId > 0 and tostring(info.groupId) or 'unset',
+                info.friendLookupsFailed > 0
+                    and (' ' .. info.friendLookupsFailed .. ' friend lookup(s) failed.') or ''), 14)
+        end })
+
+        -- Both halves, because a staff member already standing there when the
+        -- hub loaded never fires PlayerAdded, and that is the case a
+        -- join-only watch misses every single time.
+        connect(Players.PlayerAdded, function(player)
+            -- The friend lookup yields, so this runs off the signal rather
+            -- than in it.
+            task.spawn(function()
+                task.wait(0.5)
+                consider(player)
+            end)
+        end)
+        for _, player in ipairs(Players:GetPlayers()) do
+            task.spawn(function() consider(player) end)
+        end
+
+        connect(Players.PlayerRemoving, function(player)
+            friendCache[player.UserId] = nil
+        end)
+
+        connect(RunService.Heartbeat, function()
+            local now = os.clock()
+            if now - (watchAt.staff or 0) < 10 then return end
+            watchAt.staff = now
+            if not (Toggles.BL_StaffWatch and Toggles.BL_StaffWatch.Value) then
+                staffLabel:SetText('Staff watch: off.')
+                State.BL_StaffNote = nil
+                return
+            end
+            -- The sweep runs because a friend lookup can fail on the join and
+            -- succeed later, and because PlayerAdded is not guaranteed to have
+            -- fired for somebody mid-join when the hub started.
+            task.spawn(function()
+                for _, row in ipairs(describe()) do
+                    local player = Players:FindFirstChild(row.name)
+                    if player then consider(player) end
+                end
+            end)
+        end)
+    end
+
+
+    return function()
+        for _, conn in ipairs(connections) do pcall(function() conn:Disconnect() end) end
+        connections = {}
+        State.BL_LifeHold = nil
+    end
+end
