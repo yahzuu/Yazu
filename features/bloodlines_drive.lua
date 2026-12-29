@@ -21,7 +21,7 @@ local Toggles = getgenv().Toggles
 local Players = Services and Services.Players or game:GetService('Players')
 local LocalPlayer = Players.LocalPlayer
 
-local DRIVE_BUILD = 'd13'
+local DRIVE_BUILD = 'd14'
 local TRIGGER = 'Yazu/run_feature_check.txt'
 local REPORT = 'Yazu/feature_check.txt'
 local SETTLE = 60
@@ -141,6 +141,60 @@ end
 --- server. A nil is the interesting answer: it means the sum the dodge now
 --- leans on cannot be evaluated on this build, and the children of the
 --- Settings folder say why.
+--  rin asked for the drop scanner and for the census he can read, so both get
+--  reported every run. The scanner's figures are the interesting part: a
+--  "Nearby" remote whose radius nothing in the client states is answered by
+--  measuring it, and the furthest find is that measurement.
+local function checkDrops()
+    say('')
+    say('== Drop scanner ==')
+    local scan = State.BloodlinesDropScan
+    if type(scan) ~= 'function' then
+        say('  FAULT: the hub publishes no drop scan on this build')
+    else
+        local ok, wantedRows, found, info = pcall(scan)
+        if not ok then
+            say('  the scan threw: ' .. tostring(wantedRows))
+        else
+            info = info or {}
+            say('  fruits call: ' .. tostring(info.fruitCall)
+                .. ', trinkets call: ' .. tostring(info.trinketCall))
+            say('  instances swept: ' .. tostring(info.scanned))
+            say('  reachable: ' .. tostring(found and #found or 0)
+                .. ', wanted: ' .. tostring(wantedRows and #wantedRows or 0))
+            say('  furthest find so far: ' .. string.format('%.0f', tonumber(info.furthest) or 0)
+                .. ' studs' .. (info.furthestName and (' (' .. tostring(info.furthestName) .. ')') or ''))
+            say('  taken ' .. tostring(info.taken) .. ', already gone ' .. tostring(info.vanished)
+                .. ', not really there ' .. tostring(info.ghosts))
+            for index = 1, math.min(wantedRows and #wantedRows or 0, 8) do
+                local row = wantedRows[index]
+                say(string.format('    %s  %s  [%s]', tostring(row.name),
+                    row.dist and string.format('%.0f studs', row.dist) or 'distance unknown',
+                    tostring(row.via)))
+            end
+        end
+    end
+
+    say('')
+    say('== Boss census card ==')
+    local redraw = State.BloodlinesCensusRedraw
+    if type(redraw) ~= 'function' then
+        say('  FAULT: the census card is not published on this build')
+        return
+    end
+    local ok, err = pcall(redraw)
+    say('  redrew from the watch: ' .. tostring(ok) .. (ok and '' or (' -- ' .. tostring(err))))
+    local watch = State.BloodlinesBossWatch
+    if type(watch) == 'function' then
+        local fine, rows = pcall(watch)
+        if fine and type(rows) == 'table' then
+            local standing = 0
+            for _, row in ipairs(rows) do if row.present then standing = standing + 1 end end
+            say('  ' .. #rows .. ' boss(es) in the census, ' .. standing .. ' standing')
+        end
+    end
+end
+
 --  rin was relying on a staff kick that did not exist. Now that it does, it
 --  gets reported every run rather than assumed, because the thing that made
 --  it look like it worked was nobody ever asking it a question.
@@ -731,6 +785,7 @@ local function runChecks()
     checkServerAge()
     checkGameIcons()
     checkStaffWatch()
+    checkDrops()
     local mayFarm = checkLifeForce()
 
     runSerial = runSerial + 1
@@ -767,8 +822,27 @@ task.spawn(function()
     while true do
         task.wait(5)
         if type(readfile) == 'function' and os.clock() - born >= SETTLE then
-            local there = pcall(readfile, TRIGGER)
+            local there, body = pcall(readfile, TRIGGER)
             if there then
+                -- Seven hub instances were alive in rin's VM on 2026-12-29 and
+                -- an older one answered a trigger meant for the current build,
+                -- which came back stamped d7 while d13 was being tested. A
+                -- stale answer that looks like a fresh one is worse than no
+                -- answer, so a trigger may name the build it wants:
+                --
+                --     check 1798552623 want=d13
+                --
+                -- and an instance that is not that build leaves the file alone
+                -- for the one that is. A trigger with no want= is answered by
+                -- whoever finds it, which is the old behaviour.
+                local want = type(body) == 'string'
+                    and string.match(body, 'want%s*=%s*([%w_%.%-]+)') or nil
+                if want and want ~= DRIVE_BUILD then
+                    -- Not deleted. The build it was addressed to still has to
+                    -- find it, and a stale instance eating the file is the
+                    -- whole fault this guards against.
+                    continue
+                end
                 pcall(delfile, TRIGGER)
                 local waited = 0
                 while not loadedIn() and waited < 180 do
