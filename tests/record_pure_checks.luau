@@ -127,6 +127,79 @@ do
 end
 
 print('')
+print('record: the geometry of a fight')
+
+do
+    -- Standing on the ground, ten studs in front of a boss that is facing me.
+    local g = Pure.engagement({ x = 10, y = 0, z = 0 }, { x = 0, y = 0, z = 0 }, { x = 1, y = 0, z = 0 })
+    check('flat distance is the horizontal one', g.flat == 10, g.flat)
+    check('no height difference on the ground', g.dy == 0, g.dy)
+    check('3D distance matches when flat', g.d == 10, g.d)
+    check('turned straight at me reads 1', g.facing == 1, g.facing)
+end
+
+do
+    -- The same, with the boss turned the other way.
+    local g = Pure.engagement({ x = 10, y = 0, z = 0 }, { x = 0, y = 0, z = 0 }, { x = -1, y = 0, z = 0 })
+    check('turned away reads -1', g.facing == -1, g.facing)
+end
+
+do
+    local g = Pure.engagement({ x = 0, y = 0, z = 10 }, { x = 0, y = 0, z = 0 }, { x = 1, y = 0, z = 0 })
+    check('side on reads about zero', math.abs(g.facing) < 0.001, g.facing)
+end
+
+do
+    -- What the auto farm actually does: hovering 40 studs above, 3 studs out.
+    local g = Pure.engagement({ x = 3, y = 40, z = 0 }, { x = 0, y = 0, z = 0 }, { x = 1, y = 0, z = 0 })
+    check('hovering is 3 studs of reach', g.flat == 3, g.flat)
+    check('and 40 studs of height', g.dy == 40, g.dy)
+    check('while the true distance is much larger', g.d == 40.1, g.d)
+    check('a melee swing that cannot reach is still aimed at me', g.facing == 1, g.facing)
+end
+
+do
+    local g = Pure.engagement({ x = 0, y = -20, z = 0 }, { x = 0, y = 0, z = 0 }, nil)
+    check('being below reads negative', g.dy == -20, g.dy)
+    check('no look vector means no facing', g.facing == nil)
+end
+
+do
+    local g = Pure.engagement({ x = 0, y = 5, z = 0 }, { x = 0, y = 0, z = 0 }, { x = 1, y = 0, z = 0 })
+    check('standing on its head has no facing to read', g.facing == nil, tostring(g.facing))
+    check('but the height still reads', g.dy == 5)
+end
+
+do
+    local g = Pure.engagement({ x = 3, y = 4, z = 0 }, { x = 0, y = 0, z = 0 }, { x = 0, y = 1, z = 0 })
+    check('a look vector straight up gives no facing', g.facing == nil, tostring(g.facing))
+    check('a 3-4-5 triangle comes out at 5', g.d == 5, g.d)
+end
+
+do
+    check('nan in my position is refused',
+        Pure.engagement({ x = 0 / 0, y = 0, z = 0 }, { x = 0, y = 0, z = 0 }, nil) == nil)
+    check('nan in theirs is refused',
+        Pure.engagement({ x = 0, y = 0, z = 0 }, { x = 0, y = 0 / 0, z = 0 }, nil) == nil)
+    check('inf is refused',
+        Pure.engagement({ x = math.huge, y = 0, z = 0 }, { x = 0, y = 0, z = 0 }, nil) == nil)
+    check('a missing position is refused', Pure.engagement(nil, { x = 0, y = 0, z = 0 }, nil) == nil)
+    check('a missing field is refused',
+        Pure.engagement({ x = 0, z = 0 }, { x = 0, y = 0, z = 0 }, nil) == nil)
+    check('a nan look vector does not poison the rest', (function()
+        local g = Pure.engagement({ x = 10, y = 0, z = 0 }, { x = 0, y = 0, z = 0 }, { x = 0 / 0, y = 0, z = 1 })
+        return g ~= nil and g.flat == 10 and g.facing == nil
+    end)())
+end
+
+do
+    -- 410 studs out: still a valid reading, the caller is what bounds it.
+    local g = Pure.engagement({ x = 410, y = 0, z = 0 }, { x = 0, y = 0, z = 0 }, { x = 1, y = 0, z = 0 })
+    check('a long range still reads', g.flat == 410)
+    check('facing is clamped into range', g.facing <= 1 and g.facing >= -1)
+end
+
+print('')
 print('record: signatures and throttling')
 
 do
