@@ -21,7 +21,7 @@ local Toggles = getgenv().Toggles
 local Players = Services and Services.Players or game:GetService('Players')
 local LocalPlayer = Players.LocalPlayer
 
-local DRIVE_BUILD = 'd4'
+local DRIVE_BUILD = 'd5'
 local TRIGGER = 'Yazu/run_feature_check.txt'
 local REPORT = 'Yazu/feature_check.txt'
 local SETTLE = 60
@@ -121,6 +121,42 @@ end
 -- ================================================================
 --  THE CHECKS
 -- ================================================================
+
+--- Read the game's own substitution cooldown back. This needs no boss and no
+--- second player, so it is the one new check that can be answered on a quiet
+--- server. A nil is the interesting answer: it means the sum the dodge now
+--- leans on cannot be evaluated on this build, and the children of the
+--- Settings folder say why.
+local function checkSubstitution()
+    say('')
+    say('== Substitution cooldown')
+    local read = State.BloodlinesSubCooldown
+    if type(read) ~= 'function' then
+        say('  could not run: bloodlines_dodge.lua did not publish the readout')
+        return
+    end
+    local left, info = read()
+    info = info or {}
+    say('  Settings folder found: ' .. tostring(info.folder))
+    say('  SubCost ' .. tostring(info.cost) .. ', SubCooldown ' .. tostring(info.cooldown)
+        .. ' (both from GameManager.Settings in the dump)')
+    if left == nil then
+        say('  seconds left: NOT REPORTED -- the sum cannot be evaluated here')
+        say('  this is the failure that matters: the dodge would never trust the game')
+    elseif left <= 0 then
+        say('  seconds left: 0, substitution is ready')
+    else
+        say(string.format('  seconds left: %.2f', left))
+    end
+    local children = info.children or {}
+    say('  Settings children (' .. #children .. '): '
+        .. (#children > 0 and table.concat(children, ', ') or 'none'))
+    local found = false
+    for _, name in ipairs(children) do
+        if name == 'SubCooldown' then found = true end
+    end
+    say('  SubCooldown value present: ' .. tostring(found))
+end
 
 --- Sit at a chakra point: travel, unlock, sit, and read the Humanoid
 --- back to see whether the server actually seated the character.
@@ -423,6 +459,10 @@ local function runChecks()
     say('State table: ' .. tostring(State))
     say('Bloodlines keys on it: ' .. #keys)
     say('  ' .. (#keys > 0 and table.concat(keys, ', ') or 'none'))
+
+    -- Before the gates open: it reads values and moves nothing, so there is
+    -- no reason to run it inside a window where a farm is switched on.
+    checkSubstitution()
 
     runSerial = runSerial + 1
     local restore = openGates()

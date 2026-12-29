@@ -526,6 +526,26 @@ return function(State, Tabs, Services, Library)
         return left ~= nil and left <= 0
     end
 
+    -- Published so the feature check can read the number from outside. A nil
+    -- has to be diagnosable, so the children of the Settings folder go with
+    -- it: "not reported" could mean no folder, or a folder without the value.
+    State.BloodlinesSubCooldown = function()
+        local folder = ownSettings()
+        local names = {}
+        if folder then
+            for _, child in ipairs(folder:GetChildren()) do
+                names[#names + 1] = child.Name
+            end
+            table.sort(names)
+        end
+        return subRemaining(), {
+            folder = folder ~= nil,
+            cost = SUB_COST,
+            cooldown = SUB_COOLDOWN,
+            children = names,
+        }
+    end
+
     local function react(animationId, entry, model, combat, track)
         if busy or not Travel then return false end
 
