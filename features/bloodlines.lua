@@ -4238,10 +4238,48 @@ local function dropWebhookUrl()
 end
 
 -- item name -> total held, summed across Inventory and Loadout
+-- rt.inventorySource records which door the last snapshot came through. It
+-- lives on rt rather than in a local of its own because this chunk sits on
+-- Luau's 200-register ceiling: two more file-level names here cost a
+-- CompileError, which is how this edit announced itself the first time.
 local function inventorySnapshot()
+    --- The inventory off the Loadout GUI, the way the bank reads it. The hub
+    --- had two readers of the same thing and only one worked: the bank got
+    --- eight items off his client while _G.v.Inventory gave none, which is
+    --- why four verified harvests counted as zero. Quantity here is the
+    --- number of slots carrying that name, NOT the stack size -- that figure
+    --- lives in a label this has not been shown. Enough for a tally whose job
+    --- is to notice a gain, and marked rather than dressed up.
+    local function fromGui()
+        local client = LocalPlayer:FindFirstChild('PlayerGui')
+        client = client and client:FindFirstChild('ClientGui')
+        local mainframe = client and client:FindFirstChild('Mainframe')
+        local loadout = mainframe and mainframe:FindFirstChild('Loadout')
+        if not loadout then return nil end
+        local found, seen = {}, 0
+        for _, child in ipairs(loadout:GetChildren()) do
+            if string.find(child.Name, 'Slot', 1, true) then
+                local label = child:FindFirstChild('SlotText')
+                if label and type(label.Text) == 'string' and label.Text ~= '' then
+                    found[label.Text] = (found[label.Text] or 0) + 1
+                    seen = seen + 1
+                end
+            end
+        end
+        if seen == 0 then return nil end
+        return found
+    end
     local v = clientState()
     local snap = {}
-    if type(v) ~= 'table' then return snap end
+    if type(v) ~= 'table' then
+        local gui = fromGui()
+        if gui then
+            rt.inventorySource = 'the Loadout GUI (slot counts, not stack sizes)'
+            return gui
+        end
+        rt.inventorySource = 'nothing: no client state and no Loadout GUI'
+        return snap
+    end
     for _, holder in ipairs({ 'Inventory', 'Loadout' }) do
         local tbl = rawget(v, holder)
         if type(tbl) == 'table' then
@@ -4256,6 +4294,20 @@ local function inventorySnapshot()
             end
         end
     end
+    if next(snap) == nil then
+        -- _G.v exists on this build and carries no inventory: d24 read "0
+        -- distinct item(s), armed true, snapshot taken true" while the bank,
+        -- two sections earlier in the same run, listed eight. Fall through to
+        -- the door that works rather than reporting a blind zero as a fact.
+        local gui = fromGui()
+        if gui then
+            rt.inventorySource = 'the Loadout GUI (slot counts, not stack sizes)'
+            return gui
+        end
+        rt.inventorySource = 'empty: client state has no inventory and the GUI has no slots'
+        return snap
+    end
+    rt.inventorySource = 'the client state table'
     return snap
 end
 
@@ -4381,7 +4433,7 @@ do
             gained[#gained + 1] = name .. ' x' .. tostring(quantity)
         end
         return {
-            distinct = count, some = names,
+            distinct = count, some = names, source = rt.inventorySource or 'not read yet',
             armed = armed, haveSnapshot = lastSnap ~= nil,
             sessionItems = dropSession.items, sessionBy = gained,
         }
