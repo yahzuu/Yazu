@@ -21,7 +21,7 @@ local Toggles = getgenv().Toggles
 local Players = Services and Services.Players or game:GetService('Players')
 local LocalPlayer = Players.LocalPlayer
 
-local DRIVE_BUILD = 'd1'
+local DRIVE_BUILD = 'd2'
 local TRIGGER = 'Yazu/run_feature_check.txt'
 local REPORT = 'Yazu/feature_check.txt'
 local SETTLE = 60
@@ -235,6 +235,22 @@ local function runChecks()
     lines = {}
     say('[yazu] feature check ' .. DRIVE_BUILD .. ', place ' .. tostring(game.PlaceId))
     say('started ' .. tostring(os.time()))
+
+    -- The first run reported that the hub had published none of its calls,
+    -- while the self-check said bloodlines.lua loaded cleanly and the
+    -- Teleport card had grown by exactly the button that publishes them.
+    -- Both cannot be true, so this writes down what is actually on the
+    -- table rather than leaving the next run to guess again.
+    local keys = {}
+    for key in pairs(State) do
+        if type(key) == 'string' and string.sub(key, 1, 10) == 'Bloodlines' then
+            keys[#keys + 1] = key
+        end
+    end
+    table.sort(keys)
+    say('State table: ' .. tostring(State))
+    say('Bloodlines keys on it: ' .. #keys)
+    say('  ' .. (#keys > 0 and table.concat(keys, ', ') or 'none'))
 
     checkChakraSit('Durana Village')
     checkItemTeleport()
