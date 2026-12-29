@@ -92,8 +92,27 @@ return function(State, Tabs, Services, Library)
     do
         local LifeGuardGrp = Grp:AddLeftGroupbox('Life Force')
 
-        local LIFE_UP_FRUIT = 'Life Up Fruit'      -- the only item with LifeForceAddition
-        local LIFE_UP_ADDITION = 25                -- CONFIRMED from GameManager.Items
+        -- What restores life force, and how each number is known.
+        --
+        -- Life Up Fruit 25 is CONFIRMED from GameManager.Items in the client
+        -- dump: LifeForceAddition = 25, the only occurrence of that field in
+        -- the whole client.
+        --
+        -- Chakra Fruit 50 is rin's, from playing it, and it is worth saying
+        -- why his number wins over the dump. I first read the missing field
+        -- as "Chakra Fruit does not restore life force". That inference was
+        -- too strong. LifeForceAddition appears exactly once in the client and
+        -- is never READ there -- no eat handler exists client-side, the same
+        -- way addFoodCounters is defined and never called. Consumable effects
+        -- are applied on the server, which is not in this dump. So the item
+        -- table is a hint about the server's table, not a list of effects, and
+        -- the absence of a field proves nothing about what eating one does.
+        -- He can see the result on his own HUD; the dump cannot.
+        local RESTORES = {
+            { name = 'Chakra Fruit',  amount = 50, source = "rin, observed in game" },
+            { name = 'Life Up Fruit', amount = 25, source = 'GameManager.Items, LifeForceAddition' },
+        }
+        local LIFE_UP_FRUIT = RESTORES[1].name     -- his stated first priority
 
         local function lifeForceHolder()
             local gui = LocalPlayer and LocalPlayer:FindFirstChild('PlayerGui')
@@ -133,22 +152,30 @@ return function(State, Tabs, Services, Library)
             return flag.Value == true
         end
 
-        --- How many Life Up Fruit are in the backpack right now, by name.
-        local function lifeUpFruitHeld()
-            local held = 0
-            local backpack = LocalPlayer and LocalPlayer:FindFirstChild('Backpack')
-            if backpack then
-                for _, item in ipairs(backpack:GetChildren()) do
-                    if item.Name == LIFE_UP_FRUIT then held = held + 1 end
+        --- What is held of each restoring fruit, and the life force it is
+        --- worth in total. Counted in rin's own priority order: chakra fruit
+        --- first, life up fruit second.
+        local function fruitHeld()
+            local counts, total, lines = {}, 0, {}
+            for _, row in ipairs(RESTORES) do counts[row.name] = 0 end
+
+            local function tally(container, toolsOnly)
+                if not container then return end
+                for _, item in ipairs(container:GetChildren()) do
+                    if counts[item.Name] ~= nil and (not toolsOnly or item:IsA('Tool')) then
+                        counts[item.Name] = counts[item.Name] + 1
+                    end
                 end
             end
-            local char = LocalPlayer and LocalPlayer.Character
-            if char then
-                for _, item in ipairs(char:GetChildren()) do
-                    if item:IsA('Tool') and item.Name == LIFE_UP_FRUIT then held = held + 1 end
-                end
+            tally(LocalPlayer and LocalPlayer:FindFirstChild('Backpack'), false)
+            tally(LocalPlayer and LocalPlayer.Character, true)
+
+            for _, row in ipairs(RESTORES) do
+                local n = counts[row.name]
+                total = total + n * row.amount
+                lines[#lines + 1] = string.format('%d %s', n, row.name)
             end
-            return held
+            return counts, total, table.concat(lines, ', ')
         end
 
         State.BloodlinesLifeForce = function()
@@ -158,9 +185,10 @@ return function(State, Tabs, Services, Library)
                 floor = Options.BL_LifeFloor and Options.BL_LifeFloor.Value or nil,
                 guarding = Toggles.BL_LifeGuard and Toggles.BL_LifeGuard.Value or false,
                 reanimated = reanimated(),
-                fruitHeld = lifeUpFruitHeld(),
-                fruitName = LIFE_UP_FRUIT,
-                fruitAddition = LIFE_UP_ADDITION,
+                fruitHeld = select(1, fruitHeld()),
+                fruitWorth = select(2, fruitHeld()),
+                fruitLine = select(3, fruitHeld()),
+                restores = RESTORES,
                 holding = State.BL_LifeHold,
             }
         end
@@ -178,8 +206,9 @@ return function(State, Tabs, Services, Library)
                 Library:Notify('Life force could not be read (' .. tostring(source) .. ')', 8)
                 return
             end
-            Library:Notify(string.format('Life force %d, read off the HUD %s. %d %s held.',
-                value, tostring(source), lifeUpFruitHeld(), LIFE_UP_FRUIT), 8)
+            local _, worth, line = fruitHeld()
+            Library:Notify(string.format('Life force %d, read off the HUD %s. Held: %s, worth %d.',
+                value, tostring(source), line, worth), 8)
         end })
 
         local warnedAt = nil
@@ -207,18 +236,19 @@ return function(State, Tabs, Services, Library)
                 return
             end
 
-            local held = lifeUpFruitHeld()
-            lifeText:SetText(string.format('Life force %d, floor %d, %d %s held.',
-                value, floor, held, LIFE_UP_FRUIT))
+            local _, worth, line = fruitHeld()
+            lifeText:SetText(string.format('Life force %d, floor %d. Held: %s (worth %d).',
+                value, floor, line, worth))
             State.BL_LifeNote = string.format('life force %d / floor %d', value, floor)
 
             if value <= floor then
                 State.BL_LifeHold = string.format('life force %d is at the floor of %d; stopped', value, floor)
                 if warnedAt == nil or now - warnedAt > 60 then
                     warnedAt = now
-                    local extra = held > 0
-                        and string.format(' You are holding %d %s, worth %d each.', held, LIFE_UP_FRUIT, LIFE_UP_ADDITION)
-                        or (' No ' .. LIFE_UP_FRUIT .. ' in the backpack.')
+                    local extra = worth > 0
+                        and string.format(' You are holding %s, worth %d life force. %s first.',
+                            line, worth, LIFE_UP_FRUIT)
+                        or ' Nothing that restores it in the backpack.'
                     Library:Notify(string.format('Life force %d has reached your floor of %d. Farming stopped.%s',
                         value, floor, extra), 12)
                 end
@@ -408,10 +438,20 @@ return function(State, Tabs, Services, Library)
             return number ~= 0 and number == LocalPlayer.UserId
         end
 
+        -- The live run on 2026-12-29 reported "staff friends: false, server
+        -- followers: false" with both set on by default, which is the dodge
+        -- fault in miniature: the toggle was lit and the signal was off. This
+        -- library hands a multi dropdown back as either { ['X'] = true } or
+        -- { 'X' }, and reading only the first shape made both signals read as
+        -- off. Both shapes now, the same way Pure.asFilter does it.
         local function treating(which)
             local pick = Options.BL_StaffTreat and Options.BL_StaffTreat.Value
             if type(pick) ~= 'table' then return false end
-            return pick[which] == true
+            if pick[which] == true then return true end
+            for key, entry in pairs(pick) do
+                if type(key) == 'number' and entry == which then return true end
+            end
+            return false
         end
 
         --- Whether a player counts as staff, and the reason it fired on.
