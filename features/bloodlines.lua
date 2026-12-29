@@ -3433,6 +3433,35 @@ do
         safety.avoid, safety.avoidWho = false, nil
     end
 
+    --- Which farms are running right now, by the name rin sees on the card.
+    -- While the retreat is active, placeRoot and tryMove refuse every owner
+    -- but 'safety' and 'manual', so a farm that is on simply stops moving.
+    -- It used to do that without a word, and a farm standing still with its
+    -- toggle lit looks broken rather than held.
+    local function farmsRunning()
+        local names = {}
+        local watched = {
+            { flag = 'BL_AutoFarm', label = 'Boss Farm' },
+            { flag = 'BL_AutoHarvest', label = 'Item Farm' },
+            { flag = 'BL_AutoLoot', label = 'Auto Loot' },
+            { flag = 'BL_AutoFruits', label = 'Auto Fruits' },
+            { flag = 'BL_AutoQuest', label = 'Auto Quest' },
+        }
+        for _, entry in ipairs(watched) do
+            local toggle = Toggles[entry.flag]
+            if toggle and toggle.Value then names[#names + 1] = entry.label end
+        end
+        return names
+    end
+
+    local function sayItIsHolding()
+        local names = farmsRunning()
+        if #names == 0 then return end
+        Library:Notify('Retreat is holding ' .. table.concat(names, ' and ')
+            .. '. Nothing else can move you while it is up; it lets go when'
+            .. ' the danger passes.', 7)
+    end
+
     local function retreat()
         local _, _, root = getCharacter()
         if not root or safety.active then return end
@@ -3451,12 +3480,14 @@ do
             safety.platform = nil
             placeRoot('safety', spot)
             Library:Notify('Retreated to ' .. tostring(why), 5)
+            sayItIsHolding()
             return
         end
         safety.spotCF = nil
         safety.platform = makePlatform(spot)
         placeRoot('safety', CFrame.new(spot + Vector3.new(0, 3, 0)))
         Library:Notify('Auto Safety: retreated')
+        sayItIsHolding()
     end
 
     local function comeBack()
