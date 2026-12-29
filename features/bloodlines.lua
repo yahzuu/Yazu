@@ -4286,17 +4286,30 @@ local function inventorySnapshot()
         local mainframe = client and client:FindFirstChild('Mainframe')
         local loadout = mainframe and mainframe:FindFirstChild('Loadout')
         if not loadout then return nil end
-        local found, seen = {}, 0
+        local found, seen, stacked = {}, 0, false
         for _, child in ipairs(loadout:GetChildren()) do
             if string.find(child.Name, 'Slot', 1, true) then
                 local label = child:FindFirstChild('SlotText')
                 if label and type(label.Text) == 'string' and label.Text ~= '' then
-                    found[label.Text] = (found[label.Text] or 0) + 1
+                    -- The slot's stack size. The game reads its own label the same
+                    -- way at bl_source.txt:455581 -- ItemNumber.Number.Text is 'xN'
+                    -- and it takes tonumber(Text:sub(2)). A slot with no number
+                    -- label, or a hidden one, holds exactly one.
+                    local qty = 1
+                    local number = child:FindFirstChild('ItemNumber')
+                    number = number and number:FindFirstChild('Number')
+                    if number and type(number.Text) == 'string' then
+                        local n = tonumber(string.sub(number.Text, 2))
+                        if n and n > 0 then qty = n end
+                    end
+                    found[label.Text] = (found[label.Text] or 0) + qty
                     seen = seen + 1
+                    stacked = stacked or (qty > 1)
                 end
             end
         end
         if seen == 0 then return nil end
+        rt.inventoryStacked = stacked
         return found
     end
     local v = clientState()
@@ -4304,7 +4317,7 @@ local function inventorySnapshot()
     if type(v) ~= 'table' then
         local gui = fromGui()
         if gui then
-            rt.inventorySource = 'the Loadout GUI (slot counts, not stack sizes)'
+            rt.inventorySource = 'the Loadout GUI (slot names and stack sizes)'
             return gui
         end
         rt.inventorySource = 'nothing: no client state and no Loadout GUI'
@@ -4331,7 +4344,7 @@ local function inventorySnapshot()
         -- the door that works rather than reporting a blind zero as a fact.
         local gui = fromGui()
         if gui then
-            rt.inventorySource = 'the Loadout GUI (slot counts, not stack sizes)'
+            rt.inventorySource = 'the Loadout GUI (slot names and stack sizes)'
             return gui
         end
         rt.inventorySource = 'empty: client state has no inventory and the GUI has no slots'
@@ -4453,9 +4466,10 @@ do
     -- the session has actually recorded.
     State.BloodlinesInventoryRead = function()
         local snap = inventorySnapshot()
-        local names, count = {}, 0
+        local names, count, units = {}, 0, 0
         for name, quantity in pairs(snap) do
             count = count + 1
+            units = units + (tonumber(quantity) or 0)
             if #names < 6 then names[#names + 1] = name .. ' x' .. tostring(quantity) end
         end
         local gained = {}
@@ -4463,7 +4477,8 @@ do
             gained[#gained + 1] = name .. ' x' .. tostring(quantity)
         end
         return {
-            distinct = count, some = names, source = rt.inventorySource or 'not read yet',
+            distinct = count, units = units, stacked = rt.inventoryStacked and true or false,
+            some = names, source = rt.inventorySource or 'not read yet',
             armed = armed, haveSnapshot = lastSnap ~= nil,
             sessionItems = dropSession.items, sessionBy = gained,
         }

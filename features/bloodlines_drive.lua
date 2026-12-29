@@ -21,7 +21,7 @@ local Toggles = getgenv().Toggles
 local Players = Services and Services.Players or game:GetService('Players')
 local LocalPlayer = Players.LocalPlayer
 
-local DRIVE_BUILD = 'd28'
+local DRIVE_BUILD = 'd29'
 -- Sampled immediately before the sit remote fires and read immediately after,
 -- because a reading taken at the end of the run has two farms in between it.
 local sitHadFieldBefore = nil
@@ -362,11 +362,40 @@ local function checkPurchase()
     -- the stock table, so every entry was a string and every Price was nil,
     -- and the report said "nothing in this shop carries a price" when the
     -- shop was fine. My fault, not the game's.
-    local ok, names, err, stock = pcall(stockFn)
-    if not ok or type(stock) ~= 'table' then
-        say('  no stock readable: ' .. tostring(err or names))
+    -- d28 read 44 priced items in the picked shop and not one of them in
+    -- Ryo. The picked shop is the Halloween one by default and it trades in
+    -- candy. So walk all five event shops and take the first Ryo price any of
+    -- them carries, instead of reporting a refusal that was only the shop.
+    local SHOP_LABELS = { 'Halloween (candy)', 'Xmas', 'Wipe', 'Valentine',
+        'Event collection' }
+    local names, stock, shopLabel
+    for _, label in ipairs(SHOP_LABELS) do
+        pcall(function() Options.BL_ShopPick:SetValue(label) end)
+        task.wait(0.6)
+        local ok, gotNames, err, gotStock = pcall(stockFn)
+        if ok and type(gotStock) == 'table' then
+            local hasRyo = false
+            for _, entry in pairs(gotStock) do
+                if type(entry) == 'table' and tostring(entry.PriceType or '') == 'Ryo'
+                    and tonumber(entry.Price) then
+                    hasRyo = true
+                    break
+                end
+            end
+            if hasRyo or stock == nil then
+                names, stock, shopLabel = gotNames, gotStock, label
+            end
+            if hasRyo then break end
+        elseif stock == nil then
+            say('  ' .. label .. ': no stock readable: ' .. tostring(err or gotNames))
+        end
+    end
+    if type(stock) ~= 'table' then
+        say('  no shop answered with a stock table')
         return
     end
+    say('  reading the ' .. tostring(shopLabel) .. ' shop')
+    if type(names) ~= 'table' then names = {} end
     -- PriceType is confirmed in the client at L458662-458690: "Ryo",
     -- "Acumen", "Chakra Fragments", or a string naming Schematics. rin said
     -- to spend his Ryo, so nothing priced in anything else is a candidate --
@@ -384,12 +413,12 @@ local function checkPurchase()
         for _, entry in pairs(stock) do
             if type(entry) == 'table' and entry.Price then priced = priced + 1 end
         end
-        say(string.format('  %d item(s) in the shop, %d carry a price, none of them in Ryo',
+        say(string.format('  %d item(s) across the shops read, %d carry a price, none of them in Ryo',
             #names, priced))
         say('  nothing was bought. Only Ryo was approved.')
         return
     end
-    say(string.format('  cheapest Ryo item in the picked shop: %s at %d', cheapest, price))
+    say(string.format('  cheapest Ryo item in %s: %s at %d', tostring(shopLabel), cheapest, price))
     local before = nil
     if type(readFn) == 'function' then
         local okRead, inv = pcall(readFn)
@@ -1013,8 +1042,10 @@ local function checkFarm(label, flag, seconds, extras)
         return type(reader) == 'function' and reader() or nil
     end)
     if invOk and type(inv) == 'table' then
-        say(string.format('  the inventory snapshot holds %s distinct item(s), armed %s, snapshot taken %s',
-            tostring(inv.distinct), tostring(inv.armed), tostring(inv.haveSnapshot)))
+        say(string.format('  the inventory snapshot holds %s distinct item(s), %s unit(s), armed %s, snapshot taken %s',
+            tostring(inv.distinct), tostring(inv.units), tostring(inv.armed), tostring(inv.haveSnapshot)))
+        say('  a stack bigger than one was seen: ' .. tostring(inv.stacked)
+            .. ' (d28 counted distinct names only, so nine harvests of items he already held read as nothing gained)')
         say('  it was read through: ' .. tostring(inv.source))
         if #(inv.some or {}) > 0 then
             say('    some of them: ' .. table.concat(inv.some, ', '))
