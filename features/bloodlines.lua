@@ -2114,7 +2114,7 @@ local rt = {
     fruits = {},
     -- Item names whose harvest landed and granted nothing, measured rather
     -- than guessed. Two strikes each; see harvestOnce.
-    barren = {}, barrenStrikes = {}, unitsNow = 0,
+    barren = {}, barrenStrikes = {}, unitsNow = 0, sawAnyGain = false,
 }
 
 local parry = {
@@ -4289,7 +4289,24 @@ local function inventorySnapshot()
         local loadout = mainframe and mainframe:FindFirstChild('Loadout')
         if not loadout then return nil end
         local found, seen, stacked = {}, 0, false
+        -- The bag is a child of the hotbar, not a sibling: the client does
+        -- Loadout:WaitForChild("Inventory") at bl_source.txt:440935. Reading
+        -- Loadout's own children alone saw the ten hotbar slots and none of
+        -- the twelve bag slots, so a Candy Cane picked up off the floor went
+        -- somewhere this snapshot could not see, the unit count never moved,
+        -- and d30 put Candy Cane on the barren list. It is not barren. The
+        -- reader was half blind.
+        local slots = {}
         for _, child in ipairs(loadout:GetChildren()) do
+            slots[#slots + 1] = child
+        end
+        local bag = loadout:FindFirstChild('Inventory')
+        if bag then
+            for _, child in ipairs(bag:GetChildren()) do
+                slots[#slots + 1] = child
+            end
+        end
+        for _, child in ipairs(slots) do
             if string.find(child.Name, 'Slot', 1, true) then
                 local label = child:FindFirstChild('SlotText')
                 if label and type(label.Text) == 'string' and label.Text ~= '' then
@@ -4440,6 +4457,7 @@ do
         if armed then
             local gains = Pure.inventoryGains(lastSnap, snap)
             for _, g in ipairs(gains) do
+                rt.sawAnyGain = true
                 dropSession.items = dropSession.items + g.gained
                 dropSession.itemsBy[g.name] = (dropSession.itemsBy[g.name] or 0) + g.gained
                 if feeding then
@@ -4490,6 +4508,7 @@ do
             gained[#gained + 1] = name .. ' x' .. tostring(quantity)
         end
         return {
+            sawAnyGain = rt.sawAnyGain and true or false,
             barren = (function()
                 local out = {}
                 for name in pairs(rt.barren) do out[#out + 1] = name end
@@ -7904,7 +7923,11 @@ local function harvestOnce()
             end
             local strikes = (rt.barrenStrikes[name] or 0) + 1
             rt.barrenStrikes[name] = strikes
-            if strikes >= 2 and not rt.barren[name] then
+            -- Don't call anything barren until this reader has been seen to
+            -- notice a gain at all. d30 blacklisted Candy Cane, a real item,
+            -- because the snapshot could not see the bag it landed in. A
+            -- detector that has never measured a gain is measuring itself.
+            if strikes >= 2 and rt.sawAnyGain and not rt.barren[name] then
                 rt.barren[name] = true
                 logCollect('harvest ' .. name .. ': granted nothing twice, skipping it from now on')
             end

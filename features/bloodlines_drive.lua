@@ -21,7 +21,7 @@ local Toggles = getgenv().Toggles
 local Players = Services and Services.Players or game:GetService('Players')
 local LocalPlayer = Players.LocalPlayer
 
-local DRIVE_BUILD = 'd30'
+local DRIVE_BUILD = 'd31'
 -- Sampled immediately before the sit remote fires and read immediately after,
 -- because a reading taken at the end of the run has two farms in between it.
 local sitHadFieldBefore = nil
@@ -366,8 +366,13 @@ local function checkPurchase()
     -- Ryo. The picked shop is the Halloween one by default and it trades in
     -- candy. So walk all five event shops and take the first Ryo price any of
     -- them carries, instead of reporting a refusal that was only the shop.
-    local SHOP_LABELS = { 'Halloween (candy)', 'Xmas', 'Wipe', 'Valentine',
-        'Event collection' }
+    -- The Event collection shop first, and not by taste: it is the only one
+    -- the client prices in Ryo. bl_source.txt:458667 reads PriceType off
+    -- GameManager.EventCollectionShopItems and only there. d29 read Halloween
+    -- first, found 44 candy prices, and reported no Ryo anywhere -- true of
+    -- the shop it looked at and useless.
+    local SHOP_LABELS = { 'Event collection', 'Halloween (candy)', 'Xmas',
+        'Wipe', 'Valentine' }
     local names, stock, shopLabel
     for _, label in ipairs(SHOP_LABELS) do
         pcall(function() Options.BL_ShopPick:SetValue(label) end)
@@ -382,11 +387,14 @@ local function checkPurchase()
                     break
                 end
             end
+            local n = 0
+            for _ in pairs(gotStock) do n = n + 1 end
+            say('  ' .. label .. ': ' .. n .. ' item(s), Ryo prices: ' .. tostring(hasRyo))
             if hasRyo or stock == nil then
                 names, stock, shopLabel = gotNames, gotStock, label
             end
             if hasRyo then break end
-        elseif stock == nil then
+        else
             say('  ' .. label .. ': no stock readable: ' .. tostring(err or gotNames))
         end
     end
@@ -1072,6 +1080,8 @@ local function checkFarm(label, flag, seconds, extras)
             tostring(inv.distinct), tostring(inv.units), tostring(inv.armed), tostring(inv.haveSnapshot)))
         say('  a stack bigger than one was seen: ' .. tostring(inv.stacked))
         say('  it was read through: ' .. tostring(inv.source))
+        say('  this reader has been seen to notice a gain: ' .. tostring(inv.sawAnyGain)
+            .. ' (until it has, nothing is called barren)')
         if #(inv.barren or {}) > 0 then
             say('  granted nothing when harvested, now skipped: '
                 .. table.concat(inv.barren, ', '))
