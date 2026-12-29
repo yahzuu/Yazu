@@ -208,12 +208,48 @@ Tabs['UI Settings'] = Window:AddTab('UI Settings')
 -- this list to disk.
 State.YazuLoads = {}
 
-local function recordLoad(path, ok, err, attempts)
+-- Every feature file starts with `local Toggles = getgenv().Toggles`, so it
+-- works against whatever table is published at the moment it loads. That is
+-- fine while one hub is running. It is not fine when a second one starts in
+-- the same Luau VM, because the second hub's Compat publishes fresh Toggles
+-- and Options tables over the first hub's, and a feature of the first hub
+-- that happens to load after that moment reads the second hub's empty table.
+-- Its own toggles were published into the first hub's table, so they are
+-- simply not there, and the file dies on the first `Toggles.X:OnChanged`.
+--
+-- That is the failure the self-check kept catching: three files on one run,
+-- two on another, none on the one before, never the same files twice,
+-- always `attempt to index nil with 'OnChanged'`.
+--
+-- This run's tables are pinned back over the globals immediately before
+-- every feature loads, so a feature always captures the tables belonging to
+-- the hub that is loading it. Whether they had been replaced is recorded,
+-- because a silent repair that nobody can see is how this went unnoticed.
+local genv = (type(getgenv) == 'function' and getgenv()) or _G
+genv.YAZU_RUNS = (tonumber(genv.YAZU_RUNS) or 0) + 1
+local MY_RUN = genv.YAZU_RUNS
+local MY_TOGGLES = genv.Toggles
+local MY_OPTIONS = genv.Options
+State.YazuRun = MY_RUN
+State.YazuTablesTaken = 0
+
+local function pinTables()
+    local taken = (genv.Toggles ~= MY_TOGGLES) or (genv.Options ~= MY_OPTIONS)
+    if taken then
+        State.YazuTablesTaken = State.YazuTablesTaken + 1
+    end
+    genv.Toggles = MY_TOGGLES
+    genv.Options = MY_OPTIONS
+    return taken
+end
+
+local function recordLoad(path, ok, err, attempts, taken)
     State.YazuLoads[#State.YazuLoads + 1] = {
         path = path,
         ok = ok and true or false,
         err = (not ok) and tostring(err) or nil,
         attempts = attempts or 1,
+        taken = taken or false,
     }
 end
 
@@ -222,6 +258,7 @@ local function safeLoad(path)
     -- failing line, which a bare message does not. The self-check writes
     -- it to disk, and that is the only way it can be read on a machine
     -- where the executor runs elevated.
+    local taken = pinTables()
     local trace
     local ok, err = xpcall(function()
         load(path)(State, Tabs, Services, Library)
@@ -229,7 +266,7 @@ local function safeLoad(path)
         trace = debug and debug.traceback and debug.traceback(tostring(message), 2) or nil
         return message
     end)
-    recordLoad(path, ok, trace or err, 1)
+    recordLoad(path, ok, trace or err, 1, taken)
     if not ok then
         warn('[Yazu] Failed to load ' .. path .. ': ' .. tostring(err))
     end
@@ -261,8 +298,9 @@ local function safeLoadRetry(path, tries)
         recordLoad(path, false, last, tries)
         return false
     end
+    local taken = pinTables()
     local ok, err = pcall(fn, State, Tabs, Services, Library)
-    recordLoad(path, ok, err, 1)
+    recordLoad(path, ok, err, 1, taken)
     if not ok then
         warn('[Yazu] ' .. path .. ' failed: ' .. tostring(err))
     end
@@ -624,6 +662,23 @@ local function selfCheck()
     for _, entry in ipairs(failed) do
         lines[#lines + 1] = '  FAILED ' .. entry.path
             .. ' after ' .. entry.attempts .. ' try(s): ' .. tostring(entry.err)
+    end
+
+    -- A second hub in the same Luau VM republishes Toggles and Options over
+    -- this one's. Anything but 'hub runs in this VM: 1' means two hubs were
+    -- live together, and taken says how many features had to be handed this
+    -- run's tables back before they could load.
+    lines[#lines + 1] = 'hub runs in this VM: ' .. tostring(State.YazuRun)
+    lines[#lines + 1] = 'features that found the tables replaced: '
+        .. tostring(State.YazuTablesTaken)
+    local takenPaths = {}
+    for _, entry in ipairs(State.YazuLoads or {}) do
+        if entry.taken then
+            takenPaths[#takenPaths + 1] = entry.path
+        end
+    end
+    for _, path in ipairs(takenPaths) do
+        lines[#lines + 1] = '  replaced before ' .. path
     end
 
     -- Library.Window is the class, not this window. The instance is the
