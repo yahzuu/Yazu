@@ -21,7 +21,7 @@ local Toggles = getgenv().Toggles
 local Players = Services and Services.Players or game:GetService('Players')
 local LocalPlayer = Players.LocalPlayer
 
-local DRIVE_BUILD = 'd31'
+local DRIVE_BUILD = 'd32'
 -- Sampled immediately before the sit remote fires and read immediately after,
 -- because a reading taken at the end of the run has two farms in between it.
 local sitHadFieldBefore = nil
@@ -424,6 +424,8 @@ local function checkPurchase()
         say(string.format('  %d item(s) across the shops read, %d carry a price, none of them in Ryo',
             #names, priced))
         say('  nothing was bought. Only Ryo was approved.')
+        say('  no event shop prices anything in Ryo on this live build. The client')
+        say('  has the branch (bl_source.txt:458667) and no current stock uses it.')
         return
     end
     say(string.format('  cheapest Ryo item in %s: %s at %d', tostring(shopLabel), cheapest, price))
