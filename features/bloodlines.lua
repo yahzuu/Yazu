@@ -4360,6 +4360,32 @@ do
 
     rt.dropFeedTick = dropTick
     State.BloodlinesDropTick = dropTick
+
+    -- d23 harvested Training Bells, Sealing Bells and a Ghostly Bracelet, each
+    -- verified gone from the world, and still reported "items picked up: 0"
+    -- after the tally was taken out from behind the feed toggle. So either the
+    -- snapshot this tally is built on does not see the inventory, or those
+    -- objects grant no inventory item at all. Those are different problems and
+    -- the report could not tell them apart. This says which: how many distinct
+    -- items the snapshot holds right now, a handful of them by name, and what
+    -- the session has actually recorded.
+    State.BloodlinesInventoryRead = function()
+        local snap = inventorySnapshot()
+        local names, count = {}, 0
+        for name, quantity in pairs(snap) do
+            count = count + 1
+            if #names < 6 then names[#names + 1] = name .. ' x' .. tostring(quantity) end
+        end
+        local gained = {}
+        for name, quantity in pairs(dropSession.itemsBy or {}) do
+            gained[#gained + 1] = name .. ' x' .. tostring(quantity)
+        end
+        return {
+            distinct = count, some = names,
+            armed = armed, haveSnapshot = lastSnap ~= nil,
+            sessionItems = dropSession.items, sessionBy = gained,
+        }
+    end
 end
 
 

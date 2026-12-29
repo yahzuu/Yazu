@@ -21,7 +21,7 @@ local Toggles = getgenv().Toggles
 local Players = Services and Services.Players or game:GetService('Players')
 local LocalPlayer = Players.LocalPlayer
 
-local DRIVE_BUILD = 'd23'
+local DRIVE_BUILD = 'd24'
 -- Sampled immediately before the sit remote fires and read immediately after,
 -- because a reading taken at the end of the run has two farms in between it.
 local sitHadFieldBefore = nil
@@ -847,6 +847,29 @@ local function checkFarm(label, flag, seconds, extras)
         end
     else
         say('  the collect log: not readable on this build')
+    end
+    -- Whether the tally's own source of truth can see anything, which is the
+    -- difference between a blind snapshot and objects that grant no item.
+    local invOk, inv = pcall(function()
+        local reader = State.BloodlinesInventoryRead
+        return type(reader) == 'function' and reader() or nil
+    end)
+    if invOk and type(inv) == 'table' then
+        say(string.format('  the inventory snapshot holds %s distinct item(s), armed %s, snapshot taken %s',
+            tostring(inv.distinct), tostring(inv.armed), tostring(inv.haveSnapshot)))
+        if #(inv.some or {}) > 0 then
+            say('    some of them: ' .. table.concat(inv.some, ', '))
+        end
+        say('  the session has recorded ' .. tostring(inv.sessionItems) .. ' item(s) gained'
+            .. (#(inv.sessionBy or {}) > 0 and (': ' .. table.concat(inv.sessionBy, ', ')) or ''))
+        if (tonumber(inv.distinct) or 0) == 0 then
+            say('  the snapshot is empty, so the tally is blind and the harvests prove nothing.')
+        elseif (tonumber(collected and collected.ok or 0) or 0) > 0
+            and (tonumber(inv.sessionItems) or 0) == 0 then
+            say('  the snapshot works and those objects granted no inventory item.')
+        end
+    else
+        say('  the inventory read: not readable on this build')
     end
     if moved < 1 then
         say('  the character never moved.')
