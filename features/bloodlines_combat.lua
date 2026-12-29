@@ -431,8 +431,8 @@ local JutsuGrp  = AimBox:AddTab('Jutsu')
 local AssistGrp = AimBox:AddTab('Assist')
 local BoxGrp    = Tab:AddRightGroupbox('Hitboxes')
 local TimeGrp   = Tab:AddRightGroupbox('Timings')
-local ProbeGrp  = Tab:AddRightGroupbox('Probe')
-local StatusGrp = Tab:AddRightGroupbox('Status')
+local ProbeGrp  = (Tabs.blSafety or Tab):AddRightGroupbox('Probe')
+local StatusGrp = (Tabs.blOverview or Tab):AddRightGroupbox('Status')
 
 VisGrp:AddToggle('BLC_Visualizer', { Text = 'Animation visualizer', Default = true,
     Tooltip = 'Shows, over each enemy, the animation they are playing, resolved to the name the game uses for it.' })

@@ -47,7 +47,7 @@ return function(State, Tabs, Services, Library)
 
     local Travel = State.BloodlinesTravel
 
-    local Tab = Tabs and (Tabs.bloodlines or Tabs.Bloodlines)
+    local Tab = Tabs and (Tabs.blDodge or Tabs.bloodlines or Tabs.Bloodlines)
     if not Tab then
         warn('[Yazu] dodge: no Bloodlines tab, nothing to attach to')
         return

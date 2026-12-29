@@ -34,17 +34,61 @@ return function(Library)
 
     -- Rail grouping for the tabs the hub creates. An unlisted tab is a game
     -- tab; that is the only kind the hub adds beyond this list.
+    -- Universal holds everything that works in any place. It folds, and it
+    -- starts folded: rin's rail had five universal tabs sitting above the
+    -- game tabs in every session, and the game tabs are the ones used.
+    -- Anything unlisted is a game tab and lands in the open section.
     local SECTION_FOR = {
-        Aimbot = 'Core',
-        ESP = 'Core',
-        Misc = 'Core',
-        Combat = 'Bloodlines',
-        Bloodlines = 'Bloodlines',
-        Dumper = 'Tools',
-        Spy = 'Tools',
+        Aimbot = 'Universal',
+        ESP = 'Universal',
+        Misc = 'Universal',
+        Dumper = 'Universal',
+        Spy = 'Universal',
         ['UI Settings'] = 'Settings',
     }
-    local SECTION_ORDER = { 'Core', 'Bloodlines', 'Game', 'Tools', 'Settings' }
+
+    -- Per-section rail behaviour. An unlisted section is open and foldable.
+    local SECTION_RULES = {
+        Universal = { collapsed = true },
+        Settings = { collapsed = false },
+    }
+
+    local SECTION_ORDER = { 'Universal', 'Game', 'Settings' }
+
+    -- Which drawn mark a tab gets on the rail. A tab with no entry keeps the
+    -- dot, which is what every tab had before.
+    local MARK_FOR = {
+        Aimbot = 'aimbot',
+        ESP = 'esp',
+        Misc = 'misc',
+        Dumper = 'dumper',
+        Spy = 'spy',
+        ['UI Settings'] = 'settings',
+        Overview = 'overview',
+        Farm = 'farm',
+        Dodge = 'dodge',
+        Combat = 'combat',
+        ['Box ESP'] = 'boxesp',
+        Drops = 'drops',
+        Recorder = 'recorder',
+        Safety = 'safety',
+    }
+
+    --- The mark name for a tab, or nil. Pure.
+    function Compat.markFor(tabName)
+        return MARK_FOR[tabName]
+    end
+
+    --- Which rail section a tab belongs in. Pure.
+    -- The game's own section is named after the game rather than 'Game', so
+    -- the rail says BLOODLINES rather than a word that means nothing.
+    function Compat.sectionFor(tabName, gameName)
+        local fixed = SECTION_FOR[tabName]
+        if fixed then
+            return fixed
+        end
+        return gameName or 'Game'
+    end
 
     -- ── value wrappers ────────────────────────────────────────
     -- Linoria hands feature code an object with .Value and a handful of
@@ -451,14 +495,21 @@ return function(Library)
     local WindowShim = {}
     WindowShim.__index = WindowShim
 
+    --- Name the open section after the game. Call it before the first
+    --- AddTab; after that the section exists and keeps the name it was given.
+    function WindowShim:SetGameName(name)
+        self._gameName = type(name) == 'string' and #name > 0 and name or nil
+        return self._gameName
+    end
+
     function WindowShim:AddTab(name)
-        local sectionName = SECTION_FOR[name] or 'Game'
+        local sectionName = Compat.sectionFor(name, self._gameName)
         local section = self._sections[sectionName]
         if not section then
-            section = self._window:addSection(sectionName)
+            section = self._window:addSection(sectionName, SECTION_RULES[sectionName])
             self._sections[sectionName] = section
         end
-        local page = section:addPage(name)
+        local page = section:addPage(name, { mark = Compat.markFor(name) })
         local tab = setmetatable({
             _page = page,
             _window = self._window,

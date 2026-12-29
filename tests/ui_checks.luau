@@ -869,6 +869,36 @@ do
     check('clear empties the stack', #win.notifications._live == 0)
 end
 
+print('theme: the two looks')
+do
+    local names = Library.Theme.presets()
+    check('two looks ship', #names == 2, #names)
+    check('and they are the ones named', names[1] == 'aurora' and names[2] == 'tactical',
+        table.concat(names, ','))
+    check('tactical is the default', Library.Theme.preset == 'tactical', Library.Theme.preset)
+    check('hasPreset knows them', Library.Theme.hasPreset('tactical') and Library.Theme.hasPreset('AURORA'))
+    check('and refuses anything else', Library.Theme.hasPreset('kingsman') == false)
+    check('and refuses a non-string', Library.Theme.hasPreset(7) == false)
+
+    -- the tactical look is not a recolour: the type and the corners move too
+    check('tactical runs a monospace face',
+        Library.Theme.font.regular == Enum.Font.Code, tostring(Library.Theme.font.regular))
+    check('with nearly square corners', Library.Theme.radius.card <= 3, Library.Theme.radius.card)
+    check('and a tighter ladder', Library.Theme.text.body == 12, Library.Theme.text.body)
+    local tacticalRail = Library.Theme.size.railWidth
+
+    check('switching to aurora reports ok', Library.Theme.setPreset('aurora') == true)
+    check('and the face went back', Library.Theme.font.regular == Enum.Font.Gotham)
+    check('and the corners grew', Library.Theme.radius.card == 10, Library.Theme.radius.card)
+    check('and the rail is wider', Library.Theme.size.railWidth > tacticalRail)
+    check('case does not matter', Library.Theme.setPreset('TACTICAL') == true)
+    check('and we are back on tactical', Library.Theme.preset == 'tactical')
+    check('an unknown look is refused', select(1, Library.Theme.setPreset('kingsman')) == false)
+    check('and says why', select(2, Library.Theme.setPreset('kingsman')) ~= nil)
+    check('a non-string is refused', select(1, Library.Theme.setPreset(nil)) == false)
+    check('a refused switch changes nothing', Library.Theme.preset == 'tactical')
+end
+
 print('tab marks: the hub runs with none of them')
 do
     -- This harness has no executor, which is the worst case and the one the
@@ -881,8 +911,63 @@ do
     local ok, why = Library:LoadIcons(function() return '' end)
     check('LoadIcons on an executor with no getcustomasset refuses', ok == false)
     check('and names what is missing', why == 'getcustomasset', why)
-    check('a window still opens with no marks at all',
-        Library:CreateWindow({ Title = 'Yazu', Subtitle = '0.1', AutoShow = true }) ~= nil)
+    local W = Library:CreateWindow({ Title = 'Yazu', Subtitle = '0.1', AutoShow = true })
+    check('a window still opens with no marks at all', W ~= nil)
+    local win = W._window or W
+    local sec = win:addSection('Main')
+    local page = sec:addPage('Dodge', { mark = 'dodge' })
+    check('a page can ask for a mark it has not got', page ~= nil)
+    check('and the rail row still drew', page.navRow ~= nil)
+    check('refreshMarks applies none when none are loaded', win:refreshMarks() == 0)
+
+    -- now pretend the fetch landed, and the same call fills the row in
+    Library.Icons.CACHE.dodge = 'rbxasset://yazu/icons/v1_dodge.png'
+    check('refreshMarks fills the row once the mark arrives', win:refreshMarks() == 1)
+    check('and does nothing on a second pass', win:refreshMarks() == 0)
+    Library.Icons.CACHE = {}
+end
+
+print('the rail folds')
+do
+    local W = Library:CreateWindow({ Title = 'Yazu', Subtitle = '0.1', AutoShow = true })
+    local win = W._window or W
+    local open = win:addSection('Bloodlines')
+    local p1 = open:addPage('Overview')
+    local folded = win:addSection('Universal', { collapsed = true })
+    local p2 = folded:addPage('Aimbot')
+    local p3 = folded:addPage('Spy')
+
+    check('an open section shows its rows', p1.navRow.Visible == true)
+    check('a folded section hides them', p2.navRow.Visible == false and p3.navRow.Visible == false)
+    check('and counts them on the header', folded.count.Text == '2', folded.count.Text)
+    check('a folded section never takes the opening selection', win._active == p1)
+
+    check('unfolding reports the new state', folded:setCollapsed(false) == false)
+    check('and the rows came back', p2.navRow.Visible == true)
+    check('and the count cleared', folded.count.Text == '')
+
+    win:selectPage(p2)
+    check('a page in it can be opened', win._active == p2)
+    folded:setCollapsed(true)
+    check('folding moves off the page it hid', win._active ~= p2)
+    check('onto a row that is actually visible', win._active.navRow.Visible == true)
+
+    -- a section that may not fold ignores the ask
+    local fixed = win:addSection('Settings', { collapsible = false })
+    local p4 = fixed:addPage('UI Settings')
+    check('an unfoldable section refuses to fold', fixed:setCollapsed(true) == false)
+    check('and keeps its row', p4.navRow.Visible == true)
+    check('and draws no chevron', fixed.chevron.frame.Visible == false)
+
+    -- search reaches into a folded section, and clearing puts the fold back.
+    -- The page needs something to match on, so it gets a card first.
+    p2:addCard('left', { title = 'Silent aim' })
+    folded:setCollapsed(true)
+    win:_applySearch('silent aim')
+    check('search reveals a match inside a fold', p2.navRow.Visible == true)
+    win:_applySearch('')
+    check('clearing puts the fold back', p2.navRow.Visible == false)
+    check('and leaves the open section alone', p1.navRow.Visible == true)
 end
 
 print('hostile pass: feeding every widget the wrong thing')

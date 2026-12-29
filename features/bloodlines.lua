@@ -2438,7 +2438,7 @@ end
 -- then the unlock switch, then the risky features (movement and teleport exploits) behind it.
 -- Combat first: Auto Parry sits at the top of the tab, then the farm and the
 -- rest of Progression, then the read-only Information panels.
-local ParryGrp  = Tab:AddLeftGroupbox('Auto Parry')
+local ParryGrp  = (Tabs.combat or Tab):AddLeftGroupbox('Auto Parry')
 local ProgBox   = Tab:AddLeftTabbox('Progression')
 local FarmGrp   = ProgBox:AddTab('Farm')
 local TargetGrp = ProgBox:AddTab('Target')
@@ -2456,7 +2456,7 @@ local SafeGrp    = SafeBox:AddTab('Protect')
 local RetreatGrp = SafeBox:AddTab('Retreat')
 local DiagGrp    = SafeBox:AddTab('Reports')
 local RecGrp     = SafeBox:AddTab('Recorder')
-local GateGrp    = Tab:AddRightGroupbox('Risky Features')
+local GateGrp    = (Tabs.blSafety or Tab):AddRightGroupbox('Risky Features')
 local RiskBox    = Tab:AddRightTabbox('Risky')
 local LocalGrp   = RiskBox:AddTab('Movement')
 local AimGrp     = RiskBox:AddTab('Aim')

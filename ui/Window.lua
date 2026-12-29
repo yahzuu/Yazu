@@ -12,7 +12,7 @@
 --      which key brings it back. Clicking the watermark reopens the menu.
 -- ================================================================
 
-return function(Theme, Util, Primitives, Glyph, Page, Notify)
+return function(Theme, Util, Primitives, Glyph, Page, Notify, Icons)
     local Window = {}
     Window.__index = Window
 
@@ -630,26 +630,122 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
 
     --- A named group in the rail. Pages are added to a section, never to the
     --- window directly, so the rail always has its headings.
-    function Window:addSection(name)
+    --- Add a rail section.
+    -- @param name string
+    -- @param options table|nil
+    --        .collapsed boolean  start folded away (default false)
+    --        .collapsible boolean  may be folded at all (default true)
+    --
+    -- A section folds because rin's rail had every universal tab sitting
+    -- above the game tabs permanently, and only the game tabs get used in a
+    -- session. Folded, the section is one row with a count on it.
+    function Window:addSection(name, options)
+        options = options or {}
         local section = {
             name = tostring(name),
             pages = {},
+            collapsed = options.collapsed == true,
+            collapsible = options.collapsible ~= false,
         }
 
-        section.header = Primitives.label({
+        local header = Util.new('Frame', {
+            Size = UDim2.new(1, 0, 0, 28),
+            BackgroundTransparency = 1,
+            BorderSizePixel = 0,
+            LayoutOrder = #self._sections * 100 + 1,
+            ZIndex = 4,
+            Name = 'SectionHeader',
+            Parent = self._nav.frame,
+        })
+        section.header = header
+
+        local chevron = Glyph.chevron(9, Theme.color.textGhost)
+        chevron.frame.Position = UDim2.new(0, 11, 1, -9)
+        chevron.frame.AnchorPoint = Vector2.new(0, 0.5)
+        chevron.frame.ZIndex = 5
+        chevron.frame.Visible = section.collapsible
+        chevron.frame.Parent = header
+        section.chevron = chevron
+
+        local titleLeft = section.collapsible and 24 or 11
+        section.title = Primitives.label({
             Text = string.upper(section.name),
             TextSize = Theme.text.tiny,
             Font = Theme.font.medium,
             TextColor3 = Theme.color.textGhost,
-            Size = UDim2.new(1, 0, 0, 28),
+            Position = UDim2.fromOffset(titleLeft, 0),
+            Size = UDim2.new(1, -(titleLeft + 30), 1, 0),
             TextYAlignment = Enum.TextYAlignment.Bottom,
-            LayoutOrder = #self._sections * 100 + 1,
-            ZIndex = 4,
-            Parent = self._nav.frame,
+            TextTruncate = Enum.TextTruncate.AtEnd,
+            ZIndex = 5,
+            Parent = header,
         })
-        Util.padding(section.header, 0, 0, 5, 11)
+
+        -- The count is the whole point of folding: it says what is in there
+        -- without opening it.
+        section.count = Primitives.label({
+            Text = '',
+            TextSize = Theme.text.tiny,
+            TextColor3 = Theme.color.textGhost,
+            TextXAlignment = Enum.TextXAlignment.Right,
+            Position = UDim2.new(1, -22, 0, 0),
+            Size = UDim2.fromOffset(16, 28),
+            TextYAlignment = Enum.TextYAlignment.Bottom,
+            ZIndex = 5,
+            Parent = header,
+        })
 
         self._sections[#self._sections + 1] = section
+
+        --- Show or hide every page row in this section.
+        -- @param on boolean
+        -- @param silent boolean|nil  skip the chevron turn, for a restore
+        function section:setCollapsed(on, silent)
+            if not self.collapsible then
+                on = false
+            end
+            self.collapsed = on and true or false
+            for _, page in ipairs(self.pages) do
+                if page.navRow then
+                    page.navRow.Visible = not self.collapsed
+                end
+            end
+            self.chevron.rotate(self.collapsed and -90 or 0)
+            self.count.Text = self.collapsed and tostring(#self.pages) or ''
+            if not silent and self._window then
+                -- A folded section must not leave the open page hidden behind
+                -- it, so selection moves to the first page that is still on
+                -- screen. Without this the content pane keeps showing a page
+                -- whose row is gone, which reads as the hub being stuck.
+                if self.collapsed and self._window._active then
+                    for _, page in ipairs(self.pages) do
+                        if page == self._window._active then
+                            self._window:_selectFirstVisible()
+                            break
+                        end
+                    end
+                end
+            end
+            return self.collapsed
+        end
+
+        function section:isCollapsed()
+            return self.collapsed == true
+        end
+
+        if section.collapsible then
+            local hit = Primitives.hit(header, 6)
+            self._maid:give(hit.Activated:Connect(function()
+                section:setCollapsed(not section.collapsed)
+            end))
+            self._maid:give(Util.hover(hit, function()
+                section.title.TextColor3 = Theme.color.textDim
+                section.chevron.repaint(Theme.color.textDim)
+            end, function()
+                section.title.TextColor3 = Theme.color.textGhost
+                section.chevron.repaint(Theme.color.textGhost)
+            end))
+        end
 
         --- Add a page to this section. Returns the Page.
         function section:addPage(title, pageOptions)
@@ -657,7 +753,40 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
         end
 
         section._window = self
+        if section.collapsed then
+            section:setCollapsed(true, true)
+        end
         return section
+    end
+
+    --- Put marks on every rail row that has one and is still showing a dot.
+    --- Called when the fetch finishes; cheap and safe to call again.
+    -- @return number how many rows gained a mark on this pass
+    function Window:refreshMarks()
+        local applied = 0
+        for _, entry in ipairs(self._navButtons or {}) do
+            if entry.applyMark and entry.applyMark() then
+                applied = applied + 1
+                entry.paint()
+            end
+        end
+        return applied
+    end
+
+    --- Move to the first page whose rail row is on screen. Used when folding
+    --- a section hides the page that was open.
+    function Window:_selectFirstVisible()
+        for _, section in ipairs(self._sections or {}) do
+            if not section.collapsed then
+                for _, page in ipairs(section.pages or {}) do
+                    if page.navRow and page.navRow.Visible then
+                        self:selectPage(page)
+                        return page
+                    end
+                end
+            end
+        end
+        return nil
     end
 
     function Window._addPage(self, section, title, pageOptions)
@@ -725,6 +854,20 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
         dot.frame.ZIndex = 5
         dot.frame.Parent = row
 
+        -- The mark, when one has been fetched. Marks arrive off the main
+        -- thread a moment after the window opens, so the dot is built first
+        -- and stays as the fallback: a row never waits on a download.
+        local markHolder = Util.new('Frame', {
+            Size = UDim2.fromOffset(14, 14),
+            Position = UDim2.new(0, 8, 0.5, 0),
+            AnchorPoint = Vector2.new(0, 0.5),
+            BackgroundTransparency = 1,
+            BorderSizePixel = 0,
+            ZIndex = 5,
+            Visible = false,
+            Parent = row,
+        })
+
         local label = Primitives.label({
             Text = tostring(title),
             TextSize = Theme.text.body,
@@ -744,14 +887,39 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
             label = label,
             dot = dot,
             border = rowBorder,
+            markName = pageOptions.mark,
+            markHolder = markHolder,
+            mark = nil,
         }
+
+        --- Swap the dot for an uploaded mark, once one exists. Safe to call
+        --- repeatedly; it builds at most one mark per row and does nothing
+        --- when the mark has not been fetched.
+        function entry.applyMark()
+            if entry.mark or not entry.markName or not Icons then
+                return false
+            end
+            local built = Icons.image(entry.markName, 14, Theme.color.textGhost)
+            if not built then
+                return false
+            end
+            built.frame.ZIndex = 5
+            built.frame.Parent = markHolder
+            entry.mark = built
+            markHolder.Visible = true
+            dot.frame.Visible = false
+            return true
+        end
 
         function entry.paint()
             local active = self._active == page
             label.TextColor3 = active and Theme.color.text or Theme.color.textDim
             label.Font = active and Theme.font.medium or Theme.font.regular
+            if entry.mark then
+                entry.mark.repaint(active and Theme.color.accent or Theme.color.textGhost)
+            end
             dot.repaint(active and Theme.color.accent or Theme.color.textGhost)
-            dot.setGlow(active)
+            dot.setGlow(active and not entry.mark)
             activeBar.BackgroundColor3 = Theme.color.accent
             activeBar.BackgroundTransparency = active and 0 or 1
             row.BackgroundColor3 = Theme.color.stroke
@@ -776,9 +944,20 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
 
         page.navRow = row
         self._navButtons[#self._navButtons + 1] = entry
+        entry.applyMark()
         entry.paint()
 
-        if not self._active then
+        -- A page added to a folded section stays folded away, and the header
+        -- count follows it. Otherwise the first tab registered after a fold
+        -- pops out on its own.
+        if section.collapsed then
+            row.Visible = false
+            if section.count then
+                section.count.Text = tostring(#section.pages)
+            end
+        end
+
+        if not self._active and row.Visible then
             self:selectPage(page)
         end
 
@@ -1175,7 +1354,13 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify)
                     if show and not clearing then pageMatches = pageMatches + 1 end
                 end
                 if page.navRow then
-                    page.navRow.Visible = clearing or (pageMatches > 0)
+                    -- Clearing the box puts the rail back how it was, folds
+                    -- included. A match inside a folded section still shows
+                    -- its row while the search is live, which is the only way
+                    -- to find a setting you have folded away.
+                    page.navRow.Visible = clearing
+                        and not section.collapsed
+                        or (pageMatches > 0)
                 end
                 if not clearing and pageMatches > 0 then
                     pageHit[page] = math.max(pageHit[page] or 0, pageMatches)

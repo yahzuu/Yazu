@@ -156,6 +156,115 @@ Theme.motion = {
     dir    = Enum.EasingDirection.Out,
 }
 
+-- ── presets ───────────────────────────────────────────────────
+--
+-- rin picked the Tactical look off the mockups: the dense monospace idiom
+-- that Neverlose, Seere, Obelus and Specter all share. It is not a recolour
+-- of Aurora -- the type is monospace, the corners are nearly square, the
+-- spacing is tighter and the ladder is two sizes smaller, which is what
+-- makes it fit three columns where Aurora fits two.
+--
+-- Aurora is kept because it is what every screenshot in the thread so far
+-- was taken against, and because a look is a preference rather than a
+-- correctness matter. Theme.setPreset swaps between them at runtime.
+
+local PRESETS = {}
+
+PRESETS.aurora = {
+    color = {
+        ground = Color3.fromRGB(11, 11, 13),
+        panel = Color3.fromRGB(20, 20, 23),
+        panelDeep = Color3.fromRGB(14, 14, 16),
+        rail = Color3.fromRGB(14, 14, 16),
+        sunken = Color3.fromRGB(26, 26, 30),
+        stroke = Color3.fromRGB(35, 35, 39),
+        strokeLit = Color3.fromRGB(48, 48, 54),
+        text = Color3.fromRGB(233, 233, 236),
+        textDim = Color3.fromRGB(155, 155, 162),
+        textFaint = Color3.fromRGB(138, 138, 146),
+        textGhost = Color3.fromRGB(122, 122, 130),
+        accent = Color3.fromRGB(61, 220, 132),
+    },
+    radius = { window = 12, card = 10, control = 7, check = 5, chip = 999 },
+    text = { title = 22, heading = 14, body = 14, label = 13, small = 12, tiny = 11, stat = 22, mono = 12 },
+    pad = { card = 12, cardTop = 12, page = 16, rail = 10, gap = 11, gapTight = 7, gapRow = 8, gapLabel = 6 },
+    size = { railWidth = 186, headerHeight = 68, rowHeight = 22, navHeight = 30 },
+    font = { regular = Enum.Font.Gotham, medium = Enum.Font.GothamMedium, bold = Enum.Font.GothamBold },
+}
+
+PRESETS.tactical = {
+    color = {
+        ground = Color3.fromRGB(10, 10, 12),
+        panel = Color3.fromRGB(13, 13, 17),
+        panelDeep = Color3.fromRGB(17, 17, 21),
+        rail = Color3.fromRGB(17, 17, 21),
+        sunken = Color3.fromRGB(21, 21, 26),
+        stroke = Color3.fromRGB(35, 35, 43),
+        strokeLit = Color3.fromRGB(52, 52, 63),
+        text = Color3.fromRGB(230, 230, 238),
+        textDim = Color3.fromRGB(176, 176, 186),
+        textFaint = Color3.fromRGB(138, 138, 150),
+        textGhost = Color3.fromRGB(110, 110, 122),
+        accent = Color3.fromRGB(179, 136, 255),
+    },
+    -- Nearly square. Seere and Obelus draw a groupbox as a 1px rectangle
+    -- with the title notched into the top edge; a 10px corner makes that
+    -- read as a card instead, which is the whole difference.
+    radius = { window = 3, card = 2, control = 2, check = 2, chip = 2 },
+    -- Two sizes down across the board. 14px Gotham and 12px Code occupy
+    -- about the same width, so the monospace does not cost anything here.
+    text = { title = 15, heading = 12, body = 12, label = 11, small = 11, tiny = 10, stat = 18, mono = 11 },
+    pad = { card = 9, cardTop = 10, page = 11, rail = 8, gap = 9, gapTight = 5, gapRow = 5, gapLabel = 4 },
+    size = { railWidth = 168, headerHeight = 52, rowHeight = 19, navHeight = 25 },
+    font = { regular = Enum.Font.Code, medium = Enum.Font.Code, bold = Enum.Font.Code },
+}
+
+Theme.preset = 'tactical'
+
+--- Names of the looks this ships with. Pure.
+function Theme.presets()
+    local out = {}
+    for name in pairs(PRESETS) do
+        out[#out + 1] = name
+    end
+    table.sort(out)
+    return out
+end
+
+--- Is this a look we have? Pure.
+function Theme.hasPreset(name)
+    return type(name) == 'string' and PRESETS[string.lower(name)] ~= nil
+end
+
+--- Switch the whole look. Widgets already on screen repaint their colours
+--- but keep the size they were built at, so this is best called before the
+--- window opens; the UI Settings control says so.
+-- @param name string 'tactical' or 'aurora'
+-- @return boolean ok, string|nil why
+function Theme.setPreset(name)
+    if type(name) ~= 'string' then
+        return false, 'setPreset expects a string'
+    end
+    local key = string.lower(name)
+    local preset = PRESETS[key]
+    if not preset then
+        return false, 'no such preset: ' .. name
+    end
+    for group, values in pairs(preset) do
+        local target = Theme[group]
+        if type(target) == 'table' then
+            for field, value in pairs(values) do
+                target[field] = value
+            end
+        end
+    end
+    Theme.preset = key
+    -- The accent carries its derived shades, so it goes through the accent
+    -- path rather than being written straight in.
+    Theme.setAccent(preset.color.accent)
+    return true
+end
+
 -- ── accent swapping ───────────────────────────────────────────
 
 local repainters = {}
@@ -209,6 +318,11 @@ function Theme.accentHex()
         math.floor(c.B * 255 + 0.5))
 end
 
+--- Apply the shipped default look. Called once at load, below.
+local function applyDefaultPreset()
+    Theme.setPreset(Theme.preset)
+end
+
 --- Parse a hex string back into a Color3. Returns nil on a malformed string.
 function Theme.fromHex(hex)
     if type(hex) ~= 'string' then
@@ -226,5 +340,7 @@ function Theme.fromHex(hex)
     end
     return Color3.fromRGB(r, g, b)
 end
+
+applyDefaultPreset()
 
 return Theme

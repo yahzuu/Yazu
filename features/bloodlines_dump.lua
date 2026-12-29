@@ -123,8 +123,9 @@ return function(State, Tabs, Services, Library)
     local ui = State.BloodlinesUI
     local G = ui and ui.Reports
     if not G then
-        if not Tabs.bloodlines then return end
-        G = Tabs.bloodlines:AddRightGroupbox('Full Dump')
+        local Tab = Tabs.blSafety or Tabs.bloodlines
+        if not Tab then return end
+        G = Tab:AddRightGroupbox('Full Dump')
     end
 
     local function notify(msg) pcall(function() Library:Notify('[BL dump] ' .. msg, 6) end) end

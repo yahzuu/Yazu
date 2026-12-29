@@ -99,7 +99,7 @@ return function(load)
         return page
     end
 
-    local WindowClass = load('ui/Window.lua')(Theme, Util, Primitives, Glyph, Page, Notify)
+    local WindowClass = load('ui/Window.lua')(Theme, Util, Primitives, Glyph, Page, Notify, Icons)
     local Tabbox = load('ui/Tabbox.lua')(Theme, Util, Primitives, Glyph, Card)
 
     Library.Card = Card
@@ -239,6 +239,10 @@ return function(load)
                 end
                 warn(string.format('[yazu-ui] tab marks: %d of %d loaded, first failure %s',
                     got, total, tostring(first)))
+            end
+            -- Rows built before the fetch finished are still showing a dot.
+            if self.window and self.window.refreshMarks then
+                pcall(function() self.window:refreshMarks() end)
             end
             if onDone then pcall(onDone, got, total, errs) end
         end)

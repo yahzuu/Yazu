@@ -212,8 +212,9 @@ return function(State, Tabs, Services, Library)
     local ui = State.BloodlinesUI
     local G = ui and ui.Recorder
     if not G then
-        if not Tabs.bloodlines then return end
-        G = Tabs.bloodlines:AddRightGroupbox('Recorder')
+        local Tab = Tabs.blRecorder or Tabs.bloodlines
+        if not Tab then return end
+        G = Tab:AddRightGroupbox('Recorder')
     end
 
     -- ============================================================
