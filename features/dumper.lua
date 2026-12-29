@@ -347,11 +347,15 @@ task.spawn(function()
     --- Walk there, then wait for the thing worth measuring to stream in.
     --- Returns whether it arrived, and how long the wait took.
     local function surveyTo(spot)
-        local travel = State and State.BloodlinesTravelTo
-        if type(travel) ~= 'function' then
+        -- bloodlines.lua already publishes a mover-locked travel call, so
+        -- this uses that rather than a second one of its own. 'manual' is
+        -- the owner, which is what a retreat in progress will yield to.
+        local travelFn = State and State.BloodlinesTravel
+        if type(travelFn) ~= 'function' then
             stage('no travel function published, cannot move to ' .. spot.name)
             return false, 0
         end
+        local function travel(cf) return travelFn('manual', cf) end
         local moved = travel(spot.cf)
         stage('travel to ' .. spot.name .. ': ' .. tostring(moved))
         if not moved then return false, 0 end
