@@ -1528,6 +1528,85 @@ function D.itemIcon(name, gm)
     return 'rbxassetid://' .. id
 end
 
+-- ── ZONE ICONS ──────────────────────────────────────────────────
+--  rin asked for the game's icons three times. The world save could not
+--  answer it: 494 named images, every one UI furniture, and no table
+--  mapping a name to a picture. Dumping the live GUI tree found four
+--  village pictures under Mainframe.VillagesWidget.Villages.<name>, and
+--  the path to the rest:
+--
+--      TravelFrame.LocationImage.Image = "rbxassetid://"
+--          .. GameManager.TeleportLocations[Data.TextLabel.Text].ID
+--
+--  CONFIRMED, lifted whole out of GameManager.TeleportLocations in the
+--  2026-12-28 client dump: every travel destination's own icon, with the
+--  order the game lists them in. Same shape as the item icons, which came
+--  off GameManager.Items[Key].ID.
+D.ZoneIcons = {
+    ['Sorythia Village'] = { order = 1, id = '120245146510972' },
+    ['Windy Plains 1'] = { order = 2, id = '100358228611442' },
+    ['Windy Plains 2'] = { order = 3, id = '112962419707859' },
+    ['Windy Plains 3'] = { order = 4, id = '84306848572861' },
+    ['Rosemary Pit'] = { order = 5, id = '102889024477564' },
+    ['Biyo Bay'] = { order = 6, id = '120610074012701' },
+    ['Passageway'] = { order = 7, id = '74738255831148' },
+    ['The Oasis'] = { order = 8, id = '111864290620247' },
+    ['Durana Village'] = { order = 9, id = '137985919114403' },
+    ['Serpent\'s Cove Entrance'] = { order = 10, id = '83752704924082' },
+    ['Foot Of The Serpent\'s Cove'] = { order = 11, id = '132933413624819' },
+    ['Training Grounds'] = { order = 12, id = '126580943447476' },
+    ['Rain Village'] = { order = 13, id = '129704568751029' },
+    ['Fort Mello'] = { order = 14, id = '92052966490139' },
+    ['Rose Bay'] = { order = 15, id = '117377012257969' },
+    ['The Expanse'] = { order = 16, id = '92311183277030' },
+    ['Combat Hall'] = { order = 17, id = '107129252076329' },
+    ['Chakra\'s Edge'] = { order = 18, id = '131195564872143' },
+    ['Arctic Cove'] = { order = 19, id = '121564356496207' },
+    ['Twin Peaks'] = { order = 20, id = '111716183207251' },
+    ['The Ascent'] = { order = 21, id = '84825746139376' },
+    ['Permafrost Plain'] = { order = 22, id = '116559165131306' },
+    ['Snow Village'] = { order = 23, id = '84104697094050' },
+    ['Flaming Depths'] = { order = 24, id = '125083928096267' },
+}
+
+-- CONFIRMED by dumping the running client's GUI on 2026-12-29: the village
+-- crest each one draws in Mainframe.VillagesWidget.Villages.<name>.ImageLabel.
+-- These are not in TeleportLocations, which carries the village's travel
+-- destination picture instead, so both are kept.
+D.VillageCrests = {
+    ['Sorythia'] = '94457003614194',
+    ['Durana'] = '77422196808719',
+    ['Rain'] = '81667940481416',
+    ['Snow'] = '76612503113745',
+}
+
+--- 'rbxassetid://...' for a travel destination, or nil when the game has no
+--- picture for that name. nil, not a placeholder: a missing icon has to be
+--- distinguishable from one that failed to load.
+function D.zoneIcon(name)
+    if type(name) ~= 'string' or name == '' then return nil end
+    local row = D.ZoneIcons[name]
+    if row then return 'rbxassetid://' .. row.id end
+    local crest = D.VillageCrests[name]
+    if crest then return 'rbxassetid://' .. crest end
+    -- 'Durana' should find 'Durana Village', because the village widget and
+    -- the travel list name the same place two ways.
+    local lowered = string.lower(name)
+    for key, row2 in pairs(D.ZoneIcons) do
+        if string.find(string.lower(key), lowered, 1, true) then
+            return 'rbxassetid://' .. row2.id
+        end
+    end
+    return nil
+end
+
+function D.zoneNames()
+    local out = {}
+    for key in pairs(D.ZoneIcons) do out[#out + 1] = key end
+    table.sort(out, function(a, b) return D.ZoneIcons[a].order < D.ZoneIcons[b].order end)
+    return out
+end
+
 State.BloodlinesData = D
 
 return D
