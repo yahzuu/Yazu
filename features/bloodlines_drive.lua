@@ -21,7 +21,7 @@ local Toggles = getgenv().Toggles
 local Players = Services and Services.Players or game:GetService('Players')
 local LocalPlayer = Players.LocalPlayer
 
-local DRIVE_BUILD = 'd5'
+local DRIVE_BUILD = 'd6'
 local TRIGGER = 'Yazu/run_feature_check.txt'
 local REPORT = 'Yazu/feature_check.txt'
 local SETTLE = 60
@@ -225,6 +225,50 @@ local function checkItemTeleport()
 end
 
 --- Run a farm toggle for a while and report what changed while it was on.
+--- Why an empty run was empty. rin asked for this by name: whether the boss
+--- is up, what health it is on, and how long it has been down.
+local function sayBossCensus(names)
+    local watch = State.BloodlinesBossWatch
+    if type(watch) ~= 'function' then
+        say('  boss census unavailable: the hub did not publish it')
+        return
+    end
+    local rows = watch(names)
+    if #rows == 0 then
+        say('  boss census: this hub has not seen a single Combat NPC yet')
+        return
+    end
+    say('  boss census (' .. #rows .. '):')
+    for _, row in ipairs(rows) do
+        local parts = { '    ', row.name, ': ' }
+        if row.neverSeen then
+            parts[#parts + 1] = 'never seen in this world by this hub'
+        else
+            parts[#parts + 1] = row.present and 'standing' or 'not in the world'
+            parts[#parts + 1] = ', ' .. tostring(row.state)
+            if row.hp and row.maxHp then
+                parts[#parts + 1] = string.format(', %d / %d HP', math.floor(row.hp), math.floor(row.maxHp))
+            end
+            if row.secondsDown then
+                parts[#parts + 1] = string.format(', down for %ds', row.secondsDown)
+            end
+            if row.secondsSinceSeen and not row.present then
+                parts[#parts + 1] = string.format(', last seen %ds ago', row.secondsSinceSeen)
+            end
+        end
+        say(table.concat(parts))
+    end
+end
+
+--- The farm's own words for what it is doing, which is the thing a distance of
+--- zero does not tell you.
+local function farmStatus(key)
+    local read = State.BloodlinesStatus
+    if type(read) ~= 'function' then return nil end
+    local all = read()
+    return type(all) == 'table' and all[key] or nil
+end
+
 local function checkFarm(label, flag, seconds, extras)
     say('')
     say('== ' .. label)
@@ -243,6 +287,20 @@ local function checkFarm(label, flag, seconds, extras)
 
     for _, note in ipairs(whatIsHolding()) do say('  ' .. note) end
 
+    local statusKey = (flag == 'BL_AutoFarm') and 'farm'
+        or (flag == 'BL_AutoHarvest') and 'fruit' or nil
+    if flag == 'BL_AutoFarm' then
+        local picked = Options.BL_TargetFilter and Options.BL_TargetFilter.Value
+        local names = {}
+        if type(picked) == 'table' then
+            for key, on in pairs(picked) do
+                if on == true and type(key) == 'string' then names[#names + 1] = key end
+            end
+        end
+        say('  boss filter: ' .. (#names > 0 and table.concat(names, ', ') or 'any boss'))
+        sayBossCensus(names)
+    end
+
     local moved, waited = 0, 0
     local last = before
     while waited < seconds do
@@ -255,8 +313,10 @@ local function checkFarm(label, flag, seconds, extras)
         -- A heartbeat, because the last run stopped writing in the middle
         -- of this loop and there was no way to tell where it died.
         if waited % 20 == 0 then
+            local reason = statusKey and farmStatus(statusKey) or nil
             say('  ' .. waited .. 's: ' .. string.format('%.1f', moved)
-                .. ' studs so far, character ' .. (now and 'alive' or 'gone'))
+                .. ' studs so far, character ' .. (now and 'alive' or 'gone')
+                .. (reason and (' -- ' .. reason) or ''))
         end
     end
 
@@ -265,6 +325,9 @@ local function checkFarm(label, flag, seconds, extras)
     for _, extra in ipairs(extras or {}) do toggleOff(extra) end
 
     say('  walked: ' .. string.format('%.1f', moved) .. ' studs over ' .. waited .. 's')
+    if statusKey then
+        say('  the farm\'s last word: ' .. tostring(farmStatus(statusKey) or 'nothing written'))
+    end
     if itemsBefore and itemsAfter then
         say('  items picked up: ' .. tostring(itemsAfter - itemsBefore))
     else

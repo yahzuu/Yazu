@@ -3646,6 +3646,17 @@ do
     -- Everything it needs is here: force a retreat, ask whether one is running,
     -- and be told when the character is back.
     local returnWatchers = {}
+    -- The feature check could see how far the character walked and nothing
+    -- about why. The farm writes its own reason into rt.status every pass, and
+    -- that string is the difference between "0.0 studs" and "0.0 studs because
+    -- no boss is loaded".
+    State.BloodlinesStatus = function()
+        local out = {}
+        for key, value in pairs(rt.status or {}) do
+            if type(value) == 'string' then out[key] = value end
+        end
+        return out
+    end
     State.BloodlinesSafety = {
         force = function(why)
             if safety.active then return false end
@@ -10001,6 +10012,166 @@ do
             if toggle and toggle.Value == true then pcall(function() toggle:SetValue(false) end) end
         end
     end)
+end
+
+-- ================================================================
+--  BOSS WATCH
+--  rin: "a boss that won't spawn -- figure that out yourself, see how long
+--  it's been down or knocked, if it's up and alive, find its HP."
+--
+--  The client carries no respawn timer. Searched the whole 18 MB decompile
+--  for RespawnTime, RespawnAt, KilledAt, DeathTime, TimeOfDeath, NextSpawn,
+--  SpawnTime, RespawnDelay, DeadTime and NPCRespawn: zero hits, every one of
+--  them. A Combat NPC's table carries MaxHealth, NPCType, InstantDeath and
+--  the Combat block, and nothing temporal at all. Respawning is server side
+--  and the client is never told when.
+--
+--  So nothing here predicts a respawn. It measures instead: every five
+--  seconds it writes down which bosses are standing, what health they are
+--  on, and the moment each one stopped being there. "Down for 14 minutes" is
+--  then a thing that was observed, not a thing that was guessed, and a farm
+--  that found nothing can say which boss it was waiting on and for how long.
+--
+--  Kept on disk so a reload does not reset the clock, which would make every
+--  boss look freshly down the moment the hub restarts.
+do
+    local WATCH_FILE = 'Yazu/bloodlines_boss_watch.json'
+    rt.bossSeen = {}
+    local dirty, savedAt = false, 0
+
+    local function loadWatch()
+        if type(readfile) ~= 'function' or type(isfile) ~= 'function' then return end
+        local okFile, exists = pcall(isfile, WATCH_FILE)
+        if not (okFile and exists) then return end
+        local okRead, body = pcall(readfile, WATCH_FILE)
+        if not okRead then return end
+        local okJson, data = pcall(function() return HttpService:JSONDecode(body) end)
+        if not okJson or type(data) ~= 'table' then return end
+        for name, row in pairs(data) do
+            if type(name) == 'string' and type(row) == 'table' then
+                rt.bossSeen[name] = {
+                    aliveAt = tonumber(row.aliveAt),
+                    seenAt = tonumber(row.seenAt),
+                    downAt = tonumber(row.downAt),
+                    hp = tonumber(row.hp),
+                    maxHp = tonumber(row.maxHp),
+                    state = type(row.state) == 'string' and row.state or nil,
+                }
+            end
+        end
+    end
+
+    local function saveWatch()
+        if type(writefile) ~= 'function' then return end
+        local okJson, json = pcall(function() return HttpService:JSONEncode(rt.bossSeen) end)
+        if not okJson then return end
+        pcall(function() if type(isfolder) == 'function' and not isfolder('Yazu') then makefolder('Yazu') end end)
+        pcall(writefile, WATCH_FILE, json)
+        dirty = false
+    end
+
+    pcall(loadWatch)
+
+    --- What the game itself says about one model, with nothing inferred.
+    --- Knocked and Stunned come from the model's own Settings folder, which is
+    --- where the server publishes them.
+    local function stateOf(model, hum)
+        if flagOf(model, 'Knocked') == true then return 'knocked' end
+        if hum.Health <= 0 then return 'dead' end
+        if flagOf(model, 'Stunned') == true then return 'stunned' end
+        return 'alive'
+    end
+
+    connect(RunService.Heartbeat, function()
+        local now = os.time()
+        if now - (rt.bossWatchAt or 0) < 5 then return end
+        rt.bossWatchAt = now
+
+        local standing = {}
+        eachNpc(function(model, kind)
+            if kind ~= BUILD.NPCCombat then return end
+            local hum = model:FindFirstChildOfClass('Humanoid')
+            if not hum then return end
+            local name = Pure.stripNumericSuffix(model.Name)
+            standing[name] = true
+            local row = rt.bossSeen[name]
+            if not row then
+                row = {}
+                rt.bossSeen[name] = row
+            end
+            row.seenAt = now
+            row.hp = hum.Health
+            row.maxHp = hum.MaxHealth
+            row.state = stateOf(model, hum)
+            if row.state == 'alive' then
+                row.aliveAt = now
+                row.downAt = nil
+            elseif row.downAt == nil then
+                row.downAt = now
+            end
+            dirty = true
+        end)
+
+        -- A boss that was standing and is not in the world any more went down
+        -- between this pass and the last one. The stamp is what makes the wait
+        -- measurable, so it is only written once.
+        for name, row in pairs(rt.bossSeen) do
+            if not standing[name] and row.downAt == nil then
+                row.downAt = now
+                row.state = 'gone'
+                dirty = true
+            end
+        end
+
+        if dirty and now - savedAt > 30 then
+            savedAt = now
+            saveWatch()
+        end
+    end)
+
+    --- One line per boss, for the feature check and for anything else that has
+    --- to explain an empty run. Never invents a row: a boss this hub has not
+    --- seen in this world says exactly that.
+    State.BloodlinesBossWatch = function(names)
+        local out = {}
+        local wanted = {}
+        if type(names) == 'table' then
+            for _, name in ipairs(names) do wanted[Pure.stripNumericSuffix(name)] = true end
+        end
+        local now = os.time()
+        local live = {}
+        eachNpc(function(model, kind)
+            if kind == BUILD.NPCCombat then
+                live[Pure.stripNumericSuffix(model.Name)] = model
+            end
+        end)
+        for name, row in pairs(rt.bossSeen) do
+            if next(wanted) == nil or wanted[name] then
+                local model = live[name]
+                local hum = model and model:FindFirstChildOfClass('Humanoid')
+                out[#out + 1] = {
+                    name = name,
+                    present = model ~= nil,
+                    hp = hum and hum.Health or row.hp,
+                    maxHp = hum and hum.MaxHealth or row.maxHp,
+                    state = (model and hum) and stateOf(model, hum) or (row.state or 'gone'),
+                    secondsSinceSeen = row.seenAt and (now - row.seenAt) or nil,
+                    secondsSinceAlive = row.aliveAt and (now - row.aliveAt) or nil,
+                    secondsDown = row.downAt and (now - row.downAt) or nil,
+                }
+            end
+        end
+        -- A name that was asked for and has never been seen still gets a row,
+        -- because "never seen in this world" is the answer to why a farm found
+        -- nothing, and leaving it out would look like the boss was fine.
+        for name in pairs(wanted) do
+            if rt.bossSeen[name] == nil then
+                out[#out + 1] = { name = name, present = false, state = 'never seen', neverSeen = true }
+            end
+        end
+        table.sort(out, function(a, b) return a.name < b.name end)
+        return out
+    end
 end
 
 task.delay(3, function()
