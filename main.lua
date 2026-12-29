@@ -285,6 +285,56 @@ local function recordLoad(path, ok, err, attempts, taken)
     }
 end
 
+-- ── Feature cleanups ──────────────────────────────────────────
+--  A feature file may return a function that undoes what it did. They are
+--  collected here and run on unload, and they are also parked in the shared
+--  environment so that a LATER run can clean up after an earlier one: an
+--  instance that was never asked to unload cannot clean itself, and before
+--  tonight nothing else could either.
+local CLEANUP_KEY = 'YAZU_FEATURE_CLEANUPS'
+local cleanups = {}
+
+local function keepCleanup(path, returned)
+    if type(returned) ~= 'function' then return returned end
+    cleanups[#cleanups + 1] = { path = path, fn = returned }
+    return returned
+end
+
+--- Run every cleanup a previous run left parked, before this run adds its
+--- own. Returns how many were run, which the self-check reports: a number
+--- above zero means a previous run really had been leaking.
+local function sweepPreviousRun()
+    local g = (type(getgenv) == 'function' and getgenv()) or _G
+    local parked = g[CLEANUP_KEY]
+    g[CLEANUP_KEY] = nil
+    if type(parked) ~= 'table' then return 0 end
+    local ran = 0
+    for _, entry in ipairs(parked) do
+        if type(entry) == 'table' and type(entry.fn) == 'function' then
+            local ok = pcall(entry.fn)
+            if ok then ran = ran + 1 end
+        end
+    end
+    if ran > 0 then
+        print('[Yazu] swept ' .. ran .. ' leftover feature cleanup(s) from a previous run')
+    end
+    return ran
+end
+
+local SWEPT = sweepPreviousRun()
+
+local function runCleanups()
+    local ran = 0
+    for index = #cleanups, 1, -1 do
+        local entry = cleanups[index]
+        if type(entry.fn) == 'function' and pcall(entry.fn) then ran = ran + 1 end
+    end
+    cleanups = {}
+    local g = (type(getgenv) == 'function' and getgenv()) or _G
+    g[CLEANUP_KEY] = nil
+    return ran
+end
+
 local function safeLoad(path)
     -- xpcall rather than pcall: a traceback says which call reached the
     -- failing line, which a bare message does not. The self-check writes
@@ -293,7 +343,18 @@ local function safeLoad(path)
     local taken = pinTables()
     local trace
     local ok, err = xpcall(function()
-        load(path)(State, Tabs, Services, Library)
+        -- THE 2 FPS FAULT, 2026-12-29. This line used to be
+        --     load(path)(State, Tabs, Services, Library)
+        -- with the return value thrown on the floor. Every feature file ends
+        -- with `return function() ... disconnect ... end`, and not one of
+        -- those was ever called. A reload unloaded the UI and left every
+        -- feature's Heartbeat and RenderStepped connection running, so each
+        -- reload stacked another full set on top of the last. Seven runs were
+        -- alive in rin's VM and the game was at 2 FPS with the CPU pinned,
+        -- which is exactly what hundreds of orphaned per-frame callbacks
+        -- look like. He guessed it himself: "maybe you forgot to unload the
+        -- previous scripts".
+        keepCleanup(path, load(path)(State, Tabs, Services, Library))
     end, function(message)
         trace = debug and debug.traceback and debug.traceback(tostring(message), 2) or nil
         return message
@@ -331,10 +392,15 @@ local function safeLoadRetry(path, tries)
         return false
     end
     local taken = pinTables()
-    local ok, err = pcall(fn, State, Tabs, Services, Library)
-    recordLoad(path, ok, err, 1, taken)
+    -- pcall returns (true, <what the function returned>) on success and
+    -- (false, <error>) on failure, so the second value is the cleanup OR the
+    -- error and which one depends on the first. Spelled out, because reading
+    -- a cleanup out of the third slot is a silent no-op.
+    local ok, result = pcall(fn, State, Tabs, Services, Library)
+    if ok then keepCleanup(path, result) end
+    recordLoad(path, ok, ok and nil or result, 1, taken)
     if not ok then
-        warn('[Yazu] ' .. path .. ' failed: ' .. tostring(err))
+        warn('[Yazu] ' .. path .. ' failed: ' .. tostring(result))
     end
     return ok
 end
@@ -708,6 +774,40 @@ local function selfCheck()
         .. table.concat(State.YazuRunPlaces or {}, ', ')
     lines[#lines + 1] = 'features that found the tables replaced: '
         .. tostring(State.YazuTablesTaken)
+
+    -- The two numbers that would have caught the 2 FPS fault on the first
+    -- reload instead of the seventh.
+    --
+    -- "cleanups held" is how many feature files handed back a function that
+    -- undoes their work. Fewer than the number of features that return one
+    -- means some are not being collected, which is the fault itself.
+    --
+    -- "swept from a previous run" is how many an earlier run had left parked
+    -- and this run has just executed. Anything above zero means that run
+    -- really was leaking, and the number says how much.
+    lines[#lines + 1] = 'cleanups held: ' .. tostring(#cleanups)
+        .. ', swept from a previous run: ' .. tostring(SWEPT)
+
+    -- What is actually connected to the per-frame signals, which is the thing
+    -- the player feels. getconnections is an executor function and is absent
+    -- on some of them, so a missing count says so rather than reading as 0.
+    if type(getconnections) == 'function' then
+        local RunServiceLocal = game:GetService('RunService')
+        local counts = {}
+        for _, name in ipairs({ 'Heartbeat', 'RenderStepped', 'Stepped', 'PreRender', 'PreSimulation' }) do
+            local ok, list = pcall(function() return getconnections(RunServiceLocal[name]) end)
+            if ok and type(list) == 'table' then
+                counts[#counts + 1] = name .. ' ' .. #list
+            end
+        end
+        lines[#lines + 1] = 'per-frame connections in this client: '
+            .. (#counts > 0 and table.concat(counts, ', ') or 'none readable')
+        lines[#lines + 1] = '  (the game has its own; a number climbing across'
+            .. ' reloads is this hub leaking)'
+    else
+        lines[#lines + 1] = 'per-frame connections: getconnections is not'
+            .. ' available on this executor, so they cannot be counted'
+    end
     local takenPaths = {}
     for _, entry in ipairs(State.YazuLoads or {}) do
         if entry.taken then
@@ -771,6 +871,23 @@ local function selfCheck()
     return table.concat(lines, '\n')
 end
 
+-- Parked where a later run can find them, and wired to the UI's own unload so
+-- that closing the menu does not leave the loops behind either.
+do
+    local g = (type(getgenv) == 'function' and getgenv()) or _G
+    g[CLEANUP_KEY] = cleanups
+    if type(Library.OnUnload) == 'function' then
+        Library:OnUnload(function()
+            local ran = runCleanups()
+            print('[Yazu] unload: ran ' .. ran .. ' feature cleanup(s)')
+        end)
+    end
+end
+
+State.YazuFeatureCleanups = function()
+    return #cleanups, SWEPT
+end
+
 State.YazuSelfCheck = selfCheck
 
 -- ── Reload in place ───────────────────────────────────────────
@@ -787,6 +904,8 @@ State.YazuSelfCheck = selfCheck
 -- The fetch comes first on purpose. Unloading and then failing to download
 -- would leave the session with no hub at all and no way to ask for one.
 local RELOAD_FILE = 'Yazu/run_reload.txt'
+local UNLOAD_FILE = 'Yazu/run_unload.txt'
+local HOP_FILE    = 'Yazu/run_hop.txt'
 
 local function reloadInPlace()
     if type(readfile) ~= 'function' then return false, 'no filesystem' end
@@ -806,11 +925,58 @@ local function reloadInPlace()
         local g = getgenv and getgenv() or _G
         if type(g.GPO_UNLOAD) == 'function' then g.GPO_UNLOAD() end
     end)
+    -- Before the UI goes. Unloading the window does not touch a feature's
+    -- Heartbeat connection, which is how seven runs' worth of per-frame work
+    -- ended up stacked on rin's client.
+    local ran = runCleanups()
+    print('[Yazu] reload: ran ' .. ran .. ' feature cleanup(s)')
     pcall(function() Library:Unload() end)
     task.wait(1)
     task.spawn(chunk)
     return true
 end
+
+--- Unload and stay gone. The reload path always starts a fresh run, which is
+--- wrong when the point is to get the client back to nothing at all.
+local function unloadForGood()
+    local ran = runCleanups()
+    pcall(function()
+        local g = getgenv and getgenv() or _G
+        if type(g.GPO_UNLOAD) == 'function' then g.GPO_UNLOAD() end
+    end)
+    pcall(function() Library:Unload() end)
+    print('[Yazu] unloaded for good, after ' .. ran .. ' feature cleanup(s)')
+    return ran
+end
+
+State.YazuUnload = unloadForGood
+
+--- Leave for another server of the same place. rin asked for the rejoin
+--- himself, because a fresh client is the only thing that clears connections
+--- an earlier run leaked and nothing in this session can reach.
+local function rejoin()
+    local TeleportService = game:GetService('TeleportService')
+    local Players = game:GetService('Players')
+    local player = Players.LocalPlayer
+    if not player then return false, 'no LocalPlayer' end
+    runCleanups()
+    -- The hub's own server picker when it is there, because it avoids the
+    -- server being left and prefers a quiet one. TeleportToPlaceInstance
+    -- would need a JobId this does not have, so plain Teleport is the
+    -- fallback: the platform picks, which is still a different client.
+    local picker = State.BloodlinesHop
+    if type(picker) == 'function' then
+        local ok = pcall(picker)
+        if ok then return true, 'hopped through the hub picker' end
+    end
+    local ok, err = pcall(function()
+        TeleportService:Teleport(game.PlaceId, player)
+    end)
+    if not ok then return false, tostring(err) end
+    return true, 'teleported to another instance of this place'
+end
+
+State.YazuRejoin = rejoin
 
 State.YazuReload = reloadInPlace
 
@@ -819,6 +985,17 @@ task.spawn(function()
         task.wait(5)
         if Library.Unloaded then return end
         if type(readfile) == 'function' then
+            if pcall(readfile, UNLOAD_FILE) then
+                pcall(delfile, UNLOAD_FILE)
+                unloadForGood()
+                return
+            end
+            if pcall(readfile, HOP_FILE) then
+                pcall(delfile, HOP_FILE)
+                local ok, note = rejoin()
+                print('[Yazu] rejoin: ' .. tostring(ok) .. ' -- ' .. tostring(note))
+                return
+            end
             local there = pcall(readfile, RELOAD_FILE)
             if there then
                 pcall(delfile, RELOAD_FILE)

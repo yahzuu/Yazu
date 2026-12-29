@@ -21,7 +21,7 @@ local Toggles = getgenv().Toggles
 local Players = Services and Services.Players or game:GetService('Players')
 local LocalPlayer = Players.LocalPlayer
 
-local DRIVE_BUILD = 'd14'
+local DRIVE_BUILD = 'd15'
 local TRIGGER = 'Yazu/run_feature_check.txt'
 local REPORT = 'Yazu/feature_check.txt'
 local SETTLE = 60
@@ -145,6 +145,33 @@ end
 --  reported every run. The scanner's figures are the interesting part: a
 --  "Nearby" remote whose radius nothing in the client states is answered by
 --  measuring it, and the furthest find is that measurement.
+--  The check that would have caught the 2 FPS fault on the first reload.
+local function checkClientHealth()
+    say('')
+    say('== Client health ==')
+    local read = State.BloodlinesClientHealth
+    if type(read) == 'function' then
+        local ok, line = pcall(read)
+        say('  ' .. (ok and tostring(line) or ('read threw: ' .. tostring(line))))
+    else
+        say('  the client health card is not published on this build')
+    end
+    local cleanups = State.YazuFeatureCleanups
+    if type(cleanups) == 'function' then
+        local ok, held, swept = pcall(cleanups)
+        if ok then
+            say('  feature cleanups held by this run: ' .. tostring(held))
+            say('  cleanups swept from a previous run at startup: ' .. tostring(swept))
+            if (tonumber(swept) or 0) > 0 then
+                say('  a number above zero there means the run before this one'
+                    .. ' really had been leaking, and that many were undone')
+            end
+        end
+    else
+        say('  main.lua does not publish its cleanup count on this build')
+    end
+end
+
 local function checkDrops()
     say('')
     say('== Drop scanner ==')
@@ -784,6 +811,7 @@ local function runChecks()
     checkSubstitution()
     checkServerAge()
     checkGameIcons()
+    checkClientHealth()
     checkStaffWatch()
     checkDrops()
     local mayFarm = checkLifeForce()

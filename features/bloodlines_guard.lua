@@ -41,7 +41,7 @@ return function(State, Tabs, Services, Library)
 
     -- Last-run stamps for the two Heartbeat passes. A table rather than two
     -- locals because this file will grow more of them.
-    local watchAt = { life = 0, staff = 0, census = 0 }
+    local watchAt = { life = 0, staff = 0, census = 0, health = 0 }
 
     local connections = {}
     local function connect(signal, fn)
@@ -663,6 +663,95 @@ return function(State, Tabs, Services, Library)
         end)
     end
 
+
+    -- ================================================================
+    --  CLIENT HEALTH
+    -- ================================================================
+    --  rin, looking at his own monitor: "why is the CPU, like the stats, all
+    --  of that, why are they genuinely so high? And why am I on 2 FPS? ...
+    --  Maybe you forgot to unload the previous scripts."
+    --
+    --  He was right. main.lua called each feature file and threw away what it
+    --  returned, and every feature file ends with a function that disconnects
+    --  what it built. None of them were ever called, so each reload left the
+    --  previous run's Heartbeat and RenderStepped connections running and
+    --  stacked a fresh set on top. Seven runs were alive in his VM.
+    --
+    --  The collection is fixed in main.lua. This card is the part he can see
+    --  and press: what is connected now, and the two ways out. A rejoin is
+    --  the only thing that clears connections an earlier run leaked, because
+    --  nothing in this session can reach them.
+    do
+        local HealthGrp = Grp:AddRightGroupbox('Client Health')
+
+        local function frameConnections()
+            if type(getconnections) ~= 'function' then return nil end
+            local total, parts = 0, {}
+            for _, name in ipairs({ 'Heartbeat', 'RenderStepped', 'Stepped' }) do
+                local ok, list = pcall(function() return getconnections(RunService[name]) end)
+                if ok and type(list) == 'table' then
+                    total = total + #list
+                    parts[#parts + 1] = name .. ' ' .. #list
+                end
+            end
+            if #parts == 0 then return nil end
+            return total, table.concat(parts, ', ')
+        end
+
+        local healthLabel = HealthGrp:AddLabel('Client health: not read yet.', true)
+
+        local function readHealth()
+            local held, swept = nil, nil
+            if type(State.YazuFeatureCleanups) == 'function' then
+                local ok, a, b = pcall(State.YazuFeatureCleanups)
+                if ok then held, swept = a, b end
+            end
+            local total, parts = frameConnections()
+            local line
+            if total == nil then
+                line = string.format('Cleanups held %s, swept %s. Per-frame connections cannot be counted here.',
+                    tostring(held), tostring(swept))
+            else
+                line = string.format('%d per-frame connections (%s). Cleanups held %s, swept %s.',
+                    total, parts, tostring(held), tostring(swept))
+            end
+            healthLabel:SetText(line)
+            return line
+        end
+
+        State.BloodlinesClientHealth = readHealth
+
+        HealthGrp:AddButton({ Text = 'Read Client Health', Func = function()
+            Library:Notify(readHealth(), 14)
+        end })
+
+        HealthGrp:AddButton({ Text = 'Rejoin Another Server', Func = function()
+            local rejoin = State.YazuRejoin
+            if type(rejoin) ~= 'function' then
+                Library:Notify('This build cannot rejoin by itself; relaunch Roblox', 8)
+                return
+            end
+            Library:Notify('Leaving for another server. A fresh client is the only'
+                .. ' thing that clears what an older run left behind.', 8)
+            task.spawn(rejoin)
+        end })
+
+        HealthGrp:AddButton({ Text = 'Unload The Hub', Func = function()
+            local unload = State.YazuUnload
+            if type(unload) ~= 'function' then
+                Library:Notify('This build has no clean unload; relaunch Roblox', 8)
+                return
+            end
+            task.spawn(unload)
+        end })
+
+        connect(RunService.Heartbeat, function()
+            local now = os.clock()
+            if now - (watchAt.health or 0) < 15 then return end
+            watchAt.health = now
+            pcall(readHealth)
+        end)
+    end
 
     -- ================================================================
     --  BOSS CENSUS
