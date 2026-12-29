@@ -20,8 +20,12 @@ local Toggles = getgenv().Toggles
 
 local Players = Services and Services.Players or game:GetService('Players')
 local LocalPlayer = Players.LocalPlayer
+-- Used by the icon checks. It was written as a bare global first, which in
+-- Luau is nil and throws where it is read, not where it is written.
+local ReplicatedStorage = (Services and Services.ReplicatedStorage)
+    or game:GetService('ReplicatedStorage')
 
-local DRIVE_BUILD = 'd36'
+local DRIVE_BUILD = 'd37'
 -- Sampled immediately before the sit remote fires and read immediately after,
 -- because a reading taken at the end of the run has two farms in between it.
 local sitHadFieldBefore = nil
@@ -483,11 +487,46 @@ end
 --- floor part each boss is activated by, at bl_source L457745-457792. A part
 --- has a position; a name in a table does not. This reads whichever of them
 --- the client has streamed in.
+--- Reward-room spots, one per boss, from the Zero Hub workspace dump rin
+--- captured (room_spots.json). Confirmed as that dump's own values, not
+--- measured here.
+---
+--- Derived, from the three floors this check has measured on his client
+--- against the same dump's reward spots: the reward room sits 47.8 studs from
+--- MandaFloor, 58.5 from LavarossaFloor and 215.2 from BarbaritFloor, with Y
+--- inside three studs each time. So the spot is in the floor's own region and
+--- well inside the streaming radius, which is all this needs it for. It is
+--- NOT the floor's position and is never reported as one.
+local REWARD_SPOTS = {
+    MandaFloor     = Vector3.new(1527.234, -536.895, 727.320),
+    BarbaritFloor  = Vector3.new(-1032.608, 259.857, -1413.803),
+    LavarossaFloor = Vector3.new(-500.180, -314.966, -192.990),
+    SamuraiFloor   = Vector3.new(4609.623, 11.741, -10094.311),
+    LavaSnakeFloor = Vector3.new(2396.200, -549.900, -13982.200),
+}
+
 local function checkBossFloors()
     say('')
     say('== Boss floor parts ==')
     local wanted = { 'BarbaritFloor', 'SamuraiFloor', 'LavaSnakeFloor',
         'LavarossaFloor', 'MandaFloor' }
+    -- Roblox streams in what is near him, so a floor in another region is
+    -- absent however many times this runs. rin asked why the Samurai and
+    -- Lava Snake floors were still missing when he had already helped with
+    -- those bosses' attack tables: the spy recorded animations and remotes,
+    -- which say nothing about where a world part sits. Rather than send him
+    -- back to those regions, travel to the reward spot his own Zero Hub dump
+    -- recorded and let streaming do the rest.
+    local travel = State.BloodlinesTravel
+    if type(travel) == 'function' then
+        for _, name in ipairs(wanted) do
+            if workspace:FindFirstChild(name, true) == nil and REWARD_SPOTS[name] then
+                say('  travelling to the ' .. name .. ' region to load it')
+                local okTravel = pcall(travel, 'floorsweep', CFrame.new(REWARD_SPOTS[name]))
+                task.wait(okTravel and 6 or 2)
+            end
+        end
+    end
     local found, measured = 0, {}
     for _, name in ipairs(wanted) do
         local part = workspace:FindFirstChild(name, true)
@@ -1448,6 +1487,84 @@ end
 -- meant to be looked at, not read.
 local ICON_TRIGGER = 'Yazu/run_icon_show.txt'
 
+--- A panel in the top-left corner holding each named item's own picture, for
+--- forty seconds. The drop list lives far down a scrolling page and rin
+--- cannot be asked to go looking for it to answer a question he asked once.
+--- Each row draws the picture at 40px with the name beside it; a name whose
+--- picture does not resolve draws no image and says so, so a blank is a
+--- finding rather than a mystery. Removed on its own, and again on unload.
+local function showProof(names)
+    local gui = LocalPlayer:FindFirstChild('PlayerGui')
+    if gui == nil then return 'no PlayerGui, nothing drawn' end
+    local old = gui:FindFirstChild('YazuIconProof')
+    if old then old:Destroy() end
+    local data = State.BloodlinesData
+    if type(data) ~= 'table' or type(data.itemIcon) ~= 'function' then
+        return 'the data module is not published, nothing drawn'
+    end
+    local gm = nil
+    do
+        local holder = ReplicatedStorage:FindFirstChild('GameManager')
+        local okGm, got = pcall(function() return holder and require(holder) or nil end)
+        if okGm and type(got) == 'table' then gm = got end
+    end
+    local screen = Instance.new('ScreenGui')
+    screen.Name = 'YazuIconProof'
+    screen.ResetOnSpawn = false
+    screen.IgnoreGuiInset = true
+    screen.DisplayOrder = 9999
+    screen.Parent = gui
+    local frame = Instance.new('Frame')
+    frame.Size = UDim2.fromOffset(300, 46 * (#names + 1) + 10)
+    frame.Position = UDim2.fromOffset(24, 90)
+    frame.BackgroundColor3 = Color3.fromRGB(16, 16, 20)
+    frame.BackgroundTransparency = 0.08
+    frame.BorderSizePixel = 0
+    frame.Parent = screen
+    local title = Instance.new('TextLabel')
+    title.Size = UDim2.new(1, -16, 0, 40)
+    title.Position = UDim2.fromOffset(8, 4)
+    title.BackgroundTransparency = 1
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 15
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.TextColor3 = Color3.fromRGB(235, 235, 240)
+    title.Text = 'item icons, drawn from the game'
+    title.Parent = frame
+    local drawn = 0
+    for index, name in ipairs(names) do
+        local okIcon, url = pcall(data.itemIcon, name, gm)
+        local row = Instance.new('Frame')
+        row.Size = UDim2.new(1, -16, 0, 42)
+        row.Position = UDim2.fromOffset(8, 44 + (index - 1) * 46)
+        row.BackgroundTransparency = 1
+        row.Parent = frame
+        if okIcon and type(url) == 'string' then
+            drawn = drawn + 1
+            local image = Instance.new('ImageLabel')
+            image.Size = UDim2.fromOffset(40, 40)
+            image.BackgroundTransparency = 1
+            image.Image = url
+            image.Parent = row
+        end
+        local label = Instance.new('TextLabel')
+        label.Size = UDim2.new(1, -48, 1, 0)
+        label.Position = UDim2.fromOffset(48, 0)
+        label.BackgroundTransparency = 1
+        label.Font = Enum.Font.Gotham
+        label.TextSize = 14
+        label.TextXAlignment = Enum.TextXAlignment.Left
+        label.TextColor3 = (okIcon and type(url) == 'string')
+            and Color3.fromRGB(225, 225, 230) or Color3.fromRGB(235, 120, 120)
+        label.Text = (okIcon and type(url) == 'string') and name
+            or (name .. ' -- no picture')
+        label.Parent = row
+    end
+    -- Not published: nothing reads it, and the wiring sweep is right to say so.
+    task.delay(40, function() pcall(function() screen:Destroy() end) end)
+    return drawn .. ' of ' .. #names .. ' drew a picture on screen'
+end
+
 task.spawn(function()
     while true do
         task.wait(3)
@@ -1466,17 +1583,20 @@ task.spawn(function()
                     names = { 'Life Up Fruit', 'Chakra Fruit',
                         'Fruit Of Forgetfulness', 'Candy Cane', 'Aqua Gem' }
                 end
+                local note = 'the drop list is not published on this build'
                 local showFn = State.BloodlinesIconShow
                 if type(showFn) == 'function' then
-                    local okShow, line = pcall(showFn, names)
-                    print('[yazu] icon show: ' .. tostring(okShow) .. ' ' .. tostring(line))
-                    if type(writefile) == 'function' then
-                        pcall(writefile, 'Yazu/icon_show.txt',
-                            tostring(okShow) .. ' | ' .. tostring(line))
-                    end
-                elseif type(writefile) == 'function' then
-                    pcall(writefile, 'Yazu/icon_show.txt',
-                        'the drop list is not published on this build')
+                    -- pcall returns ok first, so the function's own two values
+                    -- land in the second and third slots. Reading two names
+                    -- here gave 'true | true' and said nothing.
+                    local okShow, drew, line = pcall(showFn, names)
+                    note = tostring(okShow) .. ' | ' .. tostring(drew)
+                        .. ' | ' .. tostring(line)
+                end
+                local proof = showProof(names)
+                print('[yazu] icon show: ' .. note)
+                if type(writefile) == 'function' then
+                    pcall(writefile, 'Yazu/icon_show.txt', note .. '\n' .. proof)
                 end
             end
         end
