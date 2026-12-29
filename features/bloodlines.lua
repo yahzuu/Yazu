@@ -3180,11 +3180,17 @@ RetreatGrp:AddSlider('BL_SenseiBusy', { Text = 'Sensei Busy Range', Default = 60
     Tooltip = 'Another player this close counts as the sensei being taken' })
 RetreatGrp:AddSlider('BL_SafeDistance', { Text = 'Safe Spot Distance (studs)', Default = 3000, Min = 500, Max = 20000, Rounding = 0 })
 RetreatGrp:AddDivider()
-RetreatGrp:AddToggle('BL_AvoidPlayers', { Text = 'Avoid Players', Default = true,
+RetreatGrp:AddToggle('BL_AvoidPlayers', { Text = 'Avoid Players', Default = false,
     -- When another player gets within range, you go to the Safe Spot and every
     -- mover pauses. You come back once they are clear and the minimum time has
     -- passed. Fruit and quest trips also skip places with a player near.
-    Tooltip = 'Hide at the safe spot when someone is near' })
+    --
+    -- This was on by default at 150 studs, which on a populated server means a
+    -- farm that parks on the first passer-by and holds there while its toggle
+    -- stays lit, because the avoidance retreat blocks every other mover. The
+    -- feature is right for hiding; it is wrong as the default state of a farm,
+    -- so it is now something you reach for.
+    Tooltip = 'Hide at the safe spot when someone is near. Holds every farm while it is up.' })
 RetreatGrp:AddSlider('BL_AvoidRange', { Text = 'Avoid Range (studs)', Default = 150, Min = 30, Max = 600, Rounding = 0,
     Tooltip = 'Uncalibrated. Players farther than the game streams to are not loaded and cannot be seen at all.' })
 RetreatGrp:AddSlider('BL_AvoidMinAway', { Text = 'Minimum Time Away (s)', Default = 8, Min = 2, Max = 90, Rounding = 0 })
@@ -7724,7 +7730,7 @@ UtilBox.session:AddButton({ Text = 'Probe Drops and Fruits (write file)', Toolti
         Library:Notify(ok and ('Found ' .. found .. ' pickable objects; saved ' .. path) or ('Write error: ' .. tostring(err)), 8)
     end })
 
-local FRUIT_SPOT_FILE, FRUIT_SPOT_CAP = 'Yazu/bloodlines_fruit_spots.json', 300
+local FRUIT_SPOT_FILE, FRUIT_SPOT_CAP = 'Yazu/bloodlines_fruit_spots.json', 600
 rt.fruitSpots = {}
 local fruitSpotsDirty, fruitSpotsSavedAt = false, 0
 
@@ -7768,6 +7774,34 @@ do
                 end
                 fruitSpotsDirty = false
             end
+        end
+    end
+
+    -- Revisit Fruit Spots is on by default and used to read nothing but the
+    -- spots it had learned itself, which on a first run is an empty table: it
+    -- said 'no fruit known yet' and roamed nowhere, for as long as you left it
+    -- running. The surveyed tree positions were sitting in bloodlines_data.lua
+    -- the whole time, unread by this file. They are seeded here so the roam has
+    -- somewhere to go before it has learned anything.
+    --
+    -- Seeded, not substituted: rememberFruitSpot keys by rounded position, so
+    -- a surveyed tree and a learned one at the same place collapse into one
+    -- entry, and a learned spot the survey missed is kept.
+    local survey = State.BloodlinesData and State.BloodlinesData.FruitTrees
+    if type(survey) == 'table' then
+        local seeded = 0
+        for _, point in ipairs(survey) do
+            if typeof(point) == 'Vector3' then
+                if rememberFruitSpot(point.X, point.Y, point.Z) then seeded = seeded + 1 end
+            end
+        end
+        if seeded > 0 then
+            -- The survey is not the user's own data, so seeding it is not a
+            -- reason to rewrite their file; a real visit marks it dirty again.
+            -- rt.status does not exist this early in the file, so the count
+            -- rides on rt itself and the fruit loop reads it from there.
+            fruitSpotsDirty = false
+            rt.fruitSeeded = seeded
         end
     end
 end
@@ -7921,7 +7955,15 @@ local function fruitPass(state)
                 travelTo('fruit', CFrame.new(Vector3.new(spot.x, spot.y + 4, spot.z)))
                 rt.releaseMove('fruit')
             else
-                rt.status.fruit = #spots > 0 and 'all remembered spots are waiting to respawn' or (crowded > 0 and 'fruit near a player; skipped' or 'no fruit known yet')
+                if #spots > 0 then
+                    rt.status.fruit = 'all remembered spots are waiting to respawn'
+                elseif crowded > 0 then
+                    rt.status.fruit = 'fruit near a player; skipped'
+                elseif (rt.fruitSeeded or 0) > 0 then
+                    rt.status.fruit = string.format('%d surveyed tree(s) known, all near a player right now', rt.fruitSeeded)
+                else
+                    rt.status.fruit = 'no fruit known yet'
+                end
             end
         else
             rt.status.fruit = crowded > 0 and 'fruit near a player; skipped' or 'nothing nearby'
@@ -9254,11 +9296,21 @@ local REST_TOGGLES = { 'BL_AutoFarm', 'BL_AutoTarget', 'BL_AutoAttack',
 -- a thing the farm does rather than a setting of the farm.
 local RestGrp = (Tabs.blBossFarm or Tab):AddRightGroupbox('Chakra Rest')
 
+-- Chakra is not only an attack budget. GameManager.Settings carries
+-- SubCost = 5, which is what the game's own substitution costs, and
+-- substitution is what adds the damage just taken back onto your health. So
+-- the floor this rest keeps is a defensive number as much as an offensive one.
+-- CONFIRMED: the cost, 5, and the cooldown, 8 seconds, both read verbatim out
+-- of GameManager.Settings in the 2026-12-28 dump.
+-- UNKNOWN: whether the server actually refuses to substitute below that cost.
+-- The call site that would show the check is server code the client dump does
+-- not carry, so nothing here is built on the assumption; the default rest
+-- threshold already sits far above 5 on a 100-chakra bar.
 RestGrp:AddToggle('BL_AutoChakraRest', { Text = 'Rest At Chakra Point', Default = true,
     Tooltip = 'Parks the farm and sits at the nearest chakra point when chakra runs low' })
 RestGrp:AddSlider('BL_ChakraRestAt', { Text = 'Rest Below %', Default = 25,
     Min = 5, Max = 80, Rounding = 0,
-    Tooltip = 'Chakra percent that sends the farm to rest' })
+    Tooltip = 'Chakra percent that sends the farm to rest. Substitution costs 5 chakra, so an empty bar costs you its refund too.' })
 RestGrp:AddSlider('BL_ChakraRestTo', { Text = 'Rest Until %', Default = 90,
     Min = 20, Max = 100, Rounding = 0,
     Tooltip = 'Chakra percent that sends the farm back to work' })

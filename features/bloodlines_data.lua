@@ -13,9 +13,12 @@
 --  under about 20 kills are noise and are marked thin.
 --
 --  This file holds data and pure lookups only. It touches no remote,
---  builds no UI, and connects nothing. It must load before
---  bloodlines.lua, which reads it through State.BloodlinesData and
---  works without it.
+--  builds no UI, and connects nothing. It must load before bloodlines.lua,
+--  which reads FruitTrees through State.BloodlinesData to seed the fruit
+--  roam, and before bloodlines_recovery.lua and bloodlines_sniper.lua, which
+--  read RewardRooms and BossLoot. Every other table here is still unread by
+--  any feature: NpcSpots, ShopSpots, Merchants, HostageSpots and
+--  MissionBoards are surveys waiting for a caller, not live inputs.
 -- ================================================================
 
 return function(State, Tabs, Services, Library)
