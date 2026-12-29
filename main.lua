@@ -357,6 +357,7 @@ if placeId == 10266164381 then
     safeLoad('features/bloodlines_dodge.lua')          -- Boss Dodging: watch boss animations, move out of the way, come back
     safeLoad('features/bloodlines_watch.lua')          -- Session Watch: hookless recorder, safe to run beside another hub
     safeLoad('features/bloodlines_autoplay.lua')       -- Autoplay: Return To Lobby here; presses Play for you in the lobby
+    safeLoad('features/bloodlines_drive.lua')         -- Feature check: drive each farm from a trigger file and write down what it did
     safeLoad('features/bloodlines_esp.lua')            -- ESP > Player Box: brackets, edge bars with true values, side text
 end
 
