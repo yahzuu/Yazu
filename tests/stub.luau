@@ -318,8 +318,11 @@ mtCF.Lerp = function(self, other, alpha)
     return makeCF(mix(self.Position, other.Position), mix(self.LookVector, other.LookVector))
 end
 mtCF.ToObjectSpace = function(self, other) return makeCF(other.Position - self.Position, self.LookVector) end
-CFrame = { new = function(p, look)
-    if type(p) == 'number' then p = Vector3.new(p, look or 0, 0) return makeCF(p, nil) end
+CFrame = { new = function(p, look, z)
+    -- Three numbers is x, y, z. This used to read CFrame.new(x, y, z) as
+    -- x, y and nothing, which silently dropped every Z a check ever built
+    -- from numbers.
+    if type(p) == 'number' then return makeCF(Vector3.new(p, look or 0, z or 0), nil) end
     if look ~= nil and getmetatable(look) ~= mtCF and type(look) ~= 'number' then
         return makeCF(p, look - p)
     end

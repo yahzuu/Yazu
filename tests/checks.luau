@@ -462,3 +462,39 @@ do
     assert(wrote == false or wrote == true, 'the report says whether it wrote')
     print('  the button report ran, wrote = ' .. tostring(wrote))
 end
+
+-- ── the senseis ───────────────────────────────────────────────
+-- rin: "instead of the safe spot being really high up in the air on a
+-- random part, can you make it in front of the Snow Village sensei? And
+-- the second spot, if someone is near the Snow Village sensei, is the
+-- Durana Village sensei."
+--
+-- "Snow Sensei" is confirmed from the dump's npcGroups. The Durana one
+-- is not in that dump at all, so it is looked up by name at runtime and
+-- nothing moves to a number this bench made up.
+do
+    assert(type(State.BloodlinesSenseiSpot) == 'function',
+        'the sensei spot is not exported')
+
+    local cf, why = State.BloodlinesSenseiSpot()
+    assert(typeof(cf) == 'CFrame', 'it hands back a CFrame, so the player can face them')
+    assert(type(why) == 'string' and why ~= '', 'and says which sensei, got ' .. tostring(why))
+    print('  retreat goes to ' .. why)
+
+    -- Nothing named Snow Sensei in the stub, so it falls back to the
+    -- coordinate out of the dump, four studs in front of it.
+    local sensei = Vector3.new(-3213.6985, -41.2733, -5037.3188)
+    local away = (cf.Position - sensei).Magnitude
+    assert(away > 1 and away < 12,
+        'it should stand just in front of the sensei, not on top of them: ' .. tostring(away))
+
+    -- Facing them, not away.
+    local toward = (sensei - cf.Position)
+    local facing = cf.LookVector:Dot(toward.Unit)
+    assert(facing > 0.8, 'it should face the sensei, dot was ' .. tostring(facing))
+
+    assert(Options.BL_SafeMode ~= nil, 'the safe spot has no control')
+    assert(Options.BL_SafeMode.Value == 'Village sensei',
+        'the sensei is the default now, got ' .. tostring(Options.BL_SafeMode.Value))
+    assert(Options.BL_SenseiBusy ~= nil, 'the busy range has no slider')
+end

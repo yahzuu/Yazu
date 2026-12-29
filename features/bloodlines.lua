@@ -3132,7 +3132,13 @@ RetreatGrp:AddToggle('BL_AutoSafety', { Text = 'Retreat', Default = true,
     Tooltip = 'Teleports to a far platform below the retreat HP and back once healed. Pauses every other mover meanwhile.' })
 RetreatGrp:AddSlider('BL_SafeEnterHP', { Text = 'Retreat Below HP %', Default = 50, Min = 5, Max = 90, Rounding = 0 })
 RetreatGrp:AddSlider('BL_SafeExitHP', { Text = 'Return At HP %', Default = 90, Min = 20, Max = 100, Rounding = 0 })
-RetreatGrp:AddDropdown('BL_SafeMode', { Text = 'Safe Spot', Default = 'Sky above you', Values = { 'Sky above you', 'Far away', 'Saved spot' } })
+-- rin asked for the sensei rather than a part in the sky, so that is the
+-- default now. The old modes stay for anyone who wants them.
+RetreatGrp:AddDropdown('BL_SafeMode', { Text = 'Safe Spot', Default = 'Village sensei',
+    Values = { 'Village sensei', 'Sky above you', 'Far away', 'Saved spot' },
+    Tooltip = 'Where to go when HP is low' })
+RetreatGrp:AddSlider('BL_SenseiBusy', { Text = 'Sensei Busy Range', Default = 60, Min = 10, Max = 300, Rounding = 0,
+    Tooltip = 'Another player this close counts as the sensei being taken' })
 RetreatGrp:AddSlider('BL_SafeDistance', { Text = 'Safe Spot Distance (studs)', Default = 3000, Min = 500, Max = 20000, Rounding = 0 })
 RetreatGrp:AddDivider()
 RetreatGrp:AddToggle('BL_AvoidPlayers', { Text = 'Avoid Players', Default = true,
@@ -3151,9 +3157,107 @@ do
     local safety = rt.safety
     local savedSpot
 
+    -- ── the senseis ───────────────────────────────────────────
+    --
+    --  rin: "instead of the safe spot being really high up in the air on
+    --  a random part, can you make it in front of the Snow Village
+    --  sensei? And the second spot, if someone is near the Snow Village
+    --  sensei, is the Durana Village sensei."
+    --
+    --  CONFIRMED. The dump's npcGroups lists one NPC named "Snow Sensei"
+    --  parented straight to Workspace:
+    --
+    --      Snow Sensei | Workspace | count 1
+    --      SpawnCF (-3213.6985, -41.2733, -5037.3188), yawed 180
+    --      [npcGroups | dump 1798523326 | this bench has not walked there]
+    --
+    --  UNKNOWN. The Durana Village sensei is not in that dump. Streaming
+    --  was on and the client was standing in the Snow village, so only
+    --  that village's NPCs were loaded and listed. No coordinate for it
+    --  is invented here. It is looked up by name at runtime, and when it
+    --  is not loaded the retreat says so and stays at the Snow one rather
+    --  than flying to a number nobody measured.
+    local SNOW_SENSEI_CF = CFrame.new(-3213.6985, -41.2733, -5037.3188)
+        * CFrame.Angles(0, math.pi, 0)
+    local SNOW_SENSEI_NAME = 'Snow Sensei'
+    -- The Snow one is "Snow Sensei", so the Durana one is most likely
+    -- "Durana Sensei". That is a guess about a name, not about a place:
+    -- if nothing in the world answers to it, nothing moves there.
+    local DURANA_SENSEI_NAMES = { 'Durana Sensei', 'Durana Village Sensei' }
+
+    --- A model's own CFrame, whatever part it keeps it on.
+    local function modelCF(model)
+        if not model then return nil end
+        local part = model.PrimaryPart
+            or model:FindFirstChild('HumanoidRootPart')
+            or model:FindFirstChild('Torso')
+            or model:FindFirstChildWhichIsA('BasePart')
+        return part and part.CFrame or nil
+    end
+
+    --- Standing in front of someone, facing them. Four studs out along
+    --- their look direction, which is where a player queuing for a
+    --- sensei actually stands.
+    local function inFrontOf(cf)
+        local front = (cf * CFrame.new(0, 0, -4)).Position
+        return CFrame.new(front, cf.Position)
+    end
+
+    local function senseiCF(name)
+        local node = workspace:FindFirstChild(name)
+        if not node then return nil end
+        return modelCF(node)
+    end
+
+    local function duranaSenseiCF()
+        for _, name in ipairs(DURANA_SENSEI_NAMES) do
+            local cf = senseiCF(name)
+            if cf then return cf end
+        end
+        return nil
+    end
+
+    --- Anyone but us standing within `range` of `position`. Returns a name.
+    local function someoneNear(position, range)
+        for _, player in ipairs(Players:GetPlayers()) do
+            if player ~= LocalPlayer then
+                local character = player.Character
+                local root = character and character:FindFirstChild('HumanoidRootPart')
+                if root and (root.Position - position).Magnitude <= range then
+                    return player.Name
+                end
+            end
+        end
+        return nil
+    end
+
+    --- Which sensei to stand at, and why. Returns CFrame, reason.
+    local function senseiSpot()
+        local snow = senseiCF(SNOW_SENSEI_NAME) or SNOW_SENSEI_CF
+        local range = Options.BL_SenseiBusy and Options.BL_SenseiBusy.Value or 60
+        local who = someoneNear(snow.Position, range)
+        if not who then
+            return inFrontOf(snow), 'the Snow Village sensei'
+        end
+        local durana = duranaSenseiCF()
+        if durana then
+            return inFrontOf(durana), 'the Durana Village sensei, ' .. who .. ' is at the Snow one'
+        end
+        return inFrontOf(snow),
+            'the Snow Village sensei anyway: the Durana one is not loaded here'
+    end
+
+    State.BloodlinesSenseiSpot = senseiSpot
+
+    --- Where a retreat goes. A CFrame for the sensei modes, a Vector3 for
+    --- the rest, so the character can be turned to face the sensei.
     local function spotFor(origin)
         local mode = Options.BL_SafeMode.Value
         local distance = Options.BL_SafeDistance.Value
+        if mode == 'Village sensei' then
+            local cf, why = senseiSpot()
+            return cf, why
+        end
         if mode == 'Saved spot' and savedSpot then return savedSpot end
         if mode == 'Far away' then return Vector3.new(origin.X + distance, origin.Y + 200, origin.Z) end
         return Vector3.new(origin.X, origin.Y + distance, origin.Z)
@@ -3179,17 +3283,31 @@ do
     local function reset()
         clearPlatform()
         safety.active, safety.returning, safety.returnCF, safety.spot, safety.manual = false, false, nil, nil, false
+        safety.spotCF = nil
         safety.avoid, safety.avoidWho = false, nil
     end
 
     local function retreat()
         local _, _, root = getCharacter()
         if not root or safety.active then return end
-        local spot = spotFor(root.Position)
+        local spot, why = spotFor(root.Position)
         safety.returnCF = root.CFrame
         safety.spot = spot
         safety.since = os.clock()
         safety.active = true
+        -- A sensei stands on the village floor. The spawned platform is
+        -- for the sky and far-away spots, which have nothing underfoot.
+        if typeof(spot) == 'CFrame' then
+            -- The drift check below works in positions, so the spot stays
+            -- a Vector3 and the facing rides alongside it.
+            safety.spot = spot.Position
+            safety.spotCF = spot
+            safety.platform = nil
+            placeRoot('safety', spot)
+            Library:Notify('Retreated to ' .. tostring(why), 5)
+            return
+        end
+        safety.spotCF = nil
         safety.platform = makePlatform(spot)
         placeRoot('safety', CFrame.new(spot + Vector3.new(0, 3, 0)))
         Library:Notify('Auto Safety: retreated')
@@ -3227,7 +3345,8 @@ do
                 safety.forced = true
                 task.spawn(comeBack)
             elseif safety.spot and (root.Position - safety.spot).Magnitude > 40 then
-                placeRoot('safety', CFrame.new(safety.spot + Vector3.new(0, 3, 0)))
+                placeRoot('safety', safety.spotCF
+                    or CFrame.new(safety.spot + Vector3.new(0, 3, 0)))
             end
         end
     end)
@@ -3269,7 +3388,8 @@ do
             elseif verdict == 'return' and not safety.returning then
                 task.spawn(comeBack)
             elseif safety.avoid and safety.spot and (root.Position - safety.spot).Magnitude > 40 and not safety.returning then
-                placeRoot('safety', CFrame.new(safety.spot + Vector3.new(0, 3, 0)))
+                placeRoot('safety', safety.spotCF
+                    or CFrame.new(safety.spot + Vector3.new(0, 3, 0)))
             end
             local text
             if safety.avoid then
