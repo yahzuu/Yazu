@@ -21,7 +21,7 @@ local Toggles = getgenv().Toggles
 local Players = Services and Services.Players or game:GetService('Players')
 local LocalPlayer = Players.LocalPlayer
 
-local DRIVE_BUILD = 'd9'
+local DRIVE_BUILD = 'd10'
 local TRIGGER = 'Yazu/run_feature_check.txt'
 local REPORT = 'Yazu/feature_check.txt'
 local SETTLE = 60
@@ -209,6 +209,46 @@ local function checkGameIcons()
     say('  images found: ' .. tostring(found))
     say('  distinct asset ids: ' .. tostring(distinct))
     say('  written to Yazu/game_icons.txt and Yazu/game_icons.json')
+
+    -- The zone icons were lifted out of GameManager.TeleportLocations in a dump
+    -- taken on 2026-12-28. A table from a dump is a claim about a build, so it
+    -- is checked against the build that is actually running rather than
+    -- trusted: every id the game still has is confirmed, and one it no longer
+    -- has is the first sign the dump has gone stale.
+    local data = State.BloodlinesData
+    local zones = data and data.ZoneIcons
+    if type(zones) ~= 'table' then
+        say('  zone icons: bloodlines_data.lua published none')
+        return
+    end
+    local live = {}
+    local okJson = pcall(function()
+        local body = readfile('Yazu/game_icons.json')
+        for id in string.gmatch(body, '"id":"(%d+)"') do live[id] = true end
+    end)
+    local total, confirmed, missing = 0, 0, {}
+    for name, row in pairs(zones) do
+        total = total + 1
+        if live[row.id] then
+            confirmed = confirmed + 1
+        else
+            missing[#missing + 1] = name
+        end
+    end
+    table.sort(missing)
+    say('  zone icons in the table: ' .. total)
+    if not okJson then
+        say('  could not re-read the dump to cross-check them')
+        return
+    end
+    say('  of those, still present in this running client: ' .. confirmed)
+    if #missing > 0 then
+        -- Not a failure on its own: a travel destination whose menu has not
+        -- been opened this session has never drawn its picture, so its id
+        -- would not be in a sweep of the live tree.
+        say('  not seen in this session (' .. #missing .. '): ' .. table.concat(missing, ', '))
+        say('  a destination whose travel menu was never opened has not drawn its icon yet')
+    end
 end
 
 --- Sit at a chakra point: travel, unlock, sit, and read the Humanoid

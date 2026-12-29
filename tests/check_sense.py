@@ -46,6 +46,9 @@ ALLOWED_UNREAD_TABLES = {
     'HostageSpots': 'village survey; no hostage quest feature exists yet',
     'MissionBoards': 'village survey; Auto Quest reads the live Mission Boards folder, which streams',
     'ReachHeights': 'read through D.reachOk, not by name',
+    'VillageCrests': 'read through D.zoneIcon, not by name; the four village crests '
+                     'came off the live GUI tree and the travel icons came off '
+                     'GameManager.TeleportLocations, so both back one lookup',
     'StaffIds': 'read through D.isStaff, not by name',
     'ItemIcons': 'read through D.itemIcon, not by name',
     'RewardRooms': 'read through D.rewardRoomFor as well as by name',
