@@ -531,7 +531,7 @@ return function(State, Tabs, Services, Library)
         Values = { 'lift', 'leash', 'quadrant', 'sidestep' },
     })
     Grp:AddInput('BLD_MapMove', {
-        Text = 'Map: move name (yours, for the log)',
+        Text = 'Move Name',
         Placeholder = 'Samurai Kirin',
     })
 

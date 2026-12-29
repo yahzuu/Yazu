@@ -1155,7 +1155,7 @@ return function(State, Tabs, Services, Library)
     -- ============================================================
     --  UI
     -- ============================================================
-    G:AddToggle('BLRecord', { Text = 'Record (starts automatically)', Default = true, Callback = function(v)
+    G:AddToggle('BLRecord', { Text = 'Recorder', Default = true, Callback = function(v)
         if v then
             if rec.on then return end
             if not start() then Toggles.BLRecord:SetValue(false) end
@@ -1166,20 +1166,30 @@ return function(State, Tabs, Services, Library)
     pcall(function() Toggles.BLRecord:AddKeyPicker('BLRecordKey', { Default = 'None', SyncToggleState = true, Mode = 'Toggle', Text = 'Record' }) end)
     G:AddToggle('BLROut', { Text = 'My remotes + server answers', Default = true })
     G:AddToggle('BLRIn', { Text = 'Server events (everyone\'s effects)', Default = true })
-    G:AddToggle('BLRAnim', { Text = 'Animations (players + nearby NPCs)', Default = true })
+    G:AddToggle('BLRAnim', { Text = 'Animations', Default = true })
     G:AddToggle('BLRWorld', { Text = 'World, status values, attributes', Default = true })
-    G:AddToggle('BLRSnap', { Text = 'Snapshots (me, players, NPCs)', Default = true })
+    G:AddToggle('BLRSnap', { Text = 'Snapshots', Default = true })
     G:AddToggle('BLRGui', { Text = 'On-screen text and chat', Default = true })
     G:AddToggle('BLRKeys', { Text = 'My keys and clicks', Default = true })
     G:AddToggle('BLRTrack', { Text = 'My motion (4 per second)', Default = true })
     G:AddToggle('BLRField', { Text = 'Everyone\'s positions (4 per second)', Default = true,
-        Tooltip = 'Nearest 8 players and 6 NPCs within 300 studs: position, health, and their geometry relative to you. Snapshots carried this only every 5 seconds.' })
-    G:AddToggle('BLRDuel', { Text = 'Fight geometry (10 per second)', Default = true,
-        Tooltip = 'While a living hostile is within 150 studs: where it is, where you are, how far above it you are, and whether it is turned toward you. This is what lets a dodge be measured from an auto farm that never gets hit.' })
+        -- Nearest 8 players and 6 NPCs within 300 studs: position, health, and their
+        -- geometry relative to you. Snapshots carried this only every 5 seconds.
+        Tooltip = 'Record everyone nearby four times a second' })
+    G:AddToggle('BLRDuel', { Text = 'Fight Geometry', Default = true,
+        -- While a living hostile is within 150 studs: where it is, where you are,
+        -- how far above it you are, and whether it is turned toward you. This is
+        -- what lets a dodge be measured from an auto farm that never gets hit.
+        Tooltip = 'Record fight geometry ten times a second' })
     G:AddToggle('BLROurs', { Text = 'Also this script\'s own remote calls', Default = false,
         Tooltip = 'Off: only the game\'s own calls. On: calls made by this script are written too, marked ours = true.' })
     G:AddToggle('BLRSpy', { Text = 'Spy: log everything another script does', Default = false,
-        Tooltip = 'Turn this on, switch every automation of this script OFF, then run the other script. Every remote it fires or invokes (with the server\'s answer), and every fireclickdetector / fireproximityprompt / firetouchinterest / firesignal call, is written in order as "spy" rows. Nothing is throttled. Not saved in configs.' })
+        -- Turn this on, switch every automation of this script OFF, then run the
+        -- other script. Every remote it fires or invokes (with the server's answer),
+        -- and every fireclickdetector / fireproximityprompt / firetouchinterest /
+        -- firesignal call, is written in order as "spy" rows. Nothing is throttled.
+        -- Not saved in configs.
+        Tooltip = 'Log another script\'s remote calls' })
     Toggles.BLRSpy:OnChanged(function()
         if Toggles.BLRSpy.Value then
             installSpyFunctions()
