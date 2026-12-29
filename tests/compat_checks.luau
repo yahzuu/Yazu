@@ -394,6 +394,66 @@ check('RefreshConfigList lists it', #list >= 1 and list[1] == 'autosave', table.
 
 print('compat: notify and unload')
 
+-- ── the autosave was never told anything changed ──────────────
+-- AttemptSave was defined on the shim and called by nothing in the whole
+-- repository, so the dirty flag never flipped and the config was never
+-- written. rin: "it doesn't save my settings."
+do
+    check('the shim is reachable from the module', Compat.shim ~= nil)
+    local saves = 0
+    local original = Library.AttemptSave
+    Library.AttemptSave = function(self) saves = saves + 1 end
+
+    local T = Window:AddTab('Save Probe')
+    local G = T:AddLeftGroupbox('Box')
+
+    G:AddToggle('SaveProbe', { Text = 'Probe', Default = false })
+    local before = saves
+    Toggles.SaveProbe:SetValue(true)
+    check('flipping a toggle asks for a save', saves > before, saves - before)
+
+    G:AddSlider('SaveProbeSlider', { Text = 'Probe', Default = 1, Min = 0, Max = 10, Rounding = 0 })
+    local beforeSlider = saves
+    Options.SaveProbeSlider:SetValue(7)
+    check('moving a slider asks for a save', saves > beforeSlider, saves - beforeSlider)
+
+    G:AddDropdown('SaveProbeDrop', { Text = 'Probe', Values = { 'a', 'b' }, Default = 'a' })
+    local beforeDrop = saves
+    Options.SaveProbeDrop:SetValue('b')
+    check('picking in a dropdown asks for a save', saves > beforeDrop, saves - beforeDrop)
+
+    Library.AttemptSave = original
+end
+
+-- ── an old config still loads into the new controls ───────────
+-- Weapon and Boss were text boxes until the dropdowns landed, so a config
+-- saved before that holds "Manda, Cratos" in one string.
+do
+    local T = Window:AddTab('Old Config')
+    local G = T:AddLeftGroupbox('Box')
+    G:AddDropdown('OldMulti', { Text = 'Boss', Values = { 'Manda', 'Cratos', 'Tairock' },
+        Multi = true, AllowNull = true })
+    Options.OldMulti:SetValue('Manda, Cratos')
+    local picked = Options.OldMulti.Value
+    local names = {}
+    if type(picked) == 'table' then
+        for key, value in pairs(picked) do
+            if type(key) == 'number' then names[#names + 1] = value
+            elseif value == true then names[#names + 1] = key end
+        end
+    end
+    table.sort(names)
+    check('a comma string fills a multi dropdown',
+        #names == 2 and names[1] == 'Cratos' and names[2] == 'Manda',
+        table.concat(names, ','))
+
+    Options.OldMulti:SetValue('')
+    local empty = Options.OldMulti.Value
+    local count = 0
+    if type(empty) == 'table' then for _ in pairs(empty) do count = count + 1 end end
+    check('an empty string picks nothing', count == 0, count)
+end
+
 tryCall('Notify with a duration', function() Library:Notify('Saved to config autosave', 3) end)
 tryCall('Notify without one', function() Library:Notify('plain') end)
 

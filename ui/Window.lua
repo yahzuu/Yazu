@@ -47,6 +47,45 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify, Icons)
     ---        .accent    Color3|nil
     ---        .blur      boolean        scene blur while open, default false
     ---        .visible   boolean        start shown, default true
+
+    --- Shrink a window so it fits the screen it is opening on, keeping its
+    --- shape. 880 x 580 does not fit in an 802 x 632 Roblox window: rin's
+    --- menu had its rail cut off at the left edge and its right side off
+    --- screen, which is most of why it read as "huge". Pure.
+    -- @param width number   wanted width
+    -- @param height number  wanted height
+    -- @param viewX number   viewport width
+    -- @param viewY number   viewport height
+    -- @param margin number|nil  gap to leave on each side, default 16
+    -- @return number width, number height
+    function Window.fitToViewport(width, height, viewX, viewY, margin)
+        margin = tonumber(margin) or 16
+        width = tonumber(width) or 0
+        height = tonumber(height) or 0
+        viewX = tonumber(viewX) or 0
+        viewY = tonumber(viewY) or 0
+        -- No viewport yet (the ScreenGui has not been measured): leave it be
+        -- rather than clamp to zero.
+        if viewX <= 0 or viewY <= 0 then
+            return width, height
+        end
+        local maxW = math.max(320, viewX - margin * 2)
+        local maxH = math.max(240, viewY - margin * 2)
+        return math.min(width, maxW), math.min(height, maxH)
+    end
+
+    --- Keep a window fully on screen. Returns the clamped top-left corner.
+    --- Pure.
+    function Window.clampPosition(x, y, width, height, viewX, viewY, margin)
+        margin = tonumber(margin) or 8
+        if (tonumber(viewX) or 0) <= 0 or (tonumber(viewY) or 0) <= 0 then
+            return x, y
+        end
+        local maxX = math.max(margin, viewX - width - margin)
+        local maxY = math.max(margin, viewY - height - margin)
+        return math.clamp(x, margin, maxX), math.clamp(y, margin, maxY)
+    end
+
     function Window.new(options)
         options = options or {}
         local self = setmetatable({}, Window)
@@ -68,6 +107,14 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify, Icons)
 
         self._gui, self.guiParentKind = screenGui('YazuHub')
         self._maid:give(self._gui)
+
+        -- The window has to fit the screen it opens on. The default 880 x 580
+        -- is wider than a windowed Roblox client, and the overflow is what put
+        -- rin's rail off the left edge.
+        do
+            local view = self._gui.AbsoluteSize
+            width, height = Window.fitToViewport(width, height, view.X, view.Y)
+        end
 
         self._toastGui = screenGui('YazuToasts')
         self._maid:give(self._toastGui)
@@ -104,6 +151,12 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify, Icons)
         self._border = Util.stroke(Theme.color.stroke, 0.86, self.frame)
 
         self._lights = Primitives.lights(self.frame)
+
+        -- Alt-tab, a resize, or going full screen all move the viewport under
+        -- the window. Refit rather than leave half of it off screen.
+        self._maid:give(self._gui:GetPropertyChangedSignal('AbsoluteSize'):Connect(function()
+            self:refit()
+        end))
 
         -- ── rail ──────────────────────────────────────────────
         self._rail = Util.new('Frame', {
@@ -1079,6 +1132,27 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify, Icons)
             parts[#parts + 1] = tostring(key or 'LeftAlt') .. ' to show'
         end
         return parts
+    end
+
+    --- Shrink the window to the current viewport and pull it back on screen.
+    --- Safe to call at any time; does nothing before the gui is measured.
+    -- @return number width, number height
+    function Window:refit()
+        if not (self.frame and self._gui) then return 0, 0 end
+        local view = self._gui.AbsoluteSize
+        if view.X <= 0 or view.Y <= 0 then
+            return self.frame.Size.X.Offset, self.frame.Size.Y.Offset
+        end
+        local width, height = Window.fitToViewport(
+            self.frame.Size.X.Offset, self.frame.Size.Y.Offset, view.X, view.Y)
+        if width ~= self.frame.Size.X.Offset or height ~= self.frame.Size.Y.Offset then
+            self.frame.Size = UDim2.fromOffset(width, height)
+        end
+        local x, y = Window.clampPosition(
+            self.frame.AbsolutePosition.X, self.frame.AbsolutePosition.Y,
+            width, height, view.X, view.Y)
+        self.frame.Position = UDim2.fromOffset(x, y)
+        return width, height
     end
 
     function Window:setWatermark(text)

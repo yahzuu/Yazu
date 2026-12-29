@@ -500,8 +500,15 @@ return function(Theme, Util, Primitives, Glyph)
                 for index = 1, #value do
                     self._selected[tostring(value[index])] = true
                 end
-            elseif type(value) == 'string' then
-                self._selected[value] = true
+            elseif type(value) == 'string' and value ~= '' then
+                -- A comma list, because these controls used to be text boxes
+                -- and a config saved then holds "Manda, Cratos" as one string.
+                -- Without this the whole entry is read as a single name that
+                -- matches nothing.
+                for token in string.gmatch(value, '[^,;\n]+') do
+                    local name = string.match(token, '^%s*(.-)%s*$')
+                    if name ~= '' then self._selected[name] = true end
+                end
             end
         else
             self._single = type(value) == 'string' and value or nil

@@ -147,6 +147,17 @@ return function(Library)
             pcall(function()
                 handle:onChanged(function()
                     pull()
+                    -- Every control's change passes through here, and this is
+                    -- the only place that tells the autosave something moved.
+                    -- AttemptSave was defined and never called by anything in
+                    -- the repository, so saveDirty was never set, so the
+                    -- config was never written. rin: "it doesn't save my
+                    -- settings, if I want to press autoplay I'd have to press
+                    -- it each time." He was right and it had never worked.
+                    local shim = Compat.shim
+                    if shim and type(shim.AttemptSave) == 'function' then
+                        pcall(shim.AttemptSave, shim)
+                    end
                 end)
             end)
         end
@@ -562,6 +573,10 @@ return function(Library)
     -- ── library ───────────────────────────────────────────────
 
     --- Build the Linoria-shaped library. Hand it the Aurora Library table.
+    --- The shim built most recently. wrap() reaches the autosave through this,
+    --- because it is defined above build() and cannot see the local.
+    Compat.shim = nil
+
     function Compat.build()
         local shim = {}
         shim.Unloaded = false
@@ -617,6 +632,8 @@ return function(Library)
                 unloadHandlers[#unloadHandlers + 1] = fn
             end
         end
+
+        Compat.shim = shim
 
         function shim:AttemptSave()
             if self.SaveManager and type(self.SaveManager.Save) == 'function' then

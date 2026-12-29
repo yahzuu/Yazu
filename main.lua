@@ -442,7 +442,11 @@ if placeId == 10266164381 then
         end
     end
 end
-SaveManager:LoadAutoloadConfig()
+-- This place's own file first; the shared pre-split file is a fallback so a
+-- config saved before the split is not thrown away.
+if not SaveManager:Load(AUTO_CONFIG) then
+    SaveManager:Load('autosave')
+end
 for idx, original in pairs(espGated) do Toggles[idx].SetValue = original end
 if type(State.BloodlinesEnforceEsp) == 'function' then pcall(State.BloodlinesEnforceEsp) end
 if blRecordSetValue then Toggles.BLRecord.SetValue = blRecordSetValue end
@@ -462,8 +466,16 @@ end)
 --  is decide when to write, because a toggle can be flipped from code (a
 --  retreat ending, a ladder giving up) and those changes are worth keeping
 --  too. The sweep watches one dirty flag instead of hooking every control.
-local AUTO_CONFIG = 'autosave'
-local autoName = SaveManager:GetAutoloadConfig() or AUTO_CONFIG
+-- One file per place. The lobby and the main game have different flag sets
+-- entirely (BLP_* only exists in the lobby, BL_* only in the main game), so a
+-- shared file meant whichever place saved last wiped the other's settings and
+-- the lobby's Autoplay was never in the file at all. rin: "if I want to press
+-- autoplay then I'd have to press it each time."
+local AUTO_CONFIG = 'autosave_' .. tostring(placeId)
+local stored = SaveManager:GetAutoloadConfig()
+-- A stored name from before this change is shared across places, so it is only
+-- honoured when it already names this place's file.
+local autoName = (stored == AUTO_CONFIG) and stored or AUTO_CONFIG
 
 local saveDirty, lastTouch, saveArmed = false, 0, false
 Library.SaveManager = {

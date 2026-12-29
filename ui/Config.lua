@@ -225,6 +225,22 @@ return function(Theme, Util)
         -- version 1 nests under .values; a bare flat map is accepted too so a
         -- hand-written file still loads.
         local values = type(payload.values) == 'table' and payload.values or payload
+        -- The Linoria shape, which is what sits on disk from before this
+        -- library existed: { objects = { { idx, type, value|text }, ... } }.
+        -- Read without it, `values` is a map whose only key is "objects", so
+        -- every saved setting is silently dropped.
+        if type(payload.objects) == 'table' then
+            local flat = {}
+            for _, entry in ipairs(payload.objects) do
+                if type(entry) == 'table' and type(entry.idx) == 'string' then
+                    local value = entry.value
+                    if value == nil then value = entry.text end
+                    if value == nil then value = entry.key end
+                    if value ~= nil then flat[entry.idx] = value end
+                end
+            end
+            values = flat
+        end
         if type(payload.accent) == 'string' then
             local colour = Theme.fromHex(payload.accent)
             if colour then

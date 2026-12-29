@@ -25,6 +25,37 @@ print('ui: library load')
 
 local Library = UI_LOAD('ui/init.lua')(UI_LOAD)
 check('library table returned', type(Library) == 'table')
+
+-- ── the window has to fit the screen it opens on ──────────────
+-- 880 x 580 does not fit an 802 x 632 Roblox window. rin's rail was cut off
+-- at the left edge and his right column was off screen.
+do
+    local W = Library.Window or (Library.Widgets and Library.Widgets.Window)
+    local fit = W and W.fitToViewport
+    local clamp = W and W.clampPosition
+    check('fitToViewport is exported', type(fit) == 'function')
+    if type(fit) == 'function' then
+        local w, h = fit(880, 580, 802, 632)
+        check('a wide window is cut to the viewport', w == 802 - 32, w)
+        check('and a tall enough one is left alone', h == 580, h)
+        local w2, h2 = fit(880, 580, 1920, 1080)
+        check('a big screen changes nothing', w2 == 880 and h2 == 580, w2 .. 'x' .. h2)
+        local w3, h3 = fit(880, 580, 0, 0)
+        check('an unmeasured viewport changes nothing', w3 == 880 and h3 == 580)
+        local w4 = fit(880, 580, 100, 100)
+        check('it never goes below the floor', w4 == 320, w4)
+    end
+    check('clampPosition is exported', type(clamp) == 'function')
+    if type(clamp) == 'function' then
+        local x, y = clamp(-200, -50, 400, 300, 800, 600)
+        check('a window off the left edge comes back', x == 8 and y == 8, x .. ',' .. y)
+        local x2, y2 = clamp(700, 500, 400, 300, 800, 600)
+        check('and one off the right edge too', x2 == 800 - 400 - 8 and y2 == 600 - 300 - 8,
+            x2 .. ',' .. y2)
+        local x3, y3 = clamp(50, 50, 400, 300, 800, 600)
+        check('one that already fits is left alone', x3 == 50 and y3 == 50)
+    end
+end
 -- rin called the two circles behind the window blobs. They are off under
 -- tactical, which is the default look, and still on under aurora.
 check('tactical draws no backdrop lights', Library.Theme.lights == false,
