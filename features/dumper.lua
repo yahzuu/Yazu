@@ -90,7 +90,7 @@ local USSI_CACHE = 'ussi_cache/saveinstance.luau'
 --  Bumped by hand on every change to this section. The log's first line
 --  carries it, so a run on a stale copy from the CDN is obvious at a
 --  glance instead of being mistaken for the fix not working.
-local SAVE_BUILD = 's3'
+local SAVE_BUILD = 's4'
 local STAGE_FILE = 'Yazu/saveworld_stage.txt'
 local stageLines = {}
 
@@ -302,6 +302,18 @@ State.YazuSaveWorld = saveWorldAndReport
 -- the file can be dropped at any point in a session that is already
 -- running and already loaded in.
 task.spawn(function()
+    -- Two hubs start in one Roblox session: the self-check reports
+    -- "hub runs in this VM: 2" every time. The second one unloads the
+    -- first, roughly half a minute in, and every thread the first hub
+    -- owned goes with it. A save claimed at second five was being killed
+    -- at second thirty, which is why four runs logged the trigger and
+    -- then stopped dead with no error.
+    --
+    -- Nothing here runs until this hub has been alive long enough for
+    -- that to have happened already.
+    local BORN = os.clock()
+    local SETTLE = 60
+
     local function loadedIn()
         local me = PlayersService.LocalPlayer
         if not me then
@@ -318,8 +330,7 @@ task.spawn(function()
         task.wait(5)
         if type(readfile) == 'function' then
             local ok = pcall(readfile, 'Yazu/run_save_world.txt')
-            if ok then
-                pcall(delfile, 'Yazu/run_save_world.txt')
+            if ok and os.clock() - BORN >= SETTLE then
                 stage('save build ' .. SAVE_BUILD .. ', trigger file seen')
                 -- Nothing is worth saving until the character exists: the
                 -- map streams in around it.
@@ -331,6 +342,13 @@ task.spawn(function()
                 stage('loaded in: ' .. tostring(loadedIn())
                     .. ', waited ' .. tostring(waited) .. 's')
                 task.wait(10)
+                -- The trigger file is claimed here, not when it is first
+                -- seen. A second injection in the same Roblox session
+                -- unloads the first hub and takes its threads with it, so a
+                -- hub that deleted the file and then died left nothing for
+                -- the surviving hub to act on. Whichever hub is still alive
+                -- at the settle mark is the one that claims it.
+                pcall(delfile, 'Yazu/run_save_world.txt')
                 stage('calling saveWorldAndReport')
                 -- A throw in here used to kill this loop outright and the
                 -- thread died without a word, which is exactly the failure
