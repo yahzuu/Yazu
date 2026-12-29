@@ -21,7 +21,7 @@ local Toggles = getgenv().Toggles
 local Players = Services and Services.Players or game:GetService('Players')
 local LocalPlayer = Players.LocalPlayer
 
-local DRIVE_BUILD = 'd26'
+local DRIVE_BUILD = 'd27'
 -- Sampled immediately before the sit remote fires and read immediately after,
 -- because a reading taken at the end of the run has two farms in between it.
 local sitHadFieldBefore = nil
@@ -358,23 +358,38 @@ local function checkPurchase()
         say('  the shops are not published on this build')
         return
     end
-    local ok, stock = pcall(stockFn)
+    -- listShop answers names, err, stock, row. d26 read the second value as
+    -- the stock table, so every entry was a string and every Price was nil,
+    -- and the report said "nothing in this shop carries a price" when the
+    -- shop was fine. My fault, not the game's.
+    local ok, names, err, stock = pcall(stockFn)
     if not ok or type(stock) ~= 'table' then
-        say('  no stock readable: ' .. tostring(stock))
+        say('  no stock readable: ' .. tostring(err or names))
         return
     end
+    -- PriceType is confirmed in the client at L458662-458690: "Ryo",
+    -- "Acumen", "Chakra Fragments", or a string naming Schematics. rin said
+    -- to spend his Ryo, so nothing priced in anything else is a candidate --
+    -- his chakra fragments are not his pocket money.
     local cheapest, price = nil, nil
     for name, entry in pairs(stock) do
         local cost = type(entry) == 'table' and tonumber(entry.Price) or nil
-        if cost and cost > 0 and (price == nil or cost < price) then
+        local kind = type(entry) == 'table' and tostring(entry.PriceType or '') or ''
+        if cost and cost > 0 and kind == 'Ryo' and (price == nil or cost < price) then
             cheapest, price = tostring(name), cost
         end
     end
     if cheapest == nil then
-        say('  nothing in this shop carries a price, so nothing was bought')
+        local priced = 0
+        for _, entry in pairs(stock) do
+            if type(entry) == 'table' and entry.Price then priced = priced + 1 end
+        end
+        say(string.format('  %d item(s) in the shop, %d carry a price, none of them in Ryo',
+            #names, priced))
+        say('  nothing was bought. Only Ryo was approved.')
         return
     end
-    say(string.format('  cheapest in the picked shop: %s at %d', cheapest, price))
+    say(string.format('  cheapest Ryo item in the picked shop: %s at %d', cheapest, price))
     local before = nil
     if type(readFn) == 'function' then
         local okRead, inv = pcall(readFn)
@@ -888,11 +903,19 @@ local function checkFarm(label, flag, seconds, extras)
     local statusKey = (flag == 'BL_AutoFarm') and 'farm'
         or (flag == 'BL_AutoHarvest') and 'fruit' or nil
     if flag == 'BL_AutoFarm' then
+        -- Three sibling files were patched for both dropdown shapes and this
+        -- reader was missed, so the report said "any boss" however many were
+        -- ticked and then ran an empty census. The farm itself was fine: it
+        -- goes through Pure.asFilter, which knows both shapes.
         local picked = Options.BL_TargetFilter and Options.BL_TargetFilter.Value
         local names = {}
         if type(picked) == 'table' then
             for key, on in pairs(picked) do
-                if on == true and type(key) == 'string' then names[#names + 1] = key end
+                if type(key) == 'number' and type(on) == 'string' then
+                    names[#names + 1] = on
+                elseif type(key) == 'string' and on == true then
+                    names[#names + 1] = key
+                end
             end
         end
         say('  boss filter: ' .. (#names > 0 and table.concat(names, ', ') or 'any boss'))

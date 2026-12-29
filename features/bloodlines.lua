@@ -2345,7 +2345,11 @@ local function currentWeapon()
     return nil
 end
 
--- { [slotKey] = itemName } from _G.v.Loadout, slotKey as a string.
+-- { [slotKey] = itemName } for the hotbar. _G.v.Loadout first, then the
+-- Loadout GUI, which is the reader that actually works on this build: d24 read
+-- "0 distinct item(s)" out of _G.v while the bank listed eight off the GUI in
+-- the same run. Every consumer of this wants the slot key, so the key is taken
+-- from the digits in the GUI slot's own name rather than from its order.
 local function loadoutItems()
     local v = clientState()
     local out = {}
@@ -2354,6 +2358,20 @@ local function loadoutItems()
         for key, entry in pairs(loadout) do
             local item = type(entry) == 'table' and rawget(entry, 'Item') or nil
             if type(item) == 'string' then out[tostring(key)] = item end
+        end
+    end
+    if next(out) ~= nil then return out end
+    local gui = LocalPlayer:FindFirstChild('PlayerGui')
+    gui = gui and gui:FindFirstChild('ClientGui')
+    local mainframe = gui and gui:FindFirstChild('Mainframe')
+    local panel = mainframe and mainframe:FindFirstChild('Loadout')
+    if panel == nil then return out end
+    for _, child in ipairs(panel:GetChildren()) do
+        if string.find(child.Name, 'Slot', 1, true) then
+            local label = child:FindFirstChild('SlotText')
+            local text = label and tostring(label.Text) or ''
+            local key = string.match(child.Name, '(%d+)')
+            if text ~= '' and key ~= nil then out[key] = text end
         end
     end
     return out
@@ -2385,15 +2403,27 @@ end
 
 -- Fire the GUI button for an inventory slot the game built, for a weapon that
 -- is not on the hotbar.
+-- UNVERIFIED on this build. This needs the BAG's slot keys, and the only
+-- inventory reader proven here is the hotbar's Loadout panel, which is a
+-- different part of the GUI. Rather than guess at an InvSlot path, this still
+-- asks _G.v and reports plainly when that answers nothing, so a failure names
+-- itself instead of looking like "the weapon is not on you".
 local function clickInventorySlot(itemName)
     local v = clientState()
     local inv = v and rawget(v, 'Inventory')
-    if type(inv) ~= 'table' then return false, 'no inventory table' end
+    -- The third return says "this name is simply not here, try the next one",
+    -- as against "something went wrong". The caller used to tell those apart
+    -- by matching the reason string, which broke the moment this message was
+    -- reworded: the bench caught the priority list no longer falling through
+    -- to the weapon actually held. A flag cannot be reworded.
+    if type(inv) ~= 'table' or next(inv) == nil then
+        return false, 'the client state carries no bag on this build; hotbar only', true
+    end
     local slotKey
     for key, entry in pairs(inv) do
         if type(entry) == 'table' and rawget(entry, 'Item') == itemName then slotKey = tostring(key); break end
     end
-    if not slotKey then return false, 'not in inventory' end
+    if not slotKey then return false, 'not in inventory', true end
     local gui = LocalPlayer:FindFirstChild('PlayerGui')
     local frame = gui and gui:FindFirstChild('ClientGui')
     local slot = frame and frame:FindFirstChild('InvSlot' .. slotKey, true)
@@ -2425,9 +2455,9 @@ local function equipPreferred(wanted)
                 return false, why or 'hotbar press failed'
             end
         end
-        local clicked, why = clickInventorySlot(want)
+        local clicked, why, keepLooking = clickInventorySlot(want)
         if clicked then return true, want, 'inventory click' end
-        if why ~= 'not in inventory' and why ~= 'no inventory table' then
+        if not keepLooking then
             return false, why
         end
     end
@@ -4582,9 +4612,12 @@ State.BloodlinesNpcProfile = profileFor
 --  put in front of a dropdown.
 --
 --  Weapons come from _G.v.Loadout (the hotbar, slot -> { Item = name }) and
---  _G.v.Inventory (everything else, same shape). Both are confirmed: the
---  equip ladder above walks them, and the game's own SelectNewItem at
---  ClientGui L4391 scans v.Inventory the same way.
+--  _G.v.Inventory (everything else, same shape). The game's own SelectNewItem
+--  at ClientGui L4391 scans v.Inventory that way, so the SHAPE is confirmed.
+--  Whether either table is POPULATED on this build is a separate question and
+--  the answer is no: d24 read nothing out of both while the bank listed eight
+--  items off the Loadout GUI in the same run. The GUI is the fallback, and it
+--  is where these numbers come from in practice.
 --
 --  Bosses come from GameManager.NPC, which carries every NPC in the game.
 --  An entry with a Combat table is something that fights, which is exactly
@@ -4617,6 +4650,20 @@ local function weaponNames()
     end
     take('Loadout', 'loadout')
     take('Inventory', 'inventory')
+    -- The header above says both tables are confirmed because "the equip
+    -- ladder above walks them". The equip ladder was reading the same empty
+    -- tables, so that was one unverified reader vouching for another. On this
+    -- build _G.v carries no inventory at all, which is why the weapon dropdown
+    -- has always been empty and the farm has never equipped anything.
+    if #out == 0 then
+        for key, item in pairs(loadoutItems()) do
+            if not seen[item] then
+                seen[item] = true
+                out[#out + 1] = item
+            end
+            counts.loadout = counts.loadout + 1
+        end
+    end
     table.sort(out)
     return out, counts.loadout, counts.inventory
 end
