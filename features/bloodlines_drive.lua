@@ -21,7 +21,7 @@ local Toggles = getgenv().Toggles
 local Players = Services and Services.Players or game:GetService('Players')
 local LocalPlayer = Players.LocalPlayer
 
-local DRIVE_BUILD = 'd34'
+local DRIVE_BUILD = 'd35'
 -- Sampled immediately before the sit remote fires and read immediately after,
 -- because a reading taken at the end of the run has two farms in between it.
 local sitHadFieldBefore = nil
@@ -534,6 +534,52 @@ local function checkBossFloors()
         say('  known across every run so far: ' .. kept .. ' of ' .. #wanted)
         for _, line in ipairs(lines) do say('    ' .. line) end
     end
+end
+
+--- Whether the game's own picture resolves for the things the drop list and
+--- the sniper rows name. rin asked whether the fruit images are wired. The
+--- list widget draws row.icon as an ImageLabel and falls back to the first
+--- letter of the name, so a wrong id shows as a letter, not a blank -- which
+--- means a passing UI sweep proves the widget and says nothing about the ids.
+--- This asks his client.
+local function checkIcons()
+    say('')
+    say('== Item icons ==')
+    local data = State.BloodlinesData
+    if type(data) ~= 'table' or type(data.itemIcon) ~= 'function' then
+        say('  the data module is not published on this build')
+        return
+    end
+    local gm = nil
+    do
+        local holder = ReplicatedStorage:FindFirstChild('GameManager')
+        local ok, got = pcall(function() return holder and require(holder) or nil end)
+        if ok and type(got) == 'table' then gm = got end
+    end
+    say('  GameManager required: ' .. tostring(gm ~= nil)
+        .. ', its Items table: ' .. tostring(gm and type(gm.Items) == 'table'))
+    local wanted = { 'Life Up Fruit', 'Chakra Fruit', 'Fruit Of Forgetfulness',
+        'Candy Cane', 'Sealing Bells', 'Training Bells', 'Seaweed', 'Gloweed',
+        'Aqua Gem', 'Mello Relic' }
+    local resolved, live = 0, 0
+    for _, name in ipairs(wanted) do
+        local okIcon, url = pcall(data.itemIcon, name, gm)
+        local fromGame = nil
+        if gm and type(gm.Items) == 'table' and type(gm.Items[name]) == 'table' then
+            fromGame = rawget(gm.Items[name], 'ID')
+        end
+        if okIcon and type(url) == 'string' then
+            resolved = resolved + 1
+            if type(fromGame) == 'string' and fromGame ~= '' then live = live + 1 end
+            say('  ' .. name .. ': ' .. url
+                .. (type(fromGame) == 'string' and fromGame ~= '' and ' (live, from GameManager)'
+                    or ' (from the shipped table)'))
+        else
+            say('  ' .. name .. ': NO PICTURE. The row will draw its first letter.')
+        end
+    end
+    say('  ' .. resolved .. ' of ' .. #wanted .. ' resolved, ' .. live
+        .. ' of those read live off the game rather than the shipped table.')
 end
 
 local function checkDrops()
@@ -1330,6 +1376,7 @@ local function runChecks()
     checkBankRoundTrip()
     checkPurchase()
     checkBossFloors()
+    checkIcons()
     checkDrops()
     local mayFarm = checkLifeForce()
 
