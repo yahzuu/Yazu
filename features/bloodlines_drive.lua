@@ -21,7 +21,7 @@ local Toggles = getgenv().Toggles
 local Players = Services and Services.Players or game:GetService('Players')
 local LocalPlayer = Players.LocalPlayer
 
-local DRIVE_BUILD = 'd15'
+local DRIVE_BUILD = 'd16'
 local TRIGGER = 'Yazu/run_feature_check.txt'
 local REPORT = 'Yazu/feature_check.txt'
 local SETTLE = 60
@@ -145,6 +145,121 @@ end
 --  reported every run. The scanner's figures are the interesting part: a
 --  "Nearby" remote whose radius nothing in the client states is answered by
 --  measuring it, and the furthest find is that measurement.
+--  rin, going to sleep: "I just want to be safe in the open." So the shelter
+--  is reported every run, and the run ends by parking him under a force field
+--  rather than leaving him standing in a field somewhere.
+local function checkShelter()
+    say('')
+    say('== Idle shelter ==')
+    local read = State.BloodlinesShelter
+    if type(read) ~= 'function' then
+        say('  FAULT: the shelter is not published on this build')
+        return
+    end
+    local ok, info = pcall(read)
+    if not ok or type(info) ~= 'table' then
+        say('  the shelter read threw: ' .. tostring(info))
+        return
+    end
+    say('  watching: ' .. tostring(info.watching) .. ', mode: ' .. tostring(info.mode))
+    -- protected is the game's own test: a character carrying a ForceField is
+    -- skipped by the damage handler and by the nearest-target pick.
+    say('  carrying a force field right now: ' .. tostring(info.protected))
+    say('  a test is running: ' .. tostring(info.testing)
+        .. (info.testingBecause and (' (' .. tostring(info.testingBecause) .. ')') or ''))
+    say('  sat at a chakra point ' .. tostring(info.sits) .. ' time(s), '
+        .. tostring(info.sitsThatGranted) .. ' of those produced a force field')
+    if (tonumber(info.sits) or 0) > 0 then
+        -- This is the measurement of rin's own claim that sitting grants the
+        -- field. The ratio is the answer, taken off his client.
+        say('  (that ratio is the answer to whether sitting grants it)')
+    end
+    say('  lost the field ' .. tostring(info.losses) .. ' time(s) this session')
+    if info.lastSit then say('  last sit: ' .. tostring(info.lastSit)) end
+end
+
+--- Leave him safe. Called last, after the gates are back where they were.
+local function shelterHim()
+    say('')
+    say('== Parking him safe ==')
+    local read = State.BloodlinesShelter
+    local before = nil
+    if type(read) == 'function' then
+        local ok, info = pcall(read)
+        if ok and type(info) == 'table' then before = info.protected end
+    end
+    if before == true then
+        say('  already carrying a force field, nothing to do')
+        return
+    end
+    local sit = State.BloodlinesShelterSit
+    if type(sit) ~= 'function' then
+        say('  FAULT: no shelter sit on this build, so he is left standing')
+        return
+    end
+    local ok, note = pcall(sit)
+    say('  sat him at a chakra point: ' .. tostring(ok) .. ' -- ' .. tostring(note))
+    if type(read) == 'function' then
+        local fine, info = pcall(read)
+        if fine and type(info) == 'table' then
+            say('  carrying a force field now: ' .. tostring(info.protected))
+            if info.protected ~= true then
+                say('  HE IS NOT PROTECTED. Sitting did not produce one, so the'
+                    .. ' only thing holding is that nothing here will move him.')
+            end
+        end
+    end
+end
+
+--  The bank, the selling and the shops were absent until tonight, so each one
+--  is asked a question every run rather than assumed to work.
+local function checkTrade()
+    say('')
+    say('== Bank, selling and shops ==')
+
+    local slots = State.BloodlinesBankSlots
+    if type(slots) == 'function' then
+        local ok, rows = pcall(slots)
+        if not ok then
+            say('  bank slots: read threw ' .. tostring(rows))
+        elseif rows == nil then
+            say('  bank slots: the inventory GUI is not on screen, so they cannot be read')
+        else
+            say('  bank slots readable: ' .. #rows .. ' carrying an item')
+            for index = 1, math.min(#rows, 6) do
+                say('    ' .. tostring(rows[index].slot))
+            end
+        end
+    else
+        say('  FAULT: the bank is not published on this build')
+    end
+
+    local price = State.BloodlinesSellPrice
+    if type(price) == 'function' then
+        -- Priced against no merchant on purpose: getModifiedPrice returns the
+        -- base price when either village is missing, so this is the
+        -- unmodified figure and says so.
+        local ok, value, note = pcall(price, 'Chakra Fruit', nil)
+        say('  sell price of Chakra Fruit with no merchant: ' .. tostring(value)
+            .. ' (' .. tostring(note) .. ')')
+        if not ok then say('  the price call threw: ' .. tostring(value)) end
+    else
+        say('  FAULT: the sell price is not published on this build')
+    end
+
+    local stock = State.BloodlinesShopStock
+    if type(stock) == 'function' then
+        local ok, names, err = pcall(stock)
+        if ok and type(names) == 'table' then
+            say('  the picked shop lists ' .. #names .. ' item(s)')
+        else
+            say('  shop stock: ' .. tostring(err or names))
+        end
+    else
+        say('  FAULT: the shops are not published on this build')
+    end
+end
+
 --  The check that would have caught the 2 FPS fault on the first reload.
 local function checkClientHealth()
     say('')
@@ -302,6 +417,10 @@ local function checkLifeForce()
         return false
     end
     say('  life force: ' .. tostring(value) .. ' (read off the HUD ' .. tostring(info.source) .. ')')
+    -- Reported, not called. Eating a fruit spends one of his, and rin asked
+    -- for that at the floor, not on every check run.
+    say('  can eat a fruit to restore it: '
+        .. tostring(type(State.BloodlinesEatFruit) == 'function'))
     if value <= floor then
         say('  VERDICT: holding the farms. At or under his floor.')
         return false
@@ -813,6 +932,8 @@ local function runChecks()
     checkGameIcons()
     checkClientHealth()
     checkStaffWatch()
+    checkShelter()
+    checkTrade()
     checkDrops()
     local mayFarm = checkLifeForce()
 
@@ -832,6 +953,9 @@ local function runChecks()
     end
     checkWebhook()
     closeGates(restore)
+    -- Last, after the gates are back, because sheltering him and then opening
+    -- a farm over the top of it would be the same fault twice.
+    shelterHim()
 
     say('')
     say('finished ' .. tostring(os.time()))

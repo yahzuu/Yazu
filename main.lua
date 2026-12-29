@@ -455,6 +455,7 @@ if placeId == 10266164381 then
     safeLoad('features/bloodlines_dodge.lua')          -- Boss Dodging: watch boss animations, move out of the way, come back
     safeLoad('features/bloodlines_guard.lua')          -- Guards: life force floor and the staff watch, both of which stop a run
     safeLoad('features/bloodlines_drops.lua')          -- Drop Scanner: ask the server for fruits and trinkets, go to them, pick them up
+    safeLoad('features/bloodlines_trade.lua')          -- Bank, selling at the game's own price, and the five event shops
     safeLoad('features/bloodlines_watch.lua')          -- Session Watch: hookless recorder, safe to run beside another hub
     safeLoad('features/bloodlines_autoplay.lua')       -- Autoplay: Return To Lobby here; presses Play for you in the lobby
     safeLoad('features/bloodlines_drive.lua')         -- Feature check: drive each farm from a trigger file and write down what it did

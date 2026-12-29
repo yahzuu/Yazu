@@ -41,7 +41,7 @@ return function(State, Tabs, Services, Library)
 
     -- Last-run stamps for the two Heartbeat passes. A table rather than two
     -- locals because this file will grow more of them.
-    local watchAt = { life = 0, staff = 0, census = 0, health = 0 }
+    local watchAt = { life = 0, staff = 0, census = 0, health = 0, shelter = 0 }
 
     local connections = {}
     local function connect(signal, fn)
@@ -178,6 +178,54 @@ return function(State, Tabs, Services, Library)
             return counts, total, table.concat(lines, ', ')
         end
 
+        --- Eat one. rin asked for this explicitly: "if you can, find a live
+        --- fruit and eat that live fruit to recover my thing."
+        ---
+        --- CONFIRMED from his own captured traffic on 2026-12-28:
+        ---     Consumed("Life Up Fruit", 1)   FireServer
+        ---     Consumed("Candy Cane", 1)      FireServer
+        --- so the eat is an event with the item's name and a count. It
+        --- answers nothing, which is why this reads life force again
+        --- afterwards instead of reporting success on the send.
+        local function eat(name)
+            local events = (Services.ReplicatedStorage
+                or game:GetService('ReplicatedStorage')):FindFirstChild('Events')
+            local remote = events and events:FindFirstChild('DataEvent')
+            if not (remote and remote:IsA('RemoteEvent')) then
+                return false, 'no DataEvent'
+            end
+            local held = select(1, fruitHeld())
+            if (held[name] or 0) < 1 then return false, 'none held' end
+            local before = lifeForce()
+            local ok, err = pcall(function() remote:FireServer('Consumed', name, 1) end)
+            if not ok then return false, tostring(err) end
+            -- The server moves life force, not the client, so the only honest
+            -- test is whether the number went up.
+            task.wait(1.2)
+            local after = lifeForce()
+            if before and after and after > before then
+                return true, string.format('%d to %d', before, after)
+            end
+            return false, string.format('sent, but life force read %s then %s',
+                tostring(before), tostring(after))
+        end
+
+        --- His order, not mine: chakra fruit first, life up fruit only if
+        --- there is no chakra fruit. Both restore it.
+        local function eatBest()
+            local held = select(1, fruitHeld())
+            for _, row in ipairs(RESTORES) do
+                if (held[row.name] or 0) > 0 then
+                    local ok, note = eat(row.name)
+                    if ok then return true, row.name .. ': ' .. note end
+                    return false, row.name .. ': ' .. note
+                end
+            end
+            return false, 'nothing that restores life force in the backpack'
+        end
+
+        State.BloodlinesEatFruit = eatBest
+
         State.BloodlinesLifeForce = function()
             local value, source = lifeForce()
             return value, {
@@ -193,6 +241,15 @@ return function(State, Tabs, Services, Library)
             }
         end
 
+        LifeGuardGrp:AddToggle('BL_LifeEat', { Text = 'Eat A Fruit At The Floor', Default = true,
+            Tooltip = 'Chakra fruit first, life up fruit second, which is rin\'s own order' })
+        LifeGuardGrp:AddButton({ Text = 'Eat One Now', Func = function()
+            task.spawn(function()
+                local ate, note = eatBest()
+                Library:Notify(ate and ('Ate a fruit: ' .. tostring(note))
+                    or ('Could not: ' .. tostring(note)), 12)
+            end)
+        end })
         LifeGuardGrp:AddToggle('BL_LifeGuard', { Text = 'Guard Life Force', Default = true,
             Tooltip = 'Stops the farm once life force reaches the floor, or cannot be read' })
         LifeGuardGrp:AddSlider('BL_LifeFloor', { Text = 'Stop At Life Force', Default = 25,
@@ -243,6 +300,20 @@ return function(State, Tabs, Services, Library)
 
             if value <= floor then
                 State.BL_LifeHold = string.format('life force %d is at the floor of %d; stopped', value, floor)
+
+                -- He asked for the fruit to be eaten rather than for the run
+                -- to simply stop, so it is tried first and the hold stays up
+                -- until the number has actually moved. One attempt per
+                -- minute, because eating a fruit that does not help would
+                -- otherwise empty the backpack into a wall.
+                if Toggles.BL_LifeEat and Toggles.BL_LifeEat.Value
+                    and (warnedAt == nil or now - warnedAt > 60) then
+                    task.spawn(function()
+                        local ate, note = eatBest()
+                        Library:Notify(ate and ('Ate a fruit: ' .. tostring(note))
+                            or ('Could not restore it: ' .. tostring(note)), 12)
+                    end)
+                end
                 if warnedAt == nil or now - warnedAt > 60 then
                     warnedAt = now
                     local extra = worth > 0
@@ -663,6 +734,249 @@ return function(State, Tabs, Services, Library)
         end)
     end
 
+
+    -- ================================================================
+    --  IDLE SHELTER
+    -- ================================================================
+    --  rin, going to sleep: "make sure you have this force field around you
+    --  ... when you load into the game, if you don't move, you will maintain
+    --  this force field ... another way to get this force field is if you sit
+    --  at any chakra points ... I just want to be safe in the open."
+    --
+    --  His description is a claim about the game, so the game was read rather
+    --  than taken as spec, and it checks out. The force field is a real
+    --  instance on the character and it is the protection itself, not a
+    --  decoration. The game's own code skips a character that has one, in
+    --  every place that matters:
+    --
+    --      if Object:FindFirstChild("ForceField") then return end       L16649
+    --      if Settings and (Settings.Knocked.Value ~= true
+    --          and not Value:FindFirstChild("ForceField")) then         L13687
+    --      if Character:FindFirstChild("ForceField") then continue end  L13723
+    --
+    --  which are the damage handler, the nearest-target pick and the
+    --  area-effect loop. A character carrying one is not hit and is not
+    --  chosen. The menu hides it rather than removing it:
+    --
+    --      local ForceField = Character:WaitForChild("ForceField")      L441484
+    --      ForceField.Visible = false
+    --      ... on load in: ForceField.Visible = true                    L441576
+    --
+    --  WHAT IS UNKNOWN, and it matters: what REMOVES it. The server owns the
+    --  instance and the rule that takes it away is server-side, so nothing in
+    --  this dump says whether it is movement, an attack, a timer or all
+    --  three. rin says movement. This hub therefore does not claim to grant
+    --  or hold a force field. It does three things it can honestly do:
+    --
+    --    1. Read whether he has one. That is a confirmed, exact test.
+    --    2. Stop moving him while he has one, so if movement is what takes it
+    --       away, nothing here is what takes it away.
+    --    3. Sit him at a chakra point when he has none, which is his other
+    --       route, and then read again and RECORD whether sitting actually
+    --       produced one. After a night that record is the answer to whether
+    --       his second route works, taken from his own client.
+    --
+    --  Auto Continue and the autoplay are suspended while sheltering and put
+    --  back afterwards, because he raised that himself: a shelter that the
+    --  menu presser drags him out of is not a shelter.
+    do
+        local ShelterGrp = Grp:AddRightGroupbox('Idle Shelter')
+
+        -- The toggles that mean a test is running. While any of these is on
+        -- the shelter stays out of the way, because parking the character
+        -- mid-farm would look exactly like the Avoid Players fault.
+        local TESTING_TOGGLES = {
+            'BL_AutoFarm', 'BL_AutoAttack', 'BL_AutoHarvest', 'BL_AutoLoot',
+            'BL_AutoFruits', 'BL_AutoQuest', 'BL_AutoProgress', 'BL_AutoGrip',
+            'BL_FruitRoam', 'BL_DropScan', 'BL_AutoTarget',
+        }
+        -- Suspended while sheltering, and only these, so a restore cannot
+        -- turn something on that he had off.
+        local PULLERS = { 'BL_AutoContinue', 'BL_PressAnything', 'BL_AutoProgress' }
+
+        local function testing()
+            for _, key in ipairs(TESTING_TOGGLES) do
+                local toggle = Toggles[key]
+                if toggle and toggle.Value then return true, key end
+            end
+            return false
+        end
+
+        --- Whether the character is carrying a force field right now.
+        --- CONFIRMED: this is the same test the game's own damage handler
+        --- makes. nil means there is no character to ask about, which is not
+        --- the same as unprotected.
+        local function protected()
+            local char = LocalPlayer.Character
+            if not char then return nil end
+            return char:FindFirstChild('ForceField') ~= nil
+        end
+
+        local record = {
+            sits = 0, sitsThatGranted = 0, lastSit = nil,
+            heldFor = 0, lastSeen = nil, lostAt = nil, losses = 0,
+        }
+
+        State.BloodlinesShelter = function()
+            local on = protected()
+            local busy, which = testing()
+            return {
+                protected = on,
+                testing = busy,
+                testingBecause = which,
+                sits = record.sits,
+                sitsThatGranted = record.sitsThatGranted,
+                lastSit = record.lastSit,
+                losses = record.losses,
+                heldFor = record.heldFor,
+                mode = Options.BL_ShelterMode and Options.BL_ShelterMode.Value or nil,
+                watching = Toggles.BL_Shelter and Toggles.BL_Shelter.Value or false,
+            }
+        end
+
+        ShelterGrp:AddToggle('BL_Shelter', { Text = 'Shelter When Idle', Default = true,
+            Tooltip = 'Keeps him still, and sits him at a chakra point when he is exposed' })
+        ShelterGrp:AddDropdown('BL_ShelterMode', { Text = 'How', Default = 'Both',
+            Values = { 'Only stay still', 'Sit at a chakra point', 'Both' },
+            Tooltip = 'Staying still cannot be what loses the field if nothing moves him' })
+        ShelterGrp:AddSlider('BL_ShelterAfter', { Text = 'Idle For (s)', Default = 20,
+            Min = 5, Max = 300, Rounding = 0,
+            Tooltip = 'How long with no test running before he is parked' })
+        local shelterLabel = ShelterGrp:AddLabel('Shelter: not run yet.', true)
+
+        local suspended = {}
+        local function suspendPullers()
+            for _, key in ipairs(PULLERS) do
+                local toggle = Toggles[key]
+                if toggle and toggle.Value and suspended[key] == nil then
+                    suspended[key] = true
+                    pcall(function() toggle:SetValue(false) end)
+                end
+            end
+        end
+        local function restorePullers()
+            for key, was in pairs(suspended) do
+                if was then
+                    local toggle = Toggles[key]
+                    if toggle then pcall(function() toggle:SetValue(true) end) end
+                end
+            end
+            suspended = {}
+        end
+
+        --- Sit at the nearest chakra point and find out whether it granted a
+        --- force field. The answer is recorded either way, because "sitting
+        --- grants it" is rin's claim and this is the measurement of it.
+        local function sitAndCheck()
+            local sit = State.BloodlinesChakraRestNow
+            if type(sit) ~= 'function' then return false, 'no chakra rest on this build' end
+            local before = protected()
+            local ok, note = pcall(sit)
+            record.sits = record.sits + 1
+            -- The server has to place the instance, so this waits before
+            -- reading rather than reading on the same frame.
+            task.wait(2)
+            local after = protected()
+            if after and not before then
+                record.sitsThatGranted = record.sitsThatGranted + 1
+                record.lastSit = 'granted a force field'
+            elseif after then
+                record.lastSit = 'already had one'
+            else
+                record.lastSit = 'no force field after sitting'
+            end
+            return ok == true, tostring(note) .. '; ' .. record.lastSit
+        end
+
+        State.BloodlinesShelterSit = sitAndCheck
+
+        ShelterGrp:AddButton({ Text = 'Shelter Him Now', Func = function()
+            task.spawn(function()
+                suspendPullers()
+                local ok, note = sitAndCheck()
+                Library:Notify('Shelter: ' .. tostring(note), 12)
+            end)
+        end })
+
+        ShelterGrp:AddButton({ Text = 'Is He Protected', Func = function()
+            local on = protected()
+            Library:Notify(on == nil and 'No character loaded'
+                or (on and 'Yes, he is carrying a force field'
+                    or 'No force field; he can be hit'), 10)
+        end })
+
+        local idleSince = nil
+        local sheltering = false
+        local lastSitAt = 0
+
+        connect(RunService.Heartbeat, function()
+            local now = os.clock()
+            if now - (watchAt.shelter or 0) < 5 then return end
+            watchAt.shelter = now
+
+            if not (Toggles.BL_Shelter and Toggles.BL_Shelter.Value) then
+                if sheltering then
+                    sheltering = false
+                    State.BL_ShelterHold = nil
+                    restorePullers()
+                end
+                shelterLabel:SetText('Shelter: off.')
+                State.BL_ShelterNote = nil
+                return
+            end
+
+            local on = protected()
+            if on then
+                record.lastSeen = now
+            elseif record.lastSeen and not record.lostAt then
+                record.lostAt = now
+                record.losses = record.losses + 1
+            end
+
+            local busy, which = testing()
+            if busy then
+                idleSince = nil
+                if sheltering then
+                    sheltering = false
+                    State.BL_ShelterHold = nil
+                    restorePullers()
+                end
+                shelterLabel:SetText(string.format('Shelter: standing down, %s is running.%s',
+                    tostring(which), on and ' He is protected anyway.' or ''))
+                State.BL_ShelterNote = 'standing down for ' .. tostring(which)
+                return
+            end
+
+            idleSince = idleSince or now
+            local idleFor = now - idleSince
+            if idleFor < Options.BL_ShelterAfter.Value then
+                shelterLabel:SetText(string.format('Shelter: idle %.0fs of %d.%s',
+                    idleFor, Options.BL_ShelterAfter.Value,
+                    on and ' Protected.' or ' NOT protected.'))
+                return
+            end
+
+            if not sheltering then
+                sheltering = true
+                suspendPullers()
+                -- Read by every mover in bloodlines.lua the same way the life
+                -- force hold is, so nothing walks him out of the shelter.
+                State.BL_ShelterHold = 'sheltering while idle'
+            end
+
+            local mode = Options.BL_ShelterMode.Value
+            if on == false and mode ~= 'Only stay still' and now - lastSitAt > 60 then
+                lastSitAt = now
+                task.spawn(sitAndCheck)
+            end
+
+            shelterLabel:SetText(string.format(
+                '%s. Sat %d time(s), %d granted a field. Lost it %d time(s).',
+                on and 'Sheltering, protected' or 'Sheltering, NOT protected',
+                record.sits, record.sitsThatGranted, record.losses))
+            State.BL_ShelterNote = on and 'sheltered and protected' or 'sheltered, no field'
+        end)
+    end
 
     -- ================================================================
     --  CLIENT HEALTH
