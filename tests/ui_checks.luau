@@ -587,6 +587,8 @@ do
     handle.Parent = frame
 
     local stop = Util.draggable(handle, frame)
+    -- No AnchorPoint on this stub frame, which is the unanchored case; the
+    -- anchored one is checked against Util.anchoredOffset further down.
 
     -- Grab the handle at a point 40,20 inside the window.
     UI_MOUSE = Vector2.new(560, 270)
@@ -1204,6 +1206,73 @@ do
         win:_applySearch('gone')
         win:_applySearch('')
     end)
+end
+
+-- ── the watermark nudge ───────────────────────────────────────
+-- rin: "every time I click it, it nudges to the left." The drag wrote
+-- AbsolutePosition, which is a top-left, straight into Position, which
+-- places the anchor point. On a panel anchored (0.5, 0) that moved its
+-- centre to where its left edge had been: half its width, every click.
+do
+    local Util = Library.Util
+    local x, y = Util.anchoredOffset(100, 12, 0.5, 0, 238, 30)
+    check('an anchored panel keeps its left edge', x == 219 and y == 12,
+        tostring(x) .. ',' .. tostring(y))
+
+    local px, py = Util.anchoredOffset(100, 12, 0, 0, 238, 30)
+    check('an unanchored one is left alone', px == 100 and py == 12,
+        tostring(px) .. ',' .. tostring(py))
+
+    local cx, cy = Util.anchoredOffset(100, 100, 0.5, 0.5, 200, 80)
+    check('a centre anchor takes half of both', cx == 200 and cy == 140,
+        tostring(cx) .. ',' .. tostring(cy))
+
+    local nx, ny = Util.anchoredOffset(7, 9, nil, nil, nil, nil)
+    check('a missing anchor is not an error', nx == 7 and ny == 9)
+end
+
+-- ── the rail's categories ─────────────────────────────────────
+-- rin: "the tabs within the category don't fall under its title." A
+-- section header took the order `#self._sections * 100 + 1`, which for
+-- section two was 101 -- the same number as section one's first page
+-- row. Every header now owns its hundred mark.
+--
+-- Built fresh, because the window above has had pages destroyed under
+-- it and a destroyed row's order says nothing.
+do
+    local W = Library:CreateWindow({ Title = 'Yazu', Subtitle = '0.1', AutoShow = true })
+    local railWin = W._window or W
+    local first = railWin:addSection('Universal')
+    first:addPage('Players')
+    first:addPage('Visuals')
+    local second = railWin:addSection('Bloodlines')
+    second:addPage('Home')
+    second:addPage('Boss Farm')
+    second:addPage('Safety')
+
+    local taken = {}
+    local clash = nil
+    for index, section in ipairs(railWin._sections) do
+        local headerOrder = section.header.LayoutOrder
+        check('section ' .. index .. ' header owns its hundred',
+            headerOrder == index * 100, tostring(headerOrder))
+        if taken[headerOrder] then clash = headerOrder end
+        taken[headerOrder] = true
+        for pageIndex, page in ipairs(section.pages) do
+            local rowOrder = page.navRow.LayoutOrder
+            check('section ' .. index .. ' row ' .. pageIndex .. ' sorts under its title',
+                rowOrder > headerOrder and rowOrder < (index + 1) * 100,
+                tostring(rowOrder))
+            if taken[rowOrder] then clash = rowOrder end
+            taken[rowOrder] = true
+        end
+    end
+    check('there is more than one section to get this wrong',
+        #railWin._sections > 1, tostring(#railWin._sections))
+    -- Two rows on the same number let the layout pick between them itself.
+    check('no two rail rows share an order', clash == nil, tostring(clash))
+
+    railWin:destroy()
 end
 
 print('')
