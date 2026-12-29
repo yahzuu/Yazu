@@ -21,7 +21,10 @@ local Toggles = getgenv().Toggles
 local Players = Services and Services.Players or game:GetService('Players')
 local LocalPlayer = Players.LocalPlayer
 
-local DRIVE_BUILD = 'd17'
+local DRIVE_BUILD = 'd18'
+-- Sampled immediately before the sit remote fires and read immediately after,
+-- because a reading taken at the end of the run has two farms in between it.
+local sitHadFieldBefore = nil
 local TRIGGER = 'Yazu/run_feature_check.txt'
 local REPORT = 'Yazu/feature_check.txt'
 local SETTLE = 60
@@ -173,6 +176,10 @@ local function checkShelter()
         -- This is the measurement of rin's own claim that sitting grants the
         -- field. The ratio is the answer, taken off his client.
         say('  (that ratio is the answer to whether sitting grants it)')
+    end
+    say('  while a farm is on the shelter acts: ' .. tostring(info.whileFarming))
+    if info.stillFor then
+        say(string.format('  he has not moved for %.0fs', info.stillFor))
     end
     say('  lost the field ' .. tostring(info.losses) .. ' time(s) this session')
     if info.lastSit then say('  last sit: ' .. tostring(info.lastSit)) end
@@ -595,6 +602,8 @@ local function checkChakraSit(pointName)
             if value == nil then return 'not there' end
             return tostring(value.Value)
         end
+        local c0 = character()
+        sitHadFieldBefore = (c0 and c0:FindFirstChild('ForceField') ~= nil) or false
         say('  before the call: InDanger ' .. read('InDanger')
             .. ', Knocked ' .. read('Knocked')
             .. ', Stunned ' .. read('Stunned')
@@ -623,6 +632,28 @@ local function checkChakraSit(pointName)
     say('  HumanoidRootPart.Anchored is now ' .. tostring(root and root.Anchored))
     say('  (Humanoid.Sit stays false by design: the game anchors instead of seating)')
     say('  result: ' .. (ok and 'sat' or 'did not sit'))
+    -- The d17 run read a force field at the END of the session, after two
+    -- farms had run, which is too far from the sit to attribute to it. Read it
+    -- here, in the same breath as the sit, so the next run says plainly
+    -- whether sitting granted it. rin says it does; d16 said it did not, but
+    -- d16's sit was refused, so d16 measured nothing.
+    do
+        local char = character()
+        local before = sitHadFieldBefore
+        local after = (char and char:FindFirstChild('ForceField') ~= nil) or false
+        say('  force field before the sit: ' .. tostring(before)
+            .. ', right after it: ' .. tostring(after))
+        if before == false and after == true then
+            say('  SITTING GRANTED THE FIELD. rin is right, and this is the measurement.')
+        elseif before == false and after == false then
+            task.wait(3)
+            local char2 = character()
+            local later = (char2 and char2:FindFirstChild('ForceField') ~= nil) or false
+            say('  three seconds later: ' .. tostring(later)
+                .. (later and ' -- granted, just not instantly'
+                    or ' -- sitting did not grant one'))
+        end
+    end
 end
 
 --- Teleport to an item the farm knows about, and measure the move.
