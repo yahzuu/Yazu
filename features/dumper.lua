@@ -90,7 +90,7 @@ local USSI_CACHE = 'ussi_cache/saveinstance.luau'
 --  Bumped by hand on every change to this section. The log's first line
 --  carries it, so a run on a stale copy from the CDN is obvious at a
 --  glance instead of being mistaken for the fix not working.
-local SAVE_BUILD = 's4'
+local SAVE_BUILD = 's5'
 local STAGE_FILE = 'Yazu/saveworld_stage.txt'
 local stageLines = {}
 
@@ -326,9 +326,73 @@ task.spawn(function()
         return character:FindFirstChild('HumanoidRootPart') ~= nil
     end
 
+    -- Roblox streams in only what is near the player, so a save taken in
+    -- one village has nothing from the next one in it. The Durana sensei
+    -- was missing from the first save for exactly that reason. This
+    -- trigger walks the character to a coordinate first, waits for the
+    -- world to arrive around it, and only then saves.
+    --
+    --  CONFIRMED: the game's own map table labels this point
+    --  "Durana Village".
+    --      PointName part at 1887.2225, -128.1394, 1020.4687
+    --      [world_1798533195.rbxlx | place 10266164381 | 2026-12-29]
+    local SURVEY_SPOTS = {
+        ['Yazu/run_durana_save.txt'] = {
+            name = 'Durana Village',
+            cf = CFrame.new(1887.2225, -128.1394, 1020.4687),
+            waitFor = 'Durana Sensei',
+        },
+    }
+
+    --- Walk there, then wait for the thing worth measuring to stream in.
+    --- Returns whether it arrived, and how long the wait took.
+    local function surveyTo(spot)
+        local travel = State and State.BloodlinesTravelTo
+        if type(travel) ~= 'function' then
+            stage('no travel function published, cannot move to ' .. spot.name)
+            return false, 0
+        end
+        local moved = travel(spot.cf)
+        stage('travel to ' .. spot.name .. ': ' .. tostring(moved))
+        if not moved then return false, 0 end
+        local waited = 0
+        while waited < 150 do
+            task.wait(5)
+            waited = waited + 5
+            if workspace:FindFirstChild(spot.waitFor) then
+                stage(spot.waitFor .. ' streamed in after ' .. waited .. 's')
+                -- A model arrives before everything around it does.
+                task.wait(20)
+                return true, waited
+            end
+            -- Standing still can stop the client asking for more, so nudge
+            -- back onto the mark every other pass.
+            if waited % 10 == 0 then travel(spot.cf) end
+        end
+        stage(spot.waitFor .. ' never streamed in, saving what is here anyway')
+        return false, waited
+    end
+
     while true do
         task.wait(5)
         if type(readfile) == 'function' then
+            for path, spot in pairs(SURVEY_SPOTS) do
+                local there = pcall(readfile, path)
+                if there and os.clock() - BORN >= SETTLE then
+                    pcall(delfile, path)
+                    stage('save build ' .. SAVE_BUILD .. ', survey trigger for ' .. spot.name)
+                    local waited = 0
+                    while not loadedIn() and waited < 180 do
+                        task.wait(2)
+                        waited = waited + 2
+                    end
+                    surveyTo(spot)
+                    local started, why = pcall(saveWorldAndReport)
+                    if not started then
+                        stage('saveWorldAndReport threw: ' .. tostring(why))
+                    end
+                end
+            end
             local ok = pcall(readfile, 'Yazu/run_save_world.txt')
             if ok and os.clock() - BORN >= SETTLE then
                 stage('save build ' .. SAVE_BUILD .. ', trigger file seen')
