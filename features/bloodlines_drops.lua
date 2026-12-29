@@ -65,7 +65,13 @@ return function(State, Tabs, Services, Library)
     local Workspace = Services.Workspace or game:GetService('Workspace')
     local LocalPlayer = Players.LocalPlayer
 
-    local Tab = Tabs.blItems or Tabs.blFarm or Tabs.bloodlines or Tabs.main
+    -- Tabs.blItems does not exist. main.lua:119 calls it blItemFarm, so
+    -- this fell through to Tabs.blFarm, which main.lua:150 aliases to the
+    -- BOSS Farm tab -- and the drop scanner and the session haul
+    -- have been drawing on the wrong page. A fallback chain hides a
+    -- misspelling by working.
+    local Tab = Tabs.blItemFarm or Tabs.blItems or Tabs.blFarm
+        or Tabs.bloodlines or Tabs.main
     if not Tab then return end
     local Grp = Tab:AddRightGroupbox('Drop Scanner')
 
