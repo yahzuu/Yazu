@@ -1,6 +1,6 @@
 -- ================================================================
 --  Yazu | features/bloodlines_esp.lua   (ESP tab > Player Box)
---  The box ESP, format seventeen: brackets round the body, bars flush
+--  The box ESP, format eighteen: brackets round the body, health and chakra rails together on the left
 --  on its edges with their true value at the head of the rail, village
 --  and bloodline justified against the right side, distance and the
 --  held item along the bottom.
@@ -90,6 +90,25 @@ return function(State, Tabs, Services, Library)
         return string.format('%d', math.floor(current + 0.5))
     end
 
+    --- The readout Zero Hub puts at the head of its health rail: a whole
+    --- percentage with no space before the sign. A missing or zero maximum has
+    --- no percentage to give, so it falls back to nothing rather than to 100.
+    function Pure.percentText(current, maximum)
+        if type(current) ~= 'number' or current ~= current then return nil end
+        if type(maximum) ~= 'number' or maximum ~= maximum or maximum <= 0 then return nil end
+        if current < 0 then current = 0 end
+        if current > maximum then current = maximum end
+        return string.format('%d%%', math.floor(current / maximum * 100 + 0.5))
+    end
+
+    --- The readout for a rail, in whichever style is asked for.
+    function Pure.railText(style, current, maximum)
+        if style == 'Percent' then
+            return Pure.percentText(current, maximum) or Pure.valueText(current, maximum)
+        end
+        return Pure.valueText(current, maximum)
+    end
+
     --- How full a rail is, 0 to 1. A missing maximum means a full rail,
     --- because a bar with no scale should not read as empty.
     function Pure.fillOf(current, maximum)
@@ -147,7 +166,7 @@ return function(State, Tabs, Services, Library)
     function Pure.bottomText(distance, held)
         local bits = {}
         if type(distance) == 'number' and distance == distance then
-            bits[#bits + 1] = string.format('%d m', math.floor(distance + 0.5))
+            bits[#bits + 1] = string.format('%dm', math.floor(distance + 0.5))
         end
         if type(held) == 'string' and held ~= '' then bits[#bits + 1] = held end
         if #bits == 0 then return nil end
@@ -213,7 +232,7 @@ return function(State, Tabs, Services, Library)
         bracket  = Color3.fromRGB(224, 88, 88),
         friendly = Color3.fromRGB(61, 220, 132),
         name     = Color3.fromRGB(255, 255, 255),
-        user     = Color3.fromRGB(176, 176, 184),
+        user     = Color3.fromRGB(94, 196, 255),
         village  = Color3.fromRGB(224, 164, 88),
         blood    = Color3.fromRGB(198, 150, 255),
         bottom   = Color3.fromRGB(176, 176, 184),
@@ -481,42 +500,49 @@ return function(State, Tabs, Services, Library)
                 e.ckText.Visible = false
                 e.blText.Visible = false
 
+                local valueStyle = option('BLE_ValueStyle', 'Percent')
+                local leftCursor = left - railWidth - 3
                 if toggled('BLE_HealthBar', true) then
-                    paintRail(e, 1, left - railWidth - 3, top, height, hpFraction, hpColour, railWidth)
-                    local label = Pure.valueText(item.humanoid.Health, item.humanoid.MaxHealth)
+                    paintRail(e, 1, leftCursor, top, height, hpFraction, hpColour, railWidth)
+                    local label = Pure.railText(valueStyle, item.humanoid.Health, item.humanoid.MaxHealth)
                     if label and toggled('BLE_Values', true) then
                         e.hpText.Text = label
                         e.hpText.Size = textSize - 1
                         e.hpText.Color = hpColour
-                        e.hpText.Position = Vector2.new(left - railWidth - 7 - e.hpText.TextBounds.X, top - 1)
+                        e.hpText.Position = Vector2.new(leftCursor - 4 - e.hpText.TextBounds.X, top - 1)
                         e.hpText.Visible = true
                     end
+                    leftCursor = leftCursor - railWidth - 2
                 end
 
-                -- right edge: chakra, then blood outboard of it
-                local rightCursor = right + 3
+                -- chakra sits beside health on the left, the way Zero Hub draws it,
+                -- rather than across the body on the right edge
                 if toggled('BLE_ChakraBar', true) then
                     local chakra = backpackNumber(item.player, 'chakra')
                     local maxChakra = backpackNumber(item.player, 'maxChakra')
                     if chakra then
-                        paintRail(e, 2, rightCursor, top, height,
+                        paintRail(e, 2, leftCursor, top, height,
                             Pure.fillOf(chakra, maxChakra), COLOUR.chakra, railWidth)
-                        local label = Pure.valueText(chakra, maxChakra)
+                        local label = Pure.railText(valueStyle, chakra, maxChakra)
                         if label and toggled('BLE_Values', true) then
                             e.ckText.Text = label
                             e.ckText.Size = textSize - 2
-                            e.ckText.Position = Vector2.new(rightCursor, top - 1 - textSize)
+                            e.ckText.Color = COLOUR.chakra
+                            e.ckText.Position = Vector2.new(leftCursor - 4 - e.ckText.TextBounds.X, top - 1 + textSize)
                             e.ckText.Visible = true
                         end
-                        rightCursor = rightCursor + railWidth + 3
+                        leftCursor = leftCursor - railWidth - 2
                     end
                 end
+
+                -- blood keeps the right edge to itself
+                local rightCursor = right + 3
                 if toggled('BLE_BloodBar', true) then
                     local blood = backpackNumber(item.player, 'blood')
                     if blood then
                         paintRail(e, 3, rightCursor, top, height,
                             Pure.fillOf(blood, 100), COLOUR.bloodBar, railWidth)
-                        local label = Pure.valueText(blood, nil)
+                        local label = Pure.railText(valueStyle, blood, 100)
                         if label and toggled('BLE_Values', true) then
                             e.blText.Text = label
                             e.blText.Size = textSize - 2
@@ -624,7 +650,10 @@ return function(State, Tabs, Services, Library)
     Grp:AddDropdown('BLE_Style', {
         Text = 'Frame', Default = 1, Values = { 'Brackets', 'Box', 'None' },
     })
-    Grp:AddToggle('BLE_HealthColour', { Text = 'Frame follows health', Default = true })
+    Grp:AddToggle('BLE_HealthColour', { Text = 'Frame follows health', Default = false,
+        Tooltip = 'Off: the brackets stay white and only the health rail carries the colour, which is how Zero Hub draws it.' })
+    Grp:AddDropdown('BLE_ValueStyle', { Text = 'Rail readout', Values = { 'Percent', 'Exact' },
+        Default = 'Percent', Tooltip = 'Percent reads 100%. Exact reads 100 / 100.' })
     Grp:AddToggle('BLE_Values', {
         Text = 'True values, not percentages',
         Default = true,
@@ -634,8 +663,8 @@ return function(State, Tabs, Services, Library)
     Grp:AddDivider()
 
     Grp:AddToggle('BLE_HealthBar', { Text = 'Health bar (left edge)', Default = true })
-    Grp:AddToggle('BLE_ChakraBar', { Text = 'Chakra bar (right edge)', Default = true })
-    Grp:AddToggle('BLE_BloodBar', { Text = 'Blood bar (right edge)', Default = true })
+    Grp:AddToggle('BLE_ChakraBar', { Text = 'Chakra bar (left, beside health)', Default = true })
+    Grp:AddToggle('BLE_BloodBar', { Text = 'Blood bar (right edge)', Default = false })
     Grp:AddToggle('BLE_Username', { Text = '@username under the name', Default = true })
     Grp:AddToggle('BLE_Village', { Text = 'Village and rank', Default = true })
     Grp:AddToggle('BLE_Bloodline', { Text = 'Bloodline', Default = true })

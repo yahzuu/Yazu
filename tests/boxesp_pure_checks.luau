@@ -66,13 +66,13 @@ check('neither draws nothing', Pure.villageText({}) == nil)
 check('no entry draws nothing', Pure.villageText(nil) == nil)
 
 print('box esp: the bottom line')
-check('distance then held', Pure.bottomText(796, 'Silver Zabunagi') == '796 m  -  Silver Zabunagi',
+check('distance then held', Pure.bottomText(796, 'Silver Zabunagi') == '796m  -  Silver Zabunagi',
     Pure.bottomText(796, 'Silver Zabunagi'))
-check('distance alone', Pure.bottomText(320, nil) == '320 m')
+check('distance alone', Pure.bottomText(320, nil) == '320m')
 check('held alone', Pure.bottomText(nil, 'Kunai') == 'Kunai')
-check('empty hands are not a blank entry', Pure.bottomText(12, '') == '12 m')
+check('empty hands are not a blank entry', Pure.bottomText(12, '') == '12m')
 check('neither draws nothing', Pure.bottomText(nil, nil) == nil)
-check('distance is rounded', Pure.bottomText(796.6, nil) == '797 m')
+check('distance is rounded', Pure.bottomText(796.6, nil) == '797m')
 
 print('box esp: bloodline from the character attributes')
 local LIST = { 'Haruno', 'Uzumaki', 'Hyuga', 'Otsutsuki' }
@@ -118,6 +118,30 @@ do
     local _, _, w3 = Pure.boxFrom(500, 100, 101, 0 / 0)
     check('a nan ratio does not make a nan width', w3 == w3 and w3 >= 4, w3)
 end
+
+print('')
+print('esp: the Zero Hub readout')
+
+check('a full bar reads 100%', Pure.percentText(100, 100) == '100%', Pure.percentText(100, 100))
+check('half reads 50%', Pure.percentText(50, 100) == '50%')
+check('it rounds rather than truncates', Pure.percentText(2, 3) == '67%', Pure.percentText(2, 3))
+check('empty reads 0%', Pure.percentText(0, 100) == '0%')
+check('negative health is floored at 0%', Pure.percentText(-20, 100) == '0%')
+check('overheal is capped at 100%', Pure.percentText(300, 100) == '100%')
+check('no space before the sign', Pure.percentText(100, 100):find(' ') == nil)
+check('no maximum means no percentage', Pure.percentText(50, nil) == nil)
+check('a zero maximum means no percentage', Pure.percentText(50, 0) == nil)
+check('a negative maximum means no percentage', Pure.percentText(50, -5) == nil)
+check('nan current is refused', Pure.percentText(0 / 0, 100) == nil)
+check('nan maximum is refused', Pure.percentText(50, 0 / 0) == nil)
+check('a string is refused', Pure.percentText('50', 100) == nil)
+
+check('percent style gives a percentage', Pure.railText('Percent', 50, 100) == '50%')
+check('exact style gives the values', Pure.railText('Exact', 50, 100) == '50 / 100')
+check('percent style falls back when there is no maximum',
+    Pure.railText('Percent', 50, nil) == '50', Pure.railText('Percent', 50, nil))
+check('an unknown style is treated as exact', Pure.railText('Wat', 50, 100) == '50 / 100')
+check('nil style is treated as exact', Pure.railText(nil, 50, 100) == '50 / 100')
 
 print('')
 print(string.format('box esp: %d passed, %d failed', pass, fail))
