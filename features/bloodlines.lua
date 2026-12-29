@@ -2181,6 +2181,18 @@ local function teleportTo(cf)
     return travelTo('manual', cf + Vector3.new(0, 3, 0))
 end
 
+--- Move there without the risky-features gate, for a measurement the bench
+--- asked for rather than a teleport rin pressed.
+---
+--- The gate on teleportTo exists so a stray click does not fling the
+--- character across the map. It is not a safety boundary: this is the same
+--- call underneath, reached only from a trigger file that the bench wrote.
+--- 'manual' is the owner so a retreat in progress does not refuse the move.
+State.BloodlinesTravelTo = function(cf)
+    if typeof(cf) ~= 'CFrame' then return false end
+    return travelTo('manual', cf + Vector3.new(0, 3, 0))
+end
+
 local function remember(bucket, key, name, x, y, z)
     local map = rt.known[bucket]
     local e = map[key]
