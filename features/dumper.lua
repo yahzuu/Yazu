@@ -87,6 +87,10 @@ local USSI_CACHE = 'ussi_cache/saveinstance.luau'
 -- so the save writes its own breadcrumbs. Every stage appends one line
 -- to Yazu/saveworld_stage.txt. If the save stops, the last line says
 -- where, which beats guessing at a silent black box.
+--  Bumped by hand on every change to this section. The log's first line
+--  carries it, so a run on a stale copy from the CDN is obvious at a
+--  glance instead of being mistaken for the fix not working.
+local SAVE_BUILD = 's3'
 local STAGE_FILE = 'Yazu/saveworld_stage.txt'
 local stageLines = {}
 
@@ -316,7 +320,7 @@ task.spawn(function()
             local ok = pcall(readfile, 'Yazu/run_save_world.txt')
             if ok then
                 pcall(delfile, 'Yazu/run_save_world.txt')
-                stage('trigger file seen')
+                stage('save build ' .. SAVE_BUILD .. ', trigger file seen')
                 -- Nothing is worth saving until the character exists: the
                 -- map streams in around it.
                 local waited = 0
@@ -327,6 +331,7 @@ task.spawn(function()
                 stage('loaded in: ' .. tostring(loadedIn())
                     .. ', waited ' .. tostring(waited) .. 's')
                 task.wait(10)
+                stage('calling saveWorldAndReport')
                 -- A throw in here used to kill this loop outright and the
                 -- thread died without a word, which is exactly the failure
                 -- the breadcrumbs exist to catch.
