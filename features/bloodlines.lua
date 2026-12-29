@@ -2501,22 +2501,90 @@ local QuestGrp   = (Tabs.blProgress or Tab):AddLeftGroupbox('Quests')
 -- Wrapped in a do block: bloodlines.lua sits at Luau's 200 local
 -- register ceiling at file scope, and a block frees its names on exit.
 do
-    local CONTINUE_TEXT = 'continue'
-    local continueState = { fired = false, path = nil, looked = 0 }
+    -- ================================================================
+    --  LOAD IN
+    --
+    --  rin: "when I load in I have to press something and then press
+    --  continue." Then: "it fails at pressing anything to continue."
+    --
+    --  Both screens are now CONFIRMED from the 1798523326 dump, so
+    --  nothing below is guessed.
+    --
+    --  STAGE 1, the tap screen. LoadingGui.Text.Tap fades in when the
+    --  place has loaded, and the screen waits on
+    --  UserInputService.InputBegan, not on a button:
+    --
+    --      Data.Connections["1"] = UserInputService.InputBegan:Connect(
+    --          ...
+    --          if Input.UserInputType == Enum.UserInputType.MouseButton1
+    --              then Data:tap() end
+    --      [LoadingGui module | dump 1798523326 L423408-L423432]
+    --
+    --  MouseButton1 and gamepad only. No keyboard branch, so a key does
+    --  nothing. Firing that connection blind is not possible either: the
+    --  callback indexes Input.UserInputType and would error on nil. So
+    --  this sends a real click through VirtualInputManager, which is
+    --  the one thing that screen is listening for.
+    --
+    --  Gate: Tap's TextTransparency reaches 0 when loaded and tweens
+    --  back to 1 on tap [L423405, L423452], so the click only goes out
+    --  while that label is actually showing.
+    --
+    --  STAGE 2, the menu. Confirmed path and signal:
+    --
+    --      PlayerGui.ClientGui.MenuScreen.Menu.Continue
+    --      [GUI = PlayerGui.ClientGui | L403]
+    --      [MenuScreen = GUI.MenuScreen | L576]
+    --      [Menu = MenuScreen.Menu | L579]
+    --      Menu.Continue.MouseButton1Down:Connect(function()
+    --          LoadIntoGame(true) end)                        [L1221]
+    --
+    --  The first attempt looked for a button whose own Text read
+    --  "continue" and found none, which is why it is now found by its
+    --  path first, then by its Name, then by its text. Siblings on that
+    --  same Menu are NewGame, MainMenu, ServerList, Controls and
+    --  Testing [L1224-L1283]; NewGame would start a fresh character
+    --  over a real one, so only Continue is ever pressed.
+    --
+    --  LoadIntoGame is itself gated on `Flag == false` [L1153], so a
+    --  second press is a no-op rather than a second load.
+    -- ================================================================
 
-    --- Trim and lower a button's visible text. Pure.
-    local function buttonText(instance)
-        local ok, text = pcall(function() return instance.Text end)
-        if not ok or type(text) ~= 'string' then return nil end
-        text = string.gsub(text, '<[^>]->', '')          -- rich text tags
+    local CONTINUE_TEXT = 'continue'
+    local continueState = { fired = false, path = nil, looked = 0, taps = 0, seen = 0 }
+
+    --- Trim, strip rich-text tags, lower. Pure.
+    local function cleanText(text)
+        if type(text) ~= 'string' then return '' end
+        text = string.gsub(text, '<[^>]->', '')
         text = string.gsub(text, '%s+', ' ')
         text = string.gsub(text, '^%s*(.-)%s*$', '%1')
-        if text == '' then return nil end
         return string.lower(text)
     end
 
-    --- Is this button on screen and able to be pressed? A button inside a
-    --- hidden frame is not, so every ancestor is checked too.
+    --- The word on a button: its own Text, or the first non-empty one
+    --- in its descendants, which is the shape the first attempt missed.
+    local function buttonText(instance)
+        local own
+        pcall(function() own = cleanText(instance.Text) end)
+        if own and own ~= '' then return own end
+        local kids
+        local ok = pcall(function() kids = instance:GetDescendants() end)
+        if not ok or type(kids) ~= 'table' then return '' end
+        for _, node in ipairs(kids) do
+            local text
+            pcall(function()
+                if node:IsA('TextLabel') or node:IsA('TextButton') then
+                    text = cleanText(node.Text)
+                end
+            end)
+            if text and text ~= '' then return text end
+        end
+        return ''
+    end
+
+    --- On screen and pressable? A button inside a hidden frame is not,
+    --- so every ancestor is checked too.
     local function buttonShowing(instance)
         local ok, visible = pcall(function() return instance.Visible end)
         if not ok or visible == false then return false end
@@ -2531,52 +2599,143 @@ do
         return true
     end
 
-    --- Every showing button in the PlayerGui, as { instance, text, path }.
+    --- Where to look. PlayerGui always; the executor's hidden container
+    --- and CoreGui when this executor exposes them.
+    local function guiRoots()
+        local roots = {}
+        local gui = LocalPlayer:FindFirstChildOfClass('PlayerGui')
+        if gui then roots[#roots + 1] = gui end
+        local hidden = rawget(getfenv(), 'gethui')
+        if type(hidden) == 'function' then
+            local ok, container = pcall(hidden)
+            if ok and container then roots[#roots + 1] = container end
+        end
+        pcall(function()
+            local core = game:GetService('CoreGui')
+            if core then roots[#roots + 1] = core end
+        end)
+        return roots
+    end
+
+    --- Every showing button, as { instance, name, text, path, size }.
+    --- Buttons with no text are kept: Show Me The Buttons has to list
+    --- them, and Continue may well be one of them.
     local function showingButtons()
         local out = {}
-        local gui = LocalPlayer:FindFirstChildOfClass('PlayerGui')
-        if not gui then return out end
-        local ok, kids = pcall(function() return gui:GetDescendants() end)
-        if not ok or type(kids) ~= 'table' then return out end
-        for _, node in ipairs(kids) do
-            local isButton = false
-            pcall(function() isButton = node:IsA('TextButton') or node:IsA('ImageButton') end)
-            if isButton and buttonShowing(node) then
-                local text = buttonText(node)
-                if text then
-                    local path
-                    pcall(function() path = node:GetFullName() end)
-                    out[#out + 1] = { instance = node, text = text, path = path or node.Name }
+        for _, root in ipairs(guiRoots()) do
+            local kids
+            local ok = pcall(function() kids = root:GetDescendants() end)
+            if ok and type(kids) == 'table' then
+                for _, node in ipairs(kids) do
+                    local isButton = false
+                    pcall(function()
+                        isButton = node:IsA('TextButton') or node:IsA('ImageButton')
+                    end)
+                    if isButton and buttonShowing(node) then
+                        local path, size
+                        pcall(function() path = node:GetFullName() end)
+                        pcall(function() size = node.AbsoluteSize end)
+                        out[#out + 1] = {
+                            instance = node,
+                            name = node.Name,
+                            text = buttonText(node),
+                            path = path or node.Name,
+                            size = size,
+                        }
+                    end
                 end
             end
         end
         return out
     end
 
-    --- Press a button the way the game's own click would. Returns ok, how.
-    local function pressButton(instance)
-        local connections = rawget(getfenv(), 'getconnections') or getconnections
-        if type(connections) == 'function' then
-            for _, signalName in ipairs({ 'MouseButton1Click', 'MouseButton1Down', 'Activated' }) do
-                local ok, list = pcall(function() return connections(instance[signalName]) end)
-                if ok and type(list) == 'table' and #list > 0 then
-                    local fired = false
-                    for _, connection in ipairs(list) do
-                        if pcall(function() connection:Fire() end) then fired = true end
-                    end
-                    if fired then return true, signalName end
-                end
-            end
-            return false, 'no connections on that button'
-        end
-        return false, 'this executor has no getconnections'
+    --- The Continue button at its confirmed path, or nil.
+    local function continueAtPath()
+        local found
+        pcall(function()
+            local gui = LocalPlayer:FindFirstChildOfClass('PlayerGui')
+            if not gui then return end
+            local client = gui:FindFirstChild('ClientGui')
+            if not client then return end
+            local screen = client:FindFirstChild('MenuScreen')
+            if not screen then return end
+            local menu = screen:FindFirstChild('Menu')
+            if not menu then return end
+            found = menu:FindFirstChild('Continue')
+        end)
+        return found
     end
 
-    --- Find the Continue button and press it. Returns ok, howOrWhy.
+    --- Press a button the way the game's own click would. The menu
+    --- listens on MouseButton1Down, so that comes first.
+    local function pressButton(instance)
+        local connections = rawget(getfenv(), 'getconnections')
+        if type(connections) ~= 'function' then
+            return false, 'this executor has no getconnections'
+        end
+        for _, signalName in ipairs({ 'MouseButton1Down', 'MouseButton1Click', 'Activated' }) do
+            local ok, list = pcall(function() return connections(instance[signalName]) end)
+            if ok and type(list) == 'table' and #list > 0 then
+                local fired = false
+                for _, connection in ipairs(list) do
+                    if pcall(function() connection:Fire() end) then fired = true end
+                end
+                if fired then return true, signalName end
+            end
+        end
+        return false, 'no connections on that button'
+    end
+
+    --- Is the tap screen asking for a click right now? Tap's
+    --- TextTransparency is 0 while it is, 1 once it has been tapped.
+    local function tapShowing()
+        local showing = false
+        pcall(function()
+            local gui = LocalPlayer:FindFirstChildOfClass('PlayerGui')
+            if not gui then return end
+            local loading = gui:FindFirstChild('LoadingGui')
+            if not loading or loading.Enabled == false then return end
+            local text = loading:FindFirstChild('Text')
+            local tap = text and text:FindFirstChild('Tap')
+            if not tap then return end
+            showing = tap.TextTransparency < 0.9
+        end)
+        return showing
+    end
+
+    --- Stage 1. A real MouseButton1 click, which is the only thing that
+    --- screen's InputBegan handler acts on.
+    local function pressAnything()
+        local vim = nil
+        pcall(function() vim = game:GetService('VirtualInputManager') end)
+        if not vim then return false, 'no VirtualInputManager on this executor' end
+        local camera = workspace.CurrentCamera
+        local view = camera and camera.ViewportSize or Vector2.new(800, 600)
+        local x, y = view.X / 2, view.Y / 2
+        local sent = pcall(function() vim:SendMouseButtonEvent(x, y, 0, true, game, 1) end)
+        if not sent then return false, 'VirtualInputManager refused the input' end
+        pcall(function() vim:SendMouseButtonEvent(x, y, 0, false, game, 1) end)
+        continueState.taps = continueState.taps + 1
+        return true, 'a click in the middle of the screen'
+    end
+
+    --- Find Continue and press it. Path first, then Name, then text.
     local function pressContinue()
         continueState.looked = continueState.looked + 1
-        for _, entry in ipairs(showingButtons()) do
-            if entry.text == CONTINUE_TEXT then
+        local direct = continueAtPath()
+        if direct and buttonShowing(direct) then
+            local ok, how = pressButton(direct)
+            if ok then
+                continueState.fired = true
+                continueState.path = direct:GetFullName()
+                print('[yazu] Continue pressed via ' .. tostring(how) .. ' at ' .. tostring(continueState.path))
+            end
+            return ok, how
+        end
+        local found = showingButtons()
+        continueState.seen = #found
+        for _, entry in ipairs(found) do
+            if cleanText(entry.name) == CONTINUE_TEXT or entry.text == CONTINUE_TEXT then
                 local ok, how = pressButton(entry.instance)
                 if ok then
                     continueState.fired = true
@@ -2586,36 +2745,43 @@ do
                 return ok, how
             end
         end
-        return false, 'no Continue button on screen'
+        return false, 'no Continue on screen (' .. #found .. ' buttons showing)'
     end
 
     State.BloodlinesPressContinue = pressContinue
     State.BloodlinesShowingButtons = showingButtons
+    State.BloodlinesPressAnything = pressAnything
+    State.BloodlinesTapShowing = tapShowing
 
     local LoadGrp = (Tabs.blHome or Tab):AddLeftGroupbox('Load In')
 
+    LoadGrp:AddToggle('BL_PressAnything', { Text = 'Tap To Start', Default = true,
+        -- Only while LoadingGui.Text.Tap is actually showing, so the
+        -- click cannot land on anything else.
+        Tooltip = 'Click through the tap screen for you' })
     LoadGrp:AddToggle('BL_AutoContinue', { Text = 'Auto Continue', Default = true,
-        -- Only the button whose text is exactly "Continue". New Game sits
-        -- right above it and would start a fresh character over a real one.
-        Tooltip = 'Press Continue for you when the game asks' })
+        Tooltip = 'Press Continue on the menu for you' })
     LoadGrp:AddSlider('BL_ContinueDelay', { Text = 'Wait First', Default = 2, Min = 0, Max = 15, Rounding = 0,
         Tooltip = 'Seconds to let the screen settle before pressing' })
     LoadGrp:AddButton({ Text = 'Press Continue Now', Func = function()
         local ok, why = pressContinue()
         Library:Notify(ok and 'Pressed Continue' or tostring(why), 4)
     end })
+    LoadGrp:AddButton({ Text = 'Tap Now', Func = function()
+        local ok, why = pressAnything()
+        Library:Notify(ok and ('Sent ' .. why) or tostring(why), 4)
+    end })
     LoadGrp:AddButton({ Text = 'Show Me The Buttons', Func = function()
-        -- The path is unknown, so this is how it gets written down. Every
-        -- showing button, with its full path, in the console.
         local found = showingButtons()
         if #found == 0 then
             Library:Notify('No buttons showing', 4)
-            print('[yazu] no showing buttons in PlayerGui')
+            print('[yazu] no showing buttons in PlayerGui, gethui or CoreGui')
             return
         end
         print('[yazu] ' .. #found .. ' showing buttons:')
         for _, entry in ipairs(found) do
-            print(string.format('  %-28s %s', '"' .. entry.text .. '"', entry.path))
+            local size = entry.size and (math.floor(entry.size.X) .. 'x' .. math.floor(entry.size.Y)) or '?'
+            print(string.format('  %-20s %-24s %-10s %s', entry.name, '"' .. entry.text .. '"', size, entry.path))
         end
         Library:Notify(#found .. ' buttons listed in the console', 5)
     end })
@@ -2625,13 +2791,15 @@ do
         local startedAt = os.clock()
         while not Library.Unloaded do
             task.wait(0.5)
-            local on = Toggles.BL_AutoContinue and Toggles.BL_AutoContinue.Value
-            if on and not continueState.fired then
+            if not continueState.fired then
                 local wait_ = Options.BL_ContinueDelay and Options.BL_ContinueDelay.Value or 2
                 if os.clock() - startedAt >= wait_ then
-                    local ok = pressContinue()
-                    if ok then
-                        pcall(function() ContinueStatus:SetText('Pressed Continue.') end)
+                    -- Stage 1 only while the tap label is up. Once it is
+                    -- gone the menu is next, and nothing else gets clicked.
+                    if Toggles.BL_PressAnything and Toggles.BL_PressAnything.Value and tapShowing() then
+                        pressAnything()
+                    elseif Toggles.BL_AutoContinue and Toggles.BL_AutoContinue.Value then
+                        pressContinue()
                     end
                 end
             end
@@ -2644,10 +2812,13 @@ do
             local text
             if continueState.fired then
                 text = 'Pressed Continue at ' .. tostring(continueState.path)
-            elseif continueState.looked == 0 then
+            elseif continueState.looked == 0 and continueState.taps == 0 then
                 text = 'Idle.'
+            elseif tapShowing() then
+                text = 'Tap screen is up. ' .. continueState.taps .. ' clicks sent.'
             else
-                text = 'Looking. ' .. continueState.looked .. ' passes, no Continue on screen yet.'
+                text = continueState.looked .. ' passes, ' .. continueState.seen
+                    .. ' buttons on screen, ' .. continueState.taps .. ' clicks sent.'
             end
             pcall(function() ContinueStatus:SetText(text) end)
         end

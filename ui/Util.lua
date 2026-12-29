@@ -392,6 +392,16 @@ end
 -- The approach is Linoria's: remember where inside the handle the grab landed
 -- and keep that point under the pointer, rather than accumulating a delta. A
 -- delta drifts whenever a frame is missed; a grab point cannot.
+--- A top-left in parent space, as the offset Position wants: Position
+--- places the anchor point, AbsolutePosition reports the top-left, and the
+--- two differ by the anchor times the size. Pure, so it can be checked
+--- without the game.
+-- @return number, number
+function Util.anchoredOffset(x, y, anchorX, anchorY, sizeX, sizeY)
+    return math.floor(x + (anchorX or 0) * (sizeX or 0) + 0.5),
+        math.floor(y + (anchorY or 0) * (sizeY or 0) + 0.5)
+end
+
 function Util.draggable(handle, target, onMove)
     local dragging = false
     local grabX, grabY = 0, 0
@@ -462,7 +472,16 @@ function Util.draggable(handle, target, onMove)
         wantX = math.clamp(wantX, keep - sizeX, viewX - keep)
         wantY = math.clamp(wantY, 0, math.max(0, viewY - keep))
 
-        local next = UDim2.fromOffset(math.floor(wantX + 0.5), math.floor(wantY + 0.5))
+        -- wantX/wantY are the target's top-left in parent space, because
+        -- AbsolutePosition is a top-left. Position, though, places the
+        -- anchor point. The watermark is anchored (0.5, 0) and every click
+        -- on it moved its centre to where its left edge had been, which is
+        -- the sideways nudge rin kept seeing. Put the anchor back.
+        local anchor = target.AnchorPoint
+        local anchorX, anchorY = 0, 0
+        if anchor then anchorX, anchorY = anchor.X, anchor.Y end
+        local nextX, nextY = Util.anchoredOffset(wantX, wantY, anchorX, anchorY, sizeX, sizeY)
+        local next = UDim2.fromOffset(nextX, nextY)
         target.Position = next
         if onMove then
             Util.safeCall(onMove, next)

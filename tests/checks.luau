@@ -411,16 +411,21 @@ do
     print('  Save This Spot has somewhere to write')
 end
 
--- ── the Continue screen ───────────────────────────────────────
--- rin: "when I load in I have to press something and then press continue,
--- and then that's when I actually spawn in." The labels are confirmed from
--- a screenshot of his client; the GUI path is not known, so the button is
--- found by its own text.
+-- ── loading in ────────────────────────────────────────────────
+-- Both screens are confirmed from the 1798523326 dump: the tap screen
+-- waits on UserInputService.InputBegan and acts on MouseButton1 alone
+-- (L423408-L423432), and the menu's button is
+-- PlayerGui.ClientGui.MenuScreen.Menu.Continue on MouseButton1Down
+-- (L403, L576, L579, L1221).
 do
     assert(type(State.BloodlinesPressContinue) == 'function',
         'the Continue press is not exported')
     assert(type(State.BloodlinesShowingButtons) == 'function',
         'the button scan is not exported')
+    assert(type(State.BloodlinesPressAnything) == 'function',
+        'the tap is not exported')
+    assert(type(State.BloodlinesTapShowing) == 'function',
+        'the tap gate is not exported')
 
     -- Nothing on screen in the stub, so it reports that rather than
     -- pressing something it guessed at.
@@ -429,10 +434,15 @@ do
     assert(type(why) == 'string' and why ~= '', 'and it has to say why, got ' .. tostring(why))
     print('  no Continue on screen: ' .. why)
 
+    -- The gate is what keeps the real click off the menu underneath.
+    assert(State.BloodlinesTapShowing() == false,
+        'no LoadingGui in the stub, so the tap gate must be shut')
+
     local found = State.BloodlinesShowingButtons()
     assert(type(found) == 'table', 'the scan returns a list')
     for _, entry in ipairs(found) do
         assert(type(entry.text) == 'string', 'every entry carries its text')
+        assert(type(entry.name) == 'string', 'and its name, which is how Continue is found')
         assert(entry.text == string.lower(entry.text), 'text is lowered for matching')
         assert(entry.instance ~= nil, 'and the button itself')
     end
@@ -440,5 +450,7 @@ do
 
     assert(Toggles.BL_AutoContinue ~= nil, 'Auto Continue has no toggle')
     assert(Toggles.BL_AutoContinue.Value == true, 'Auto Continue starts on')
+    assert(Toggles.BL_PressAnything ~= nil, 'Tap To Start has no toggle')
+    assert(Toggles.BL_PressAnything.Value == true, 'Tap To Start starts on')
     assert(Options.BL_ContinueDelay ~= nil, 'the settle delay has no slider')
 end

@@ -710,7 +710,15 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify, Icons)
             Size = UDim2.new(1, 0, 0, 28),
             BackgroundTransparency = 1,
             BorderSizePixel = 0,
-            LayoutOrder = #self._sections * 100 + 1,
+            -- The section is appended below, after this header is built, so
+            -- #self._sections is still one short here. It used to read
+            -- `#self._sections * 100 + 1`, which gave section two's header
+            -- the order 101 -- the same band as section one's first page
+            -- row, whose orders start at 101 too. The rows of one category
+            -- therefore sorted after the next category's title, which is
+            -- rin's "the tabs don't fall under its title". A header now owns
+            -- the hundred mark and its rows the numbers above it.
+            LayoutOrder = (#self._sections + 1) * 100,
             ZIndex = 4,
             Name = 'SectionHeader',
             Parent = self._nav.frame,
@@ -872,6 +880,7 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify, Icons)
         local order = 0
         for index = 1, #self._sections do
             if self._sections[index] == section then
+                -- Above its own header, which sits on index * 100.
                 order = index * 100 + 1 + #section.pages
                 break
             end
