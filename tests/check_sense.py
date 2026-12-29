@@ -8,6 +8,7 @@ of that class a script can see:
 
   1. a survey table published for callers that do not exist
   2. a feature that is on by default and can hold every other feature
+  3. ipairs over a table that is filled by string key, which reads nothing
 
 Two more were tried and thrown out rather than shipped: a mode offered in a
 dropdown with no branch, and a field read off a row that nothing writes. Both
@@ -149,6 +150,32 @@ def check_default_on_vetoes(sources, failures):
     return checked
 
 
+def check_ipairs_over_maps(sources, failures):
+    """ipairs over a table whose rows are stored by string key.
+
+    rt.known.combat is keyed by cell and rt.fruitSpots by rounded position.
+    An ipairs over either reads zero rows and raises nothing, so the loop
+    around it simply never runs: the most expensive kind of mistake here,
+    because it looks exactly like working code.
+    """
+    checked = 0
+    for path, text in sources.items():
+        name = os.path.basename(path)
+        # Tables this file fills with a key that is not a number.
+        keyed = set()
+        for m in re.finditer(r'\b((?:rt|State|D)\.[A-Za-z_][A-Za-z0-9_.]*)\[\s*(?!\d)([A-Za-z_\'"])', text):
+            table = m.group(1)
+            if re.search(re.escape(table) + r'\[[^\]]+\]\s*=', text):
+                keyed.add(table)
+        for table in sorted(keyed):
+            checked += 1
+            if re.search(r'\bipairs\(\s*' + re.escape(table) + r'\s*\)', text):
+                failures.append(
+                    '%s :: ipairs(%s) reads nothing, because that table is '
+                    'filled by key, not appended' % (name, table))
+    return checked
+
+
 def main():
     sources = {}
     for path in lua_files():
@@ -158,11 +185,12 @@ def main():
     failures = []
     tables = check_unread_tables(sources, failures)
     vetoes = check_default_on_vetoes(sources, failures)
+    maps = check_ipairs_over_maps(sources, failures)
 
     for line in failures:
         print('FAIL ' + line)
-    print('sense sweep: %d published table(s), %d retreating loop(s), over %d file(s)'
-          % (tables, vetoes, len(sources)))
+    print('sense sweep: %d published table(s), %d retreating loop(s), %d keyed table(s), over %d file(s)'
+          % (tables, vetoes, maps, len(sources)))
     if failures:
         print('%d failure(s)' % len(failures))
         return 1
