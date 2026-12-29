@@ -35,6 +35,16 @@ local Window = Library:CreateWindow({
     ConfigFolder = 'Yazu',
 })
 
+-- Tab marks. These are PNGs in this repo under assets/icons/; the library
+-- writes them into the executor's own workspace folder once and hands Roblox
+-- a content id from there, so there is no Roblox upload and no moderation
+-- wait. It runs off the main thread and every tab draws a Glyph until its
+-- mark lands, so a blocked CDN or an executor with no getcustomasset costs
+-- nothing but a line in the console.
+pcall(function()
+    Aurora:LoadIcons(function(url) return game:HttpGet(url) end)
+end)
+
 UserInputService.MouseIcon = ''
 RunService.RenderStepped:Connect(function()
     if UserInputService.MouseIcon ~= '' then UserInputService.MouseIcon = '' end
@@ -302,6 +312,19 @@ UIGrp:AddSlider('YazuScale', { Text = 'Menu size', Default = 100, Min = 50, Max 
     Rounding = 0, Suffix = '%',
     Tooltip = 'Scales the whole hub, menu, toasts and watermark together. Drag it until it fits your screen.',
     Callback = function(value) pcall(function() Library:SetScale(value) end) end })
+-- Toast size lives next to menu size because they are the same complaint.
+-- The default is 178 wide with two on screen, down from 232 and three.
+UIGrp:AddSlider('YazuToastWidth', { Text = 'Notification width', Default = 178, Min = 120, Max = 300,
+    Rounding = 0, Suffix = 'px',
+    Tooltip = 'How wide a toast is. Drag it and post one with the button below to see the size change.',
+    Callback = function(value) pcall(function() Library:SetNotifyWidth(value) end) end })
+UIGrp:AddSlider('YazuToastStack', { Text = 'Notifications on screen', Default = 2, Min = 1, Max = 6,
+    Rounding = 0,
+    Tooltip = 'How many stack up before the oldest is dropped. Lower this if a drop feed walks up your screen.',
+    Callback = function(value) pcall(function() Library:SetNotifyStack(value) end) end })
+UIGrp:AddButton({ Text = 'Post a test notification', Func = function()
+    Library:Notify({ Title = 'Test', Description = 'This is the size it will be.', Time = 4 })
+end })
 UIGrp:AddLabel('Drag the corner at the bottom right to resize. Drag the Yazu name at the top left to move it.', true)
 UIGrp:AddLabel('Click the X at the top right, press the hide key, or click the watermark. All three do the same thing.', true)
 

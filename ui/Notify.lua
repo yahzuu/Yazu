@@ -11,18 +11,64 @@ return function(Theme, Util, Primitives, Glyph)
     local Notify = {}
     Notify.__index = Notify
 
-    -- A toast is a glance, not a panel. Obsidian's notifications sit at 230
-    -- wide with 8px padding and a 10px title; Fluent's are narrower still.
-    -- Anything wider reads as a second window in the corner of the screen.
-    local WIDTH = 232
-    local GAP = 6
-    local MARGIN = 14
-    local MAX_LIVE = 3
+    -- A toast is a glance, not a panel. This was 232 wide with three of them
+    -- allowed on screen, and rin said three separate times that it still took
+    -- up a chunk of the screen. Guessing a smaller number a fourth time is not
+    -- a fix, so the width and the stack cap are now runtime settings with a
+    -- much smaller default, and UI Settings carries a slider for each.
+    local WIDTH = 178
+    local GAP = 5
+    local MARGIN = 12
+    local MAX_LIVE = 2
 
-    -- Exposed so tests/ui_checks.luau can pin them. rin has asked twice for the
-    -- toasts to stay small; a comment does not stop the next change, an
-    -- assertion does.
-    Notify.metrics = { width = WIDTH, gap = GAP, margin = MARGIN, maxLive = MAX_LIVE }
+    -- Hard bounds. A toast below MIN_WIDTH cannot hold a two-word title at any
+    -- text size, and above MAX_WIDTH it is a second window again.
+    local MIN_WIDTH, MAX_WIDTH = 120, 300
+    local MIN_LIVE, MAX_STACK = 1, 6
+
+    -- Exposed so tests/ui_checks.luau can pin them. These are the defaults a
+    -- fresh profile opens with, not a ceiling: the stack reads its own width.
+    Notify.metrics = {
+        width = WIDTH, gap = GAP, margin = MARGIN, maxLive = MAX_LIVE,
+        minWidth = MIN_WIDTH, maxWidth = MAX_WIDTH,
+        minLive = MIN_LIVE, maxStack = MAX_STACK,
+    }
+
+    --- Clamp a requested toast width to something that can hold text.
+    -- Pure. Non-numbers and nan fall back to the default rather than erroring,
+    -- because this value arrives from a saved config file.
+    function Notify.clampWidth(value)
+        local n = tonumber(value)
+        if n == nil or n ~= n then
+            return WIDTH
+        end
+        return math.clamp(math.floor(n + 0.5), MIN_WIDTH, MAX_WIDTH)
+    end
+
+    --- Clamp how many toasts may be on screen at once. Pure.
+    function Notify.clampMax(value)
+        local n = tonumber(value)
+        if n == nil or n ~= n then
+            return MAX_LIVE
+        end
+        return math.clamp(math.floor(n + 0.5), MIN_LIVE, MAX_STACK)
+    end
+
+    --- Text sizes and padding for a given toast width. Pure.
+    -- A 140px toast with 13px text and 10px padding has room for about four
+    -- characters, so the type ladder has to move with the box.
+    -- @return table { title, body, padY, padX, radius }
+    function Notify.textFor(width)
+        local w = Notify.clampWidth(width)
+        if w <= 160 then
+            return { title = 11, body = 10, padY = 6, padX = 8,  radius = 7 }
+        elseif w <= 200 then
+            return { title = 12, body = 11, padY = 7, padX = 9,  radius = 8 }
+        elseif w <= 240 then
+            return { title = 12, body = 11, padY = 8, padX = 10, radius = 9 }
+        end
+        return { title = 13, body = 12, padY = 9, padX = 11, radius = 10 }
+    end
 
     local KINDS = {
         info = 'accent',
@@ -39,12 +85,14 @@ return function(Theme, Util, Primitives, Glyph)
         self._maid = Util.maid()
         self._side = side == 'left' and 'left' or 'right'
         self._live = {}
+        self._width = WIDTH
+        self._maxLive = MAX_LIVE
 
         self._holder = Util.new('Frame', {
-            Size = UDim2.new(0, WIDTH, 1, -MARGIN * 2),
+            Size = UDim2.new(0, self._width, 1, -MARGIN * 2),
             Position = self._side == 'left'
                 and UDim2.new(0, MARGIN, 0, MARGIN)
-                or UDim2.new(1, -(WIDTH + MARGIN), 0, MARGIN),
+                or UDim2.new(1, -(self._width + MARGIN), 0, MARGIN),
             BackgroundTransparency = 1,
             BorderSizePixel = 0,
             ZIndex = 400,
@@ -72,10 +120,43 @@ return function(Theme, Util, Primitives, Glyph)
         self._side = side == 'left' and 'left' or 'right'
         self._holder.Position = self._side == 'left'
             and UDim2.new(0, MARGIN, 0, MARGIN)
-            or UDim2.new(1, -(WIDTH + MARGIN), 0, MARGIN)
+            or UDim2.new(1, -(self._width + MARGIN), 0, MARGIN)
         self._layout.HorizontalAlignment = self._side == 'left'
             and Enum.HorizontalAlignment.Left
             or Enum.HorizontalAlignment.Right
+    end
+
+    --- Resize every future toast, and the holder, at runtime.
+    -- Toasts already on screen keep the width they were built at; they are
+    -- gone in a few seconds anyway, and resizing a tweening frame mid-slide
+    -- leaves it parked off its own edge.
+    -- @param px number  clamped to 120..300
+    -- @return number    the width actually applied
+    function Notify:setWidth(px)
+        self._width = Notify.clampWidth(px)
+        self._holder.Size = UDim2.new(0, self._width, 1, -MARGIN * 2)
+        self._holder.Position = self._side == 'left'
+            and UDim2.new(0, MARGIN, 0, MARGIN)
+            or UDim2.new(1, -(self._width + MARGIN), 0, MARGIN)
+        return self._width
+    end
+
+    --- How many toasts may sit on screen at once.
+    -- Lowering it drops the oldest immediately rather than waiting for the
+    -- next post, so dragging the slider down clears the screen as you drag.
+    -- @param n number  clamped to 1..6
+    -- @return number   the cap actually applied
+    function Notify:setMaxLive(n)
+        self._maxLive = Notify.clampMax(n)
+        while #self._live > self._maxLive do
+            local oldest = self._live[1]
+            if not oldest or type(oldest.dismiss) ~= 'function' then
+                table.remove(self._live, 1)
+            else
+                oldest.dismiss()
+            end
+        end
+        return self._maxLive
     end
 
     --- Post a toast.
@@ -98,26 +179,29 @@ return function(Theme, Util, Primitives, Glyph)
         local maid = Util.maid()
         self._order = self._order + 1
 
+        local width = self._width
+        local type_ = Notify.textFor(width)
+
         local card = Primitives.panel({
-            Size = UDim2.new(0, WIDTH, 0, 0),
+            Size = UDim2.new(0, width, 0, 0),
             AutomaticSize = Enum.AutomaticSize.Y,
             LayoutOrder = self._order,
             Name = 'Toast',
-            radius = 10,
+            radius = type_.radius,
             Parent = self._holder,
         })
         card.frame.ZIndex = 401
         card.frame.BackgroundTransparency = 0.06
         maid:give(card.frame)
 
-        Util.padding(card.frame, 8, 10, 10, 10)
-        Util.list(4, card.frame)
+        Util.padding(card.frame, type_.padY, type_.padY, type_.padX, type_.padX)
+        Util.list(3, card.frame)
 
         -- Accent stripe down the leading edge, tinted by kind.
         local stripeColour = Theme.color[KINDS[kindKey]]
         local stripe = Util.new('Frame', {
-            Size = UDim2.new(0, 2, 1, -10),
-            Position = UDim2.new(0, -7, 0, 5),
+            Size = UDim2.new(0, 2, 1, -(type_.padY * 2 - 2)),
+            Position = UDim2.new(0, -(type_.padX - 3), 0, type_.padY - 1),
             BackgroundColor3 = stripeColour,
             BorderSizePixel = 0,
             ZIndex = 403,
@@ -126,7 +210,7 @@ return function(Theme, Util, Primitives, Glyph)
         Util.corner(2, stripe)
 
         local head = Util.new('Frame', {
-            Size = UDim2.new(1, 0, 0, 15),
+            Size = UDim2.new(1, 0, 0, type_.title + 3),
             BackgroundTransparency = 1,
             LayoutOrder = 1,
             ZIndex = 402,
@@ -135,10 +219,10 @@ return function(Theme, Util, Primitives, Glyph)
 
         Primitives.label({
             Text = title,
-            TextSize = Theme.text.small,
+            TextSize = type_.title,
             Font = Theme.font.medium,
             TextColor3 = Theme.color.text,
-            Size = UDim2.new(1, -18, 1, 0),
+            Size = UDim2.new(1, -16, 1, 0),
             TextTruncate = Enum.TextTruncate.AtEnd,
             ZIndex = 402,
             Parent = head,
@@ -153,7 +237,7 @@ return function(Theme, Util, Primitives, Glyph)
         if body then
             Primitives.label({
                 Text = body,
-                TextSize = Theme.text.tiny,
+                TextSize = type_.body,
                 TextColor3 = Theme.color.textDim,
                 TextWrapped = true,
                 AutomaticSize = Enum.AutomaticSize.Y,
@@ -203,7 +287,7 @@ return function(Theme, Util, Primitives, Glyph)
                     break
                 end
             end
-            local slide = self._side == 'left' and -WIDTH or WIDTH
+            local slide = self._side == 'left' and -width or width
             Util.tween(card.frame, Theme.motion.normal, {
                 BackgroundTransparency = 1,
                 Position = card.frame.Position + UDim2.fromOffset(slide, 0),
@@ -219,7 +303,7 @@ return function(Theme, Util, Primitives, Glyph)
         maid:give(hit.Activated:Connect(dismiss))
 
         -- Slide in from the stack's own side.
-        local from = self._side == 'left' and -WIDTH or WIDTH
+        local from = self._side == 'left' and -width or width
         card.frame.Position = UDim2.fromOffset(from, 0)
         Util.tween(card.frame, Theme.motion.slow, { Position = UDim2.fromOffset(0, 0) })
 
@@ -233,10 +317,10 @@ return function(Theme, Util, Primitives, Glyph)
 
         self._live[#self._live + 1] = entry
 
-        -- Hard cap on the stack. Three startup messages plus a drop feed will
+        -- Hard cap on the stack. Startup messages plus a drop feed will
         -- otherwise walk up the whole right edge of the screen; the oldest
-        -- goes as soon as a fourth arrives.
-        while #self._live > MAX_LIVE do
+        -- goes as soon as one over the cap arrives.
+        while #self._live > self._maxLive do
             local oldest = self._live[1]
             if not oldest or type(oldest.dismiss) ~= 'function' then
                 table.remove(self._live, 1)

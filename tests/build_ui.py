@@ -9,7 +9,7 @@ root = tests.parent
 ui = root / 'ui'
 
 ORDER = [
-    'ui/Theme.lua', 'ui/Util.lua', 'ui/Glyph.lua', 'ui/Primitives.lua', 'ui/Notify.lua',
+    'ui/Theme.lua', 'ui/Util.lua', 'ui/Glyph.lua', 'ui/Icons.lua', 'ui/Primitives.lua', 'ui/Notify.lua',
     'ui/widgets/Button.lua', 'ui/widgets/Toggle.lua', 'ui/widgets/Slider.lua',
     'ui/widgets/Input.lua', 'ui/widgets/Dropdown.lua',
     'ui/widgets/KeyPicker.lua', 'ui/widgets/ColorPicker.lua',

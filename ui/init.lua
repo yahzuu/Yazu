@@ -21,6 +21,7 @@ return function(load)
     local Theme = load('ui/Theme.lua')
     local Util = load('ui/Util.lua')
     local Glyph = load('ui/Glyph.lua')(Util)
+    local Icons = load('ui/Icons.lua')(Util)
     local Primitives = load('ui/Primitives.lua')(Theme, Util)
     local Notify = load('ui/Notify.lua')(Theme, Util, Primitives, Glyph)
 
@@ -42,6 +43,7 @@ return function(load)
     Library.Theme = Theme
     Library.Util = Util
     Library.Glyph = Glyph
+    Library.Icons = Icons
     Library.Primitives = Primitives
     Library.Widgets = Widgets
     -- Library.Notify is also the method that posts a toast, defined further
@@ -196,6 +198,74 @@ return function(load)
 
     function Library:SetDPIScale(value)
         return Library:SetScale(value)
+    end
+
+    -- ── tab marks ─────────────────────────────────────────────
+
+    --- Pull the tab marks into the executor's workspace folder.
+    -- Runs off the main thread: sixteen HTTP requests at boot would stall the
+    -- window for a second or two, and every call site already falls back to a
+    -- drawn Glyph while this is in flight. After the first run the files are
+    -- on disk and this costs nothing.
+    --
+    -- Nothing here can raise. An executor with no getcustomasset, a blocked
+    -- CDN or a read-only workspace all end the same way: the drawn marks stay
+    -- and one line goes to the console saying which.
+    --
+    -- @param httpGet function(url) -> string  injected so tests can drive it
+    -- @param onDone  function(got, total, errs)|nil
+    function Library:LoadIcons(httpGet, onDone)
+        if type(httpGet) ~= 'function' then
+            return false, 'no http'
+        end
+        local scope = (type(getgenv) == 'function' and getgenv()) or _G
+        local env, missing = Icons.resolveEnv(scope)
+        if not env then
+            warn('[yazu-ui] tab marks: this executor has no ' .. tostring(missing)
+                .. ', drawing them instead')
+            if onDone then pcall(onDone, 0, #Icons.ORDER, { _env = missing }) end
+            return false, missing
+        end
+        task.spawn(function()
+            local got, total, errs = Icons.fetchAll(env, httpGet)
+            if got == total then
+                print(string.format('[yazu-ui] tab marks: %d of %d loaded from %s',
+                    got, total, Icons.FOLDER))
+            else
+                local first
+                for name, why in pairs(errs) do
+                    first = tostring(name) .. ' (' .. tostring(why) .. ')'
+                    break
+                end
+                warn(string.format('[yazu-ui] tab marks: %d of %d loaded, first failure %s',
+                    got, total, tostring(first)))
+            end
+            if onDone then pcall(onDone, got, total, errs) end
+        end)
+        return true
+    end
+
+    --- A mark for a tab, or nil when it has not loaded. The caller falls back
+    --- to Glyph; this never substitutes a mark of its own.
+    function Library:Mark(name, size, colour)
+        return Icons.image(name, size, colour)
+    end
+
+    --- Toast width in pixels, 120 to 300. Returns the width actually applied,
+    --- or nil when no window is open yet.
+    function Library:SetNotifyWidth(px)
+        if self.window and self.window.notifications then
+            return self.window.notifications:setWidth(px)
+        end
+        return nil
+    end
+
+    --- How many toasts may sit on screen at once, 1 to 6.
+    function Library:SetNotifyStack(n)
+        if self.window and self.window.notifications then
+            return self.window.notifications:setMaxLive(n)
+        end
+        return nil
     end
 
     function Library:SetAccent(colour)
