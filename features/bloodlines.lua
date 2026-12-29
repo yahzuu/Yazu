@@ -2983,6 +2983,10 @@ local MethodGrp  = (Tabs.blMisc or Tab):AddLeftGroupbox('Methods')
 
 local SafeGrp    = (Tabs.blSafety or Tab):AddLeftGroupbox('Protect')
 local RetreatGrp = (Tabs.blSafety or Tab):AddRightGroupbox('Retreat')
+-- Avoiding players and retreating on low health share a mechanism and nothing
+-- else: one is about other people, the other about your health bar. Six
+-- controls each, on their own cards.
+local AvoidGrp = (Tabs.blSafety or Tab):AddRightGroupbox('Avoid Players')
 local DiagGrp    = (Tabs.blReports or Tab):AddLeftGroupbox('Reports')
 local RecGrp     = (Tabs.blRecorder or Tab):AddLeftGroupbox('Recorder')
 local GateGrp    = (Tabs.blSafety or Tab):AddRightGroupbox('Risky Features')
@@ -3179,8 +3183,7 @@ RetreatGrp:AddDropdown('BL_SafeMode', { Text = 'Safe Spot', Default = 'Village s
 RetreatGrp:AddSlider('BL_SenseiBusy', { Text = 'Sensei Busy Range', Default = 60, Min = 10, Max = 300, Rounding = 0,
     Tooltip = 'Another player this close counts as the sensei being taken' })
 RetreatGrp:AddSlider('BL_SafeDistance', { Text = 'Safe Spot Distance (studs)', Default = 3000, Min = 500, Max = 20000, Rounding = 0 })
-RetreatGrp:AddDivider()
-RetreatGrp:AddToggle('BL_AvoidPlayers', { Text = 'Avoid Players', Default = false,
+AvoidGrp:AddToggle('BL_AvoidPlayers', { Text = 'Avoid Players', Default = false,
     -- When another player gets within range, you go to the Safe Spot and every
     -- mover pauses. You come back once they are clear and the minimum time has
     -- passed. Fruit and quest trips also skip places with a player near.
@@ -3191,11 +3194,20 @@ RetreatGrp:AddToggle('BL_AvoidPlayers', { Text = 'Avoid Players', Default = fals
     -- feature is right for hiding; it is wrong as the default state of a farm,
     -- so it is now something you reach for.
     Tooltip = 'Hide at the safe spot when someone is near. Holds every farm while it is up.' })
-RetreatGrp:AddSlider('BL_AvoidRange', { Text = 'Avoid Range (studs)', Default = 150, Min = 30, Max = 600, Rounding = 0,
+AvoidGrp:AddSlider('BL_AvoidRange', { Text = 'Avoid Range (studs)', Default = 150, Min = 30, Max = 600, Rounding = 0,
     Tooltip = 'Uncalibrated. Players farther than the game streams to are not loaded and cannot be seen at all.' })
-RetreatGrp:AddSlider('BL_AvoidMinAway', { Text = 'Minimum Time Away (s)', Default = 8, Min = 2, Max = 90, Rounding = 0 })
-RetreatGrp:AddInput('BL_AvoidIgnore', { Default = '', Text = 'Never avoid (names)', Placeholder = 'friend1, friend2' })
-RetreatGrp:AddDivider()
+AvoidGrp:AddDropdown('BL_AvoidMode', { Text = 'When Someone Is Near',
+    Default = 'Move to another boss',
+    Values = { 'Move to another boss', 'Hide at the safe spot' },
+    -- Hiding parks the farm: the retreat it raises refuses every other mover
+    -- until the player leaves, so the farm waits with its toggle lit and
+    -- nothing to show for it. Moving on keeps the farm running and simply
+    -- treats a crowded boss as one that is busy, which is what it is.
+    Tooltip = 'Moving on keeps farming. Hiding parks everything until they leave.' })
+AvoidGrp:AddSlider('BL_AvoidMinAway', { Text = 'Minimum Time Away (s)', Default = 8, Min = 2, Max = 90, Rounding = 0 })
+AvoidGrp:AddSlider('BL_AvoidGiveUp', { Text = 'Stop Hiding After (s)', Default = 120, Min = 0, Max = 900, Rounding = 0,
+    Tooltip = 'A player who parks on your safe spot cannot hold the farm forever. 0 waits as long as it takes.' })
+AvoidGrp:AddInput('BL_AvoidIgnore', { Default = '', Text = 'Never avoid (names)', Placeholder = 'friend1, friend2' })
 RetreatGrp:AddSlider('BL_SafeMaxAway', { Text = 'Max Time Away', Default = 0, Min = 0, Max = 600, Rounding = 0 })
 
 do
@@ -3562,12 +3574,39 @@ do
             local range = Options.BL_AvoidRange.Value
             local away = safety.avoid and (os.clock() - (safety.since or os.clock())) or 0
             local verdict = Pure.avoidDecision(safety.avoid == true, dist, range, range * 1.25 + 10, away, Options.BL_AvoidMinAway.Value)
-            if verdict == 'flee' then
-                retreat()
-                if safety.active then
-                    safety.avoid, safety.avoidWho = true, who and who.name
-                    Library:Notify('Avoid players: ' .. tostring(safety.avoidWho) .. ' is ' .. math.floor(dist) .. ' studs away; moved to the safe spot')
+            if verdict == 'flee' and rt.avoidHold and os.clock() < rt.avoidHold then
+                -- Just gave up on hiding from this one. Re-fleeing immediately
+                -- would be the same wait again under a new name.
+                rt.status.avoid = string.format('%s is near; carrying on anyway for %ds',
+                    tostring(who and who.name), math.floor(rt.avoidHold - os.clock()))
+            elseif verdict == 'flee' then
+                -- Moving on is the default. The farm's own target picking skips
+                -- a boss with somebody standing on it, so there is nothing to
+                -- hold here: flagging the avoidance is enough, and the farm
+                -- routes to the next clear boss by itself. Only hiding raises
+                -- the retreat, because only hiding needs everything stopped.
+                if (Options.BL_AvoidMode and Options.BL_AvoidMode.Value) ~= 'Hide at the safe spot' then
+                    if not rt.avoidMovedOn or os.clock() - rt.avoidMovedOn > 20 then
+                        rt.avoidMovedOn = os.clock()
+                        Library:Notify('Avoid players: ' .. tostring(who and who.name) .. ' is '
+                            .. math.floor(dist) .. ' studs away; moving on to another boss', 5)
+                    end
+                else
+                    retreat()
+                    if safety.active then
+                        safety.avoid, safety.avoidWho = true, who and who.name
+                        Library:Notify('Avoid players: ' .. tostring(safety.avoidWho) .. ' is ' .. math.floor(dist) .. ' studs away; moved to the safe spot')
+                    end
                 end
+            elseif safety.avoid and not safety.returning
+                and Options.BL_AvoidGiveUp.Value > 0
+                and away >= Options.BL_AvoidGiveUp.Value then
+                -- Hiding has outlasted its worth. Come back, and do not flee
+                -- from the same spot again until the hold is up.
+                rt.avoidHold = os.clock() + math.max(30, Options.BL_AvoidGiveUp.Value)
+                Library:Notify('Avoid players: hid for ' .. math.floor(away)
+                    .. 's and they have not left; going back to work', 6)
+                task.spawn(comeBack)
             elseif verdict == 'return' and not safety.returning then
                 task.spawn(comeBack)
             elseif safety.avoid and safety.spot and (root.Position - safety.spot).Magnitude > 40 and not safety.returning then
@@ -4803,6 +4842,19 @@ do
         for key, at in pairs(state.visited) do
             if now - at < 25 then skip[key] = true end
         end
+        -- Same rule for the remembered spawns: walking to a spawn somebody is
+        -- already farming only to turn round again is the eternal wait by
+        -- another route.
+        if (Options.BL_AvoidMode and Options.BL_AvoidMode.Value) ~= 'Hide at the safe spot' then
+            -- rt.known.combat is keyed by cell, not an array, and its rows
+            -- carry no key field: ipairs over it reads nothing at all.
+            for key, entry in pairs(rt.known.combat) do
+                if not skip[key]
+                    and rt.playerNear(Vector3.new(entry.x, entry.y, entry.z), Options.BL_AvoidRange.Value) then
+                    skip[key] = true
+                end
+            end
+        end
         local pick = Pure.pickNearest(Pure.filterKnown(rt.known.combat, Pure.asFilter(Options.BL_TargetFilter.Value), skip), origin.X, origin.Y, origin.Z)
         if pick then
             state.visited[pick.key] = now
@@ -4980,6 +5032,31 @@ do
                 elseif Toggles.BL_PriorityOnly.Value then
                     usable = {}
                     state.skipMsg = 'none of my quest targets is loaded; skipping other mobs'
+                end
+            end
+            -- Avoid Players, set to move on, means a boss with somebody
+            -- standing on it is a busy boss, not a reason to stop. Crowded
+            -- targets drop out of the pick so the farm walks to a clear one.
+            -- If every single one is crowded there is nothing to route to, so
+            -- the unfiltered list is used rather than idling with the toggle
+            -- lit, and the status line says which it was.
+            if kind == 'npc' and #usable > 0
+                and (Options.BL_AvoidMode and Options.BL_AvoidMode.Value) ~= 'Hide at the safe spot' then
+                local clear, crowded = {}, 0
+                for _, entry in ipairs(usable) do
+                    if rt.playerNear(Vector3.new(entry.x, entry.y, entry.z), Options.BL_AvoidRange.Value) then
+                        crowded = crowded + 1
+                    else
+                        clear[#clear + 1] = entry
+                    end
+                end
+                if crowded > 0 then
+                    if #clear > 0 then
+                        usable = clear
+                        state.skipMsg = string.format('%d boss(es) have players on them; taking a clear one', crowded)
+                    else
+                        state.skipMsg = string.format('all %d loaded boss(es) have players on them; fighting anyway', crowded)
+                    end
                 end
             end
             target = Pure.pickTarget(usable, Options.BL_TargetPriority.Value, origin.X, origin.Y, origin.Z, Options.BL_MaxTargetDistance.Value)
