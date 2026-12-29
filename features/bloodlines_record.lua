@@ -51,6 +51,29 @@ function Pure.sanitize(v, convert, lim, depth)
     if t == 'table' then
         if depth >= lim.maxDepth then return '<depth>' end
         local out, n = {}, 0
+
+        -- An argument list carries its own length in .n, the way table.pack
+        -- writes it. Honour that over # and ipairs, both of which stop dead at
+        -- the first nil: a remote called with (part, nil, 12, "x") recorded as
+        -- one argument and silently dropped the rest. playHitEffect reported
+        -- seven arguments and this captured two.
+        -- __argc is set only by this file's own argument lists, never by a game
+        -- table, so honouring it cannot misread replicated data that happens to
+        -- carry a field called n.
+        local count = rawget(v, '__argc')
+        if type(count) == 'number' and count >= 0 then
+            count = math.min(count, lim.maxKeys)
+            for i = 1, count do
+                local x = v[i]
+                if x == nil then
+                    out[i] = '<nil>'
+                else
+                    out[i] = Pure.sanitize(x, convert, lim, depth + 1)
+                end
+            end
+            return out
+        end
+
         if #v > 0 then
             for i, x in ipairs(v) do
                 n = n + 1
@@ -160,13 +183,28 @@ return function(State, Tabs, Services, Library)
     --  CONFIG (runtime paths and limits I chose; this game exposes no addresses to a Lua client)
     -- ============================================================
     local CFG = {
-        BUILD = { placeId = 10266164381, placeVersion = 1669 },    -- placeVersion: dump header, informational
+        BUILD = { placeId = 10266164381, placeVersion = 1696 },    -- placeVersion: seen live 2026-12-28, was 1669
         FOLDER = 'Yazu/bloodlines_records',
         MAX_BYTES = 64 * 1048576,
         MAX_PARTS = 16,                 -- 16 x 64 MB; after that recording stops instead of filling the disk
         MAX_PER_SEC = 300,
         FLUSH_EVERY = 2,
         FIRST_N = 25, EVERY_K = 100,
+        -- Per-kind throttle. The 2026-12-28 capture came back with Stun, InDanger
+        -- and shakeCam all pinned at exactly 25 rows: the flat 25-then-every-100th
+        -- rule had thrown away the rest, and the n field says there were hundreds.
+        -- Server effects and animations are the data; world, gui and keyframes are
+        -- the noise, and they keep the tight rule.
+        THROTTLE = {
+            ['in']  = { first = 400, every = 5 },
+            out     = { first = 200, every = 10 },
+            anim    = { first = 400, every = 5 },
+            value   = { first = 60,  every = 50 },
+            attr    = { first = 60,  every = 50 },
+        },
+        -- Outgoing actions that carry nothing: the client sends UpdateMousePosition
+        -- several times a second whatever is happening (1165 rows in 31 minutes).
+        QUIET_OUT = { UpdateMousePosition = true },
         MAX_ANIM_WATCH = 80,
         NPC_RADIUS = 300,          -- studs: NPCs inside this distance get animation watchers and snapshot lines
         SNAP_NPCS = 10, SNAP_PLAYERS = 12,
@@ -231,7 +269,10 @@ return function(State, Tabs, Services, Library)
     end
 
     local function throttled(kind, sig, build)
-        local log, n = Pure.shouldLog(counts, kind .. ':' .. sig, CFG.FIRST_N, CFG.EVERY_K)
+        local rule = CFG.THROTTLE[kind]
+        local first = (rule and rule.first) or CFG.FIRST_N
+        local every = (rule and rule.every) or CFG.EVERY_K
+        local log, n = Pure.shouldLog(counts, kind .. ':' .. sig, first, every)
         if log then
             local d = build()
             d.n = n
@@ -344,7 +385,9 @@ return function(State, Tabs, Services, Library)
 
     local function describeCall(self, method, args, ours)
         local list = {}
-        for i = 1, math.min(args.n, 8) do list[i] = args[i] end
+        local take = math.min(args.n, 8)
+        for i = 1, take do list[i] = args[i] end
+        list.__argc = take
         local src
         if type(getcallingscript) == 'function' then
             local ok, s = pcall(getcallingscript)
@@ -377,7 +420,9 @@ return function(State, Tabs, Services, Library)
                 genv[name] = function(...)
                     local args = table.pack(...)
                     local list = {}
-                    for i = 1, math.min(args.n, 6) do list[i] = args[i] end
+                    local take = math.min(args.n, 6)
+                    for i = 1, take do list[i] = args[i] end
+                    list.__argc = take
                     pcall(spyRow, { kind = 'fn', fn = name, args = clean(list), argc = args.n })
                     return original(...)
                 end
@@ -405,7 +450,9 @@ return function(State, Tabs, Services, Library)
             local r
             if returned then
                 r = {}
-                for i = 1, math.min(returned.n, 8) do r[i] = returned[i] end
+                local rtake = math.min(returned.n, 8)
+                for i = 1, rtake do r[i] = returned[i] end
+                r.__argc = rtake
             end
             spyRow({ kind = 'remote', remote = path(self), class = self.ClassName, method = call.method, args = clean(call.list), argc = call.argc,
                 src = call.src, trace = call.trace, ret = r and clean(r) or nil, retc = returned and returned.n or nil })
@@ -423,6 +470,10 @@ return function(State, Tabs, Services, Library)
             return
         end
         local sig = Pure.signature(self.Name, call.list)
+        if type(call.list[1]) == 'string' and CFG.QUIET_OUT[call.list[1]] then
+            counts['out:' .. sig] = (counts['out:' .. sig] or 0) + 1
+            return
+        end
         throttled('out', sig, function()
             local d = { remote = path(self), class = self.ClassName, method = call.method, args = clean(call.list), argc = call.argc, src = call.src }
             if returned then
@@ -478,7 +529,9 @@ return function(State, Tabs, Services, Library)
             if not rec.on or not Toggles.BLRIn.Value then return end
             local args = table.pack(...)
             local list = {}
-            for i = 1, math.min(args.n, 8) do list[i] = args[i] end
+            local take = math.min(args.n, 8)
+            for i = 1, take do list[i] = args[i] end
+            list.__argc = take
             local sig = Pure.signature(name, list)
             if CFG.QUIET[name] then counts['in:' .. sig] = (counts['in:' .. sig] or 0) + 1 return end
             throttled('in', sig, function()
