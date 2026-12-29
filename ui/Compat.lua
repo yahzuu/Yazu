@@ -585,6 +585,17 @@ return function(Library)
         return nil
     end
 
+    --- The live-state row at the top of every page, or nil on a window built
+    --- without one. A feature registers its segments through this rather than
+    --- reaching into _window, because the Linoria shim is the only window a
+    --- feature file is handed.
+    function WindowShim:Status()
+        if type(self._window.status) ~= 'function' then
+            return nil
+        end
+        return self._window:status()
+    end
+
     -- ── library ───────────────────────────────────────────────
 
     --- Build the Linoria-shaped library. Hand it the Aurora Library table.

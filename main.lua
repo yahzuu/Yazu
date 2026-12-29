@@ -462,6 +462,165 @@ if placeId == 10266164381 then
     safeLoad('features/bloodlines_esp.lua')            -- ESP > Player Box: brackets, edge bars with true values, side text
 end
 
+-- ── Status strip ──────────────────────────────────────────────
+--  The row under the chrome, on every page. The UI library owns the row and
+--  reads nothing itself; these are the segments, and each one is a read of a
+--  getter a Bloodlines feature has already published. Nothing here calls the
+--  server, asks for an inventory snapshot or scans for staff: a poll runs
+--  once a second on the render tick and anything that heavy belongs on a
+--  button, not on a strip.
+--
+--  Every read is nil-guarded twice over. The getters only exist in place
+--  10266164381 and only after the file that defines them has loaded, and a
+--  feature file that failed to load is a hidden segment, not a dead row.
+do
+    local strip = type(Window.Status) == 'function' and Window:Status() or nil
+    if strip then
+        local function toggleOn(id)
+            local toggle = MY_TOGGLES and MY_TOGGLES[id]
+            return toggle ~= nil and toggle.Value == true
+        end
+
+        -- BloodlinesStatus copies its strings on every call, so the segments
+        -- that read it share one call per tick rather than taking four.
+        local cached, cachedAt = nil, -1
+        local function status()
+            local now = os.clock()
+            if cached == nil or (now - cachedAt) > 0.4 then
+                local ok, got = pcall(function()
+                    return type(State.BloodlinesStatus) == 'function' and State.BloodlinesStatus() or nil
+                end)
+                cached = (ok and type(got) == 'table') and got or {}
+                cachedAt = now
+            end
+            return cached
+        end
+
+        local function sessionStats()
+            if type(State.BloodlinesSessionStats) ~= 'function' then return nil end
+            local ok, got = pcall(State.BloodlinesSessionStats)
+            if ok and type(got) == 'table' then return got end
+            return nil
+        end
+
+        local function clockText(minutes)
+            minutes = math.floor(tonumber(minutes) or 0)
+            if minutes < 60 then return minutes .. 'm' end
+            return ('%dh %02dm'):format(math.floor(minutes / 60), minutes % 60)
+        end
+
+        -- What the hub is doing. The farm line is the most specific answer, so
+        -- it wins; the quest and fruit lines are what is left when no boss
+        -- farm is on. Each is gated on its own toggle because the status table
+        -- keeps the last line it was given after the feature is switched off.
+        strip:segment('task', {
+            label = 'TASK',
+            order = 10,
+            tone = 'accent',
+            poll = function()
+                local text = status()
+                if toggleOn('BL_AutoFarm') and text.farm then return text.farm, 'accent' end
+                if toggleOn('BL_AutoQuest') and text.quest then return text.quest, 'accent' end
+                if toggleOn('BL_AutoFruits') and text.fruit then return text.fruit, 'accent' end
+                if toggleOn('BL_AutoHarvest') and text.farm then return text.farm, 'accent' end
+                return nil
+            end,
+        })
+
+        -- Anything holding the run still. A life-force floor, the shelter, or
+        -- a retreat, in that order, and all three are red: they mean the farm
+        -- is not farming whatever the task line last said.
+        strip:segment('hold', {
+            label = 'HOLD',
+            order = 20,
+            tone = 'bad',
+            poll = function()
+                if type(State.BL_LifeHold) == 'string' and State.BL_LifeHold ~= '' then
+                    return State.BL_LifeHold, 'bad'
+                end
+                if type(State.BL_ShelterHold) == 'string' and State.BL_ShelterHold ~= '' then
+                    return State.BL_ShelterHold, 'bad'
+                end
+                local safety = State.BloodlinesSafety
+                if type(safety) == 'table' and type(safety.isActive) == 'function' then
+                    local ok, active = pcall(safety.isActive)
+                    if ok and active then
+                        local text = status()
+                        return text.safety or 'retreating', 'bad'
+                    end
+                end
+                local text = status()
+                if text.avoid then return text.avoid, 'warn' end
+                return nil
+            end,
+        })
+
+        -- Life force, which is the number that ends a session when it runs
+        -- out. The note beside it ("life force 3 / floor 2") is the guard's
+        -- own wording, so the strip shows the bare value and lets the Guards
+        -- page carry the sentence.
+        strip:segment('life', {
+            label = 'LIFE',
+            order = 30,
+            tone = 'good',
+            poll = function()
+                if type(State.BloodlinesLifeForce) ~= 'function' then return nil end
+                local ok, value = pcall(State.BloodlinesLifeForce)
+                if not ok or type(value) ~= 'number' then return nil end
+                return tostring(value), (value <= 1 and 'bad') or (value <= 3 and 'warn') or 'good'
+            end,
+        })
+
+        -- Items this session, and how long the session has been running. Both
+        -- come off one getter, which also sets its own baselines on the first
+        -- call; the strip asking for it at load is what starts that clock.
+        strip:segment('items', {
+            label = 'ITEMS',
+            order = 40,
+            tone = 'good',
+            poll = function()
+                local stats = sessionStats()
+                if not stats or type(stats.items) ~= 'number' then return nil end
+                return tostring(stats.items), stats.items > 0 and 'good' or 'dim'
+            end,
+        })
+
+        strip:segment('session', {
+            label = 'SESSION',
+            order = 50,
+            tone = 'dim',
+            poll = function()
+                local stats = sessionStats()
+                if not stats or type(stats.minutes) ~= 'number' then return nil end
+                local text = clockText(stats.minutes)
+                if type(stats.deaths) == 'number' and stats.deaths > 0 then
+                    text = text .. ' / ' .. stats.deaths .. ' died'
+                end
+                return text, 'dim'
+            end,
+        })
+
+        -- How long this server has been up, which is the number that decides
+        -- whether to hop. It is only written while Watch Server Age is on, so
+        -- the segment is simply absent otherwise.
+        strip:segment('server', {
+            label = 'SERVER',
+            order = 60,
+            align = 'right',
+            tone = 'dim',
+            poll = function()
+                if type(State.BloodlinesServerAge) ~= 'function' then return nil end
+                local ok, seconds = pcall(State.BloodlinesServerAge)
+                if not ok or type(seconds) ~= 'number' then return nil end
+                local minutes = math.floor(seconds / 60)
+                return 'up ' .. clockText(minutes), minutes > 180 and 'warn' or 'dim'
+            end,
+        })
+
+        strip:refresh()
+    end
+end
+
 if isBasketball then
     safeLoad('features/basketball.lua')
 end

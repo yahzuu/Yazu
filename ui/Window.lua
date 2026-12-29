@@ -12,7 +12,7 @@
 --      which key brings it back. Clicking the watermark reopens the menu.
 -- ================================================================
 
-return function(Theme, Util, Primitives, Glyph, Page, Notify, Icons)
+return function(Theme, Util, Primitives, Glyph, Page, Notify, Icons, StatusStrip)
     local Window = {}
     Window.__index = Window
 
@@ -21,6 +21,12 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify, Icons)
 
     -- Height of the window when it is rolled up to its title bar.
     local MIN_BAR = 40
+
+    -- The chrome strip (breadcrumb, search, close) is 34 tall and overlays the
+    -- content frame, and the content is padded clear of it. The status strip
+    -- sits immediately under it and takes its own bite out of that padding.
+    local CHROME_HEIGHT = 34
+    local CONTENT_TOP = 40
 
     local function screenGui(name)
         local parent, how = Util.guiParent()
@@ -334,8 +340,10 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify, Icons)
         -- 40 at the top clears the chrome strip, which overlays this frame at
         -- y 0..34 holding the breadcrumb, search box and close button. The page
         -- no longer draws a header of its own, so without this the first card
-        -- would start underneath the breadcrumb.
-        Util.padding(self._content, 40, Theme.pad.page, 16, Theme.pad.page)
+        -- would start underneath the breadcrumb. The status strip, when it has
+        -- anything to say, raises this by its own height; _reserveForStatus
+        -- owns that number from here on.
+        self._contentPad = Util.padding(self._content, CONTENT_TOP, Theme.pad.page, 16, Theme.pad.page)
 
         -- ── chrome ────────────────────────────────────────────
         -- A close button and a line saying which key hides the menu. The
@@ -478,6 +486,53 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify, Icons)
         self._maid:give(self._searchBox:GetPropertyChangedSignal('Text'):Connect(function()
             self:_applySearch(self._searchBox.Text)
         end))
+
+        -- ── status strip ──────────────────────────────────────
+        -- One row of live state under the chrome, on every page. It is a
+        -- child of the window frame rather than of the content frame, so the
+        -- page scroller cannot scroll it away, and the content padding above
+        -- is what keeps the first card off it.
+        if options.statusStrip ~= false and StatusStrip then
+            self._status = StatusStrip.new(self.frame, {
+                interval = options.statusInterval,
+                pad = Theme.pad.page,
+            })
+            self._status.frame.Position = UDim2.fromOffset(Theme.size.railWidth, CHROME_HEIGHT)
+            self._status.frame.Size = UDim2.new(1, -Theme.size.railWidth, 0, self._status:height())
+            self._maid:give(self._status)
+            self._maid:give(self._status.changed:connect(function()
+                self:_reserveForStatus()
+            end))
+
+            -- Frames per second and round-trip time, in the corner the
+            -- watermark uses outside the window. They are the two numbers rin
+            -- checks before deciding whether the hub or the server is the one
+            -- lagging, and the watermark is hidden behind the window exactly
+            -- when the window is the thing being read.
+            self._status:segment('fps', {
+                label = 'FPS',
+                order = 10,
+                align = 'right',
+                tone = 'dim',
+                poll = function()
+                    local fps = self._status:fps()
+                    if fps <= 0 then return nil end
+                    return tostring(fps), (fps < 20 and 'bad') or (fps < 45 and 'warn') or 'good'
+                end,
+            })
+            self._status:segment('ping', {
+                label = 'PING',
+                order = 20,
+                align = 'right',
+                tone = 'dim',
+                poll = function()
+                    local ping = self:_ping()
+                    if not ping then return nil end
+                    return ping .. ' ms', (ping > 250 and 'bad') or (ping > 120 and 'warn') or 'good'
+                end,
+            })
+            self:_reserveForStatus()
+        end
 
         -- ── overlay ───────────────────────────────────────────
         -- Dropdown popups and the tooltip live here, above every page.
@@ -655,6 +710,7 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify, Icons)
             self:_refreshCrumb()
         end
         if self._hint then self._hint.TextColor3 = Theme.color.textGhost end
+        if self._status then self._status:_paint() end
         if self._closeIcon then self._closeIcon.repaint(Theme.color.textDim) end
         if self._searchIcon then self._searchIcon.repaint(Theme.color.textGhost) end
         if self._searchSurface then self._searchSurface.repaint() end
@@ -662,6 +718,36 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify, Icons)
             self._searchBox.TextColor3 = Theme.color.text
             self._searchBox.PlaceholderColor3 = Theme.color.textGhost
         end
+    end
+
+    --- The live-state row, or nil when the window was built without one.
+    --- Features register their segments through this.
+    function Window:status()
+        return self._status
+    end
+
+    --- Give the content frame back its 40px top padding when the strip has
+    --- nothing to show, and take the strip's height out of it when it has.
+    --- A row of empty pills is worse than no row, and a permanent 32px notch
+    --- in every page for a row that never fills is worse still.
+    function Window:_reserveForStatus()
+        local strip = self._status
+        if not strip then
+            if self._contentPad then
+                self._contentPad.PaddingTop = UDim.new(0, CONTENT_TOP)
+            end
+            return CONTENT_TOP
+        end
+        local filled = strip:shown() > 0
+        strip.frame.Visible = filled and not self:isMinimised()
+        local top = CONTENT_TOP
+        if filled then
+            top = top + strip:height() + 6
+        end
+        if self._contentPad then
+            self._contentPad.PaddingTop = UDim.new(0, top)
+        end
+        return top
     end
 
     function Window:_paint()
@@ -1072,6 +1158,14 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify, Icons)
             self._navButtons[index].paint()
         end
         self:_refreshCrumb()
+        -- Page-scoped segments come and go with the page, and the poll is only
+        -- once a second, so the row is told at once rather than lagging the
+        -- page change by up to a second.
+        if self._status then
+            self._status:setPage(page and page.title, page and page.section)
+            self._status:refresh()
+            self:_reserveForStatus()
+        end
         self.tooltip.hide()
     end
 
@@ -1336,6 +1430,10 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify, Icons)
             if self._crumbSep then self._crumbSep.Visible = false end
             if self._crumbPage then self._crumbPage.Visible = false end
             if self._hint then self._hint.Visible = false end
+            -- The status row sits at y 34, which is inside the 40px bar the
+            -- window rolls up to, so leaving it visible would show a row of
+            -- pills hanging off the bottom edge of the title bar.
+            if self._status then self._status.frame.Visible = false end
             -- The chrome strip is anchored to the rail's width, which is now
             -- hidden, so it has to span the whole bar while rolled up.
             self._chrome.Size = UDim2.new(1, 0, 0, 34)
@@ -1358,6 +1456,7 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify, Icons)
             self.frame.Size = self._restoreSize
                 or UDim2.fromOffset(Theme.size.defaultWidth, Theme.size.defaultHeight)
             self:_refreshCrumb()
+            self:_reserveForStatus()
         end
 
         if self._minIcon then

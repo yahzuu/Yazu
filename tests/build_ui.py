@@ -13,7 +13,7 @@ ORDER = [
     'ui/widgets/Button.lua', 'ui/widgets/Toggle.lua', 'ui/widgets/Slider.lua',
     'ui/widgets/Input.lua', 'ui/widgets/Dropdown.lua',
     'ui/widgets/KeyPicker.lua', 'ui/widgets/ColorPicker.lua',
-    'ui/Card.lua', 'ui/Page.lua', 'ui/Window.lua', 'ui/Config.lua', 'ui/Tabbox.lua',
+    'ui/Card.lua', 'ui/Page.lua', 'ui/StatusStrip.lua', 'ui/Window.lua', 'ui/Config.lua', 'ui/Tabbox.lua',
     'ui/Compat.lua', 'ui/init.lua',
 ]
 

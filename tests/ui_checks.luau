@@ -1334,6 +1334,129 @@ do
     railWin:destroy()
 end
 
+print('status strip: live state at the top of every page')
+do
+    local Theme = UI_LOAD('ui/Theme.lua')
+    local W = Library:CreateWindow({ Title = 'Yazu', Subtitle = '0.1', AutoShow = true })
+    local win = W._window or W
+    local strip = win:status()
+    check('the window exposes a status strip', type(strip) == 'table')
+
+    local sec = win:addSection('Bloodlines')
+    local combat = sec:addPage('Combat')
+    local farm = sec:addPage('Boss Farm')
+
+    -- it belongs to the window frame, not to the page scroller, or scrolling a
+    -- long page would carry the live state off the top of the window
+    check('the strip hangs off the window frame', strip.frame.Parent == win.frame)
+    check('it sits under the chrome', strip.frame.Position.Y.Offset == 34,
+        strip.frame.Position.Y.Offset)
+    check('and starts where the rail ends',
+        strip.frame.Position.X.Offset == Theme.size.railWidth, strip.frame.Position.X.Offset)
+    check('it spans the content width',
+        strip.frame.Size.X.Offset == -Theme.size.railWidth and strip.frame.Size.X.Scale == 1)
+
+    -- an empty row must not cost every page a notch of height
+    strip:remove('fps')
+    strip:remove('ping')
+    strip:refresh()
+    win:_reserveForStatus()
+    check('an empty row is hidden', strip.frame.Visible == false)
+    check('and the content keeps its 40', win._contentPad.PaddingTop.Offset == 40,
+        win._contentPad.PaddingTop.Offset)
+
+    local task = strip:segment('task', { label = 'TASK', tone = 'accent' })
+    check('a segment with no value stays hidden', task.frame.Visible == false)
+    task:set('Isobu (1200 / 4000 HP)')
+    check('a segment with a value shows', task.frame.Visible == true)
+    check('the value is on the pill verbatim',
+        strip:value('task') == 'Isobu (1200 / 4000 HP)', strip:value('task'))
+    check('the row comes back with it', strip.frame.Visible == true)
+    check('and the first card moves down for it',
+        win._contentPad.PaddingTop.Offset == 40 + strip:height() + 6,
+        win._contentPad.PaddingTop.Offset)
+
+    -- tone is the dot, and it follows the theme rather than a literal
+    task:setTone('bad')
+    check('a bad tone paints the dot', strip._byId.task.dot.BackgroundColor3 == Theme.color.bad)
+    task:setTone('good')
+    check('and a good one too', strip._byId.task.dot.BackgroundColor3 == Theme.color.good)
+
+    -- clearing is how a feature says "this is not running any more"
+    task:set(nil)
+    check('clearing the value hides the pill', task.frame.Visible == false)
+    check('and drops the notch again', win._contentPad.PaddingTop.Offset == 40,
+        win._contentPad.PaddingTop.Offset)
+
+    -- a poll that throws takes its own segment down and nothing else
+    strip:segment('broken', { label = 'BAD', poll = function() error('no such field', 0) end })
+    local ok = strip:segment('ok', { label = 'OK', poll = function() return 'still here' end })
+    local pollOk = pcall(function() strip:refresh() end)
+    check('a throwing poll does not break the refresh', pollOk)
+    check('the throwing segment is hidden', strip:value('broken') == nil)
+    check('the one beside it is not', strip:value('ok') == 'still here', strip:value('ok'))
+
+    -- a poll that returns nil is a hidden segment, not an empty one
+    strip:segment('sometimes', { label = 'MAYBE', poll = function() return nil end })
+    strip:refresh()
+    check('a nil poll hides its segment', strip:value('sometimes') == nil)
+
+    -- page-scoped segments come and go with the page
+    local only = strip:segment('onlyfarm', { label = 'FARM', pages = { 'Boss Farm' }, text = 'running' })
+    win:selectPage(combat)
+    check('a page-scoped segment is hidden elsewhere', only.frame.Visible == false)
+    win:selectPage(farm)
+    check('and shows on its own page', only.frame.Visible == true)
+
+    -- registering the same id twice replaces the pill rather than stacking
+    local before = countClass(strip._left, 'Frame')
+    strip:segment('onlyfarm', { label = 'FARM', pages = { 'Boss Farm' }, text = 'running' })
+    check('a repeated id replaces its pill', countClass(strip._left, 'Frame') == before,
+        countClass(strip._left, 'Frame'))
+
+    -- rolled up to the title bar, the row would hang off the bottom of it
+    win:setMinimised(true)
+    check('minimising hides the row', strip.frame.Visible == false)
+    win:setMinimised(false)
+    check('and restoring brings it back', strip.frame.Visible == true)
+
+    win:destroy()
+end
+
+print('status strip: the tick, and a window built without one')
+do
+    local W = Library:CreateWindow({ Title = 'Yazu', Subtitle = '0.1', AutoShow = true })
+    local win = W._window or W
+    local strip = win:status()
+    local sec = win:addSection('Main')
+    sec:addPage('Combat')
+
+    check('fps starts unmeasured', strip:fps() == 0, strip:fps())
+    -- the stub pumps RenderStepped at 1/60, so 70 frames is one interval
+    pumpRender(70)
+    check('a second of frames gives an fps reading', strip:fps() > 0, strip:fps())
+    check('and the fps pill shows it', strip:value('fps') ~= nil, tostring(strip:value('fps')))
+    -- the stub's Stats item answers 80ms
+    check('ping comes off the client stats', strip:value('ping') == '80 ms',
+        tostring(strip:value('ping')))
+    win:destroy()
+
+    local W2 = Library:CreateWindow({ Title = 'Yazu', statusStrip = false, AutoShow = true })
+    local bare = W2._window or W2
+    check('a window can be built without the row', bare:status() == nil)
+    check('and keeps the old 40px top padding', bare._contentPad.PaddingTop.Offset == 40,
+        bare._contentPad.PaddingTop.Offset)
+    local okBare = pcall(function()
+        local s = bare:addSection('Main')
+        local p = s:addPage('Combat')
+        bare:selectPage(p)
+        bare:setMinimised(true)
+        bare:setMinimised(false)
+    end)
+    check('and still drives its pages', okBare)
+    bare:destroy()
+end
+
 print('')
 print(('ui checks: %d passed, %d failed'):format(pass, fail))
 if fail > 0 then

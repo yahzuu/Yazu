@@ -99,12 +99,14 @@ return function(load)
         return page
     end
 
-    local WindowClass = load('ui/Window.lua')(Theme, Util, Primitives, Glyph, Page, Notify, Icons)
+    local StatusStrip = load('ui/StatusStrip.lua')(Theme, Util, Primitives)
+    local WindowClass = load('ui/Window.lua')(Theme, Util, Primitives, Glyph, Page, Notify, Icons, StatusStrip)
     local Tabbox = load('ui/Tabbox.lua')(Theme, Util, Primitives, Glyph, Card)
 
     Library.Card = Card
     Library.Page = Page
     Library.Window = WindowClass
+    Library.StatusStrip = StatusStrip
     Library.Config = ConfigClass
     Library.Tabbox = Tabbox
 
@@ -128,6 +130,10 @@ return function(load)
             blurSize = options.blurSize or options.BlurSize,
             notifySide = options.notifySide or options.NotifySide,
             visible = options.visible,
+            -- The live-state row is on unless a call site asks for it off, so
+            -- an existing Linoria-style call gets it without being changed.
+            statusStrip = options.statusStrip ~= false and options.StatusStrip ~= false,
+            statusInterval = options.statusInterval or options.StatusInterval,
         }
         if resolved.visible == nil then
             resolved.visible = options.AutoShow
