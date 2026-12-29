@@ -83,12 +83,39 @@ local USSI_SOURCES = {
 }
 local USSI_CACHE = 'ussi_cache/saveinstance.luau'
 
+-- Nothing outside this machine can read an elevated executor's console,
+-- so the save writes its own breadcrumbs. Every stage appends one line
+-- to Yazu/saveworld_stage.txt. If the save stops, the last line says
+-- where, which beats guessing at a silent black box.
+local STAGE_FILE = 'Yazu/saveworld_stage.txt'
+local stageLines = {}
+
+local function stage(line)
+    stageLines[#stageLines + 1] = tostring(os.time()) .. '  ' .. tostring(line)
+    print('[yazu] save stage: ' .. tostring(line))
+    if type(writefile) == 'function' then
+        pcall(writefile, STAGE_FILE, table.concat(stageLines, '\n'))
+    end
+end
+
 local function loadSaveInstance()
     for _, base in ipairs(USSI_SOURCES) do
+        stage('fetching ' .. base)
         local ok, source = pcall(game.HttpGet, game, base .. 'saveinstance.luau', true)
+        if not ok then
+            stage('  fetch threw: ' .. tostring(source))
+        elseif type(source) ~= 'string' or source == '' then
+            stage('  fetch gave a ' .. type(source))
+        else
+            stage('  got ' .. tostring(#source) .. ' bytes')
+        end
         if ok and type(source) == 'string' and source ~= '' then
-            local chunk = loadstring(source, 'saveinstance')
+            local chunk, compileError = loadstring(source, 'saveinstance')
+            if not chunk then
+                stage('  would not compile: ' .. tostring(compileError))
+            end
             if chunk then
+                stage('  compiled, using this one')
                 task.spawn(function()
                     pcall(makefolder, 'ussi_cache')
                     pcall(writefile, USSI_CACHE, source)
@@ -98,10 +125,13 @@ local function loadSaveInstance()
         end
     end
     -- Nothing reachable: the copy from last time, if there is one.
+    stage('no source reachable, trying the cached copy')
     local ok, cached = pcall(readfile, USSI_CACHE)
     if ok and type(cached) == 'string' and cached ~= '' then
+        stage('cache held ' .. tostring(#cached) .. ' bytes')
         return loadstring(cached, 'saveinstance')
     end
+    stage('no cached copy either')
     return nil
 end
 
@@ -113,16 +143,26 @@ local function saveWorld()
         return false, 'this executor has no loadstring'
     end
     saving = true
+    stage('saveWorld called')
     local chunk = loadSaveInstance()
     if not chunk then
         saving = false
+        stage('no chunk, giving up')
         return false, 'could not fetch saveinstance from any source'
     end
+    stage('running the chunk')
     local okRun, saveinstance = pcall(chunk)
-    if not okRun or type(saveinstance) ~= 'function' then
+    if not okRun then
         saving = false
+        stage('the chunk threw: ' .. tostring(saveinstance))
+        return false, 'saveinstance threw while loading: ' .. tostring(saveinstance)
+    end
+    if type(saveinstance) ~= 'function' then
+        saving = false
+        stage('the chunk returned a ' .. type(saveinstance) .. ', not a function')
         return false, 'saveinstance did not return a function'
     end
+    stage('got the function')
     -- rin: "for their version it doesn't include the players."
     -- He is right, and the source says so twice:
     --
@@ -150,7 +190,13 @@ local function saveWorld()
     }
     task.spawn(function()
         print('[yazu] Save World: UniversalSynSaveInstance https://discord.gg/wx4ThpAsmw')
+        stage('calling saveinstance, FilePath ' .. tostring(options.FilePath))
         local ok, err = pcall(saveinstance, options)
+        if ok then
+            stage('saveinstance returned')
+        else
+            stage('saveinstance threw: ' .. tostring(err))
+        end
         if not ok then
             -- The option names come from a fork's copy of the source, not
             -- from whatever the loader just fetched. If they are wrong,
@@ -158,8 +204,10 @@ local function saveWorld()
             warn('[yazu] Save World refused those options (' .. tostring(err)
                 .. '), retrying on the project defaults')
             ok, err = pcall(saveinstance, {})
+            stage('retry on defaults: ' .. tostring(ok) .. ' ' .. tostring(err))
         end
         if ok then
+            stage('finished')
             print('[yazu] Save World finished.')
         else
             warn('[yazu] Save World failed: ' .. tostring(err))
@@ -194,7 +242,11 @@ end
 --- be read, so the output path is found rather than assumed: the folder
 --- is listed before and after, and whatever is new is the answer.
 local function saveWorldAndReport()
-    local before = workspaceFiles()
+    local okBefore, before = pcall(workspaceFiles)
+    if not okBefore or type(before) ~= 'table' then
+        stage('listing the workspace threw: ' .. tostring(before))
+        before = {}
+    end
     local ok, err = saveWorld()
     if not ok then
         if type(writefile) == 'function' then
@@ -267,7 +319,7 @@ task.spawn(function()
             local ok = pcall(readfile, 'Yazu/run_save_world.txt')
             if ok then
                 pcall(delfile, 'Yazu/run_save_world.txt')
-                print('[yazu] run_save_world.txt was here, saving the world')
+                stage('trigger file seen')
                 -- Nothing is worth saving until the character exists: the
                 -- map streams in around it.
                 local waited = 0
@@ -275,10 +327,16 @@ task.spawn(function()
                     task.wait(2)
                     waited = waited + 2
                 end
-                print('[yazu] loaded in: ' .. tostring(loadedIn())
+                stage('loaded in: ' .. tostring(loadedIn())
                     .. ', waited ' .. tostring(waited) .. 's')
                 task.wait(10)
-                saveWorldAndReport()
+                -- A throw in here used to kill this loop outright and the
+                -- thread died without a word, which is exactly the failure
+                -- the breadcrumbs exist to catch.
+                local started, why = pcall(saveWorldAndReport)
+                if not started then
+                    stage('saveWorldAndReport threw: ' .. tostring(why))
+                end
             end
         end
     end
