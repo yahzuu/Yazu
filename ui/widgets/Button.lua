@@ -59,7 +59,7 @@ return function(Theme, Util, Primitives, Glyph)
             self._surface.setHover(false)
         end))
 
-        self._maid:give(self._hit.Activated:Connect(function()
+        self._maid:give(self._hit.MouseButton1Down:Connect(function()
             self:_activate()
         end))
 

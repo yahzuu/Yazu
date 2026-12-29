@@ -101,7 +101,7 @@ return function(Theme, Util, Primitives, Glyph)
 
         self._hit = Primitives.hit(self._swatch, 6)
 
-        self._maid:give(self._hit.Activated:Connect(function()
+        self._maid:give(self._hit.MouseButton1Down:Connect(function()
             if self._disabled then
                 return
             end

@@ -347,3 +347,41 @@ do
     assert(sent, 'no Session report embed reached the webhook')
     print('  live: session report POSTed')
 end
+
+-- ── the dropdowns the game fills ──────────────────────────────
+-- The weapon and boss controls stopped being text boxes, so a filter now
+-- arrives as an array from a multi-select rather than as a typed string.
+do
+    local Pure = State.BloodlinesPure
+    assert(type(Pure.asFilter) == 'function', 'Pure.asFilter is missing')
+    assert(Pure.asFilter(nil) == '', 'nil is an empty filter')
+    assert(Pure.asFilter('Manda, Cratos') == 'Manda, Cratos', 'a string passes through')
+    assert(Pure.asFilter({ 'Manda', 'Cratos' }) == 'Cratos, Manda',
+        'an array becomes a sorted comma list, got: ' .. Pure.asFilter({ 'Manda', 'Cratos' }))
+    assert(Pure.asFilter({}) == '', 'an empty array is an empty filter')
+    assert(Pure.asFilter({ Manda = true, Cratos = true }) == 'Cratos, Manda',
+        'a set becomes a sorted comma list')
+    assert(Pure.asFilter({ Manda = true, Cratos = false }) == 'Manda',
+        'a set drops the entries that are off')
+    assert(Pure.nameMatches('Manda', Pure.asFilter({ 'Manda', 'Cratos' })),
+        'a picked boss matches')
+    assert(not Pure.nameMatches('Barbarit', Pure.asFilter({ 'Manda', 'Cratos' })),
+        'an unpicked boss does not match')
+    assert(Pure.nameMatches('Barbarit', Pure.asFilter({})),
+        'nothing picked matches every Combat NPC')
+    print('  Pure.asFilter reads a dropdown as a comma list')
+
+    assert(type(State.BloodlinesRefreshLists) == 'function',
+        'the list refresh is not exported')
+    -- The stub carries a v.Inventory and a GameManager.NPC table, so both
+    -- lists come back filled from it and nothing is invented: the counts are
+    -- whatever the stub holds, not a number written in here.
+    local weapons, bosses = State.BloodlinesRefreshLists(true)
+    assert(type(weapons) == 'number' and type(bosses) == 'number',
+        'the refresh must report two counts')
+    assert(weapons > 0, 'the weapon list should come from the stub inventory, got ' .. tostring(weapons))
+    assert(bosses > 0, 'the boss list should come from the stub GameManager.NPC, got ' .. tostring(bosses))
+    local picked = Options.BL_TargetFilter and Options.BL_TargetFilter.Values
+    assert(picked == nil or type(picked) == 'table', 'the boss dropdown holds a list')
+    print(string.format('  the lists filled themselves: %d weapons, %d bosses', weapons, bosses))
+end

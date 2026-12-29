@@ -190,6 +190,7 @@ PRESETS.aurora = {
     pad = { card = 12, cardTop = 12, page = 16, rail = 10, gap = 11, gapTight = 7, gapRow = 8, gapLabel = 6 },
     size = { railWidth = 186, headerHeight = 68, rowHeight = 22, navHeight = 30 },
     font = { regular = Enum.Font.Gotham, medium = Enum.Font.GothamMedium, bold = Enum.Font.GothamBold },
+    lights = true,
 }
 
 PRESETS.tactical = {
@@ -201,10 +202,14 @@ PRESETS.tactical = {
         sunken = Color3.fromRGB(21, 21, 26),
         stroke = Color3.fromRGB(35, 35, 43),
         strokeLit = Color3.fromRGB(52, 52, 63),
-        text = Color3.fromRGB(230, 230, 238),
-        textDim = Color3.fromRGB(176, 176, 186),
-        textFaint = Color3.fromRGB(138, 138, 150),
-        textGhost = Color3.fromRGB(110, 110, 122),
+        -- Brighter across the board. rin asked for it and the monospace
+        -- face at 11px needs the contrast more than Gotham at 14 did: a
+        -- dim secondary label was readable in the mockup and is not
+        -- readable on a game behind it.
+        text = Color3.fromRGB(243, 243, 248),
+        textDim = Color3.fromRGB(203, 203, 213),
+        textFaint = Color3.fromRGB(172, 172, 183),
+        textGhost = Color3.fromRGB(142, 142, 154),
         accent = Color3.fromRGB(179, 136, 255),
     },
     -- Nearly square. Seere and Obelus draw a groupbox as a 1px rectangle
@@ -217,6 +222,9 @@ PRESETS.tactical = {
     pad = { card = 9, cardTop = 10, page = 11, rail = 8, gap = 9, gapTight = 5, gapRow = 5, gapLabel = 4 },
     size = { railWidth = 168, headerHeight = 52, rowHeight = 19, navHeight = 25 },
     font = { regular = Enum.Font.Code, medium = Enum.Font.Code, bold = Enum.Font.Code },
+    -- The two circles behind the window. rin called them blobs; they are off
+    -- here and stay on under aurora, which was built around them.
+    lights = false,
 }
 
 Theme.preset = 'tactical'
@@ -251,11 +259,17 @@ function Theme.setPreset(name)
         return false, 'no such preset: ' .. name
     end
     for group, values in pairs(preset) do
-        local target = Theme[group]
-        if type(target) == 'table' then
-            for field, value in pairs(values) do
-                target[field] = value
+        if type(values) == 'table' then
+            local target = Theme[group]
+            if type(target) == 'table' then
+                for field, value in pairs(values) do
+                    target[field] = value
+                end
             end
+        else
+            -- A scalar setting such as `lights`, which is not a group of
+            -- fields and would be dropped by the loop above.
+            Theme[group] = values
         end
     end
     Theme.preset = key

@@ -16,7 +16,10 @@ return function(Theme, Util, Primitives, Glyph)
     -- up a chunk of the screen. Guessing a smaller number a fourth time is not
     -- a fix, so the width and the stack cap are now runtime settings with a
     -- much smaller default, and UI Settings carries a slider for each.
-    local WIDTH = 178
+    -- 150, not 178. rin called the toast huge twice; this is the narrowest
+    -- step of the type ladder below, and the slider in UI Settings still
+    -- reaches 120 on one side and 300 on the other.
+    local WIDTH = 150
     local GAP = 5
     local MARGIN = 12
     local MAX_LIVE = 2

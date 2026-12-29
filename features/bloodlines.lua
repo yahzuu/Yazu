@@ -39,6 +39,26 @@ function Pure.isFinite(n)
     return type(n) == 'number' and n == n and n ~= math.huge and n ~= -math.huge
 end
 
+--- A name filter as a comma string, whatever shape the control gave it.
+--- A text input hands over a string; a multi-select dropdown hands over an
+--- array of strings, and some builds hand over a { [name] = true } set. All
+--- three have to reach Pure.nameMatches as one comma list. Pure.
+function Pure.asFilter(value)
+    if value == nil then return '' end
+    if type(value) == 'string' then return value end
+    if type(value) ~= 'table' then return tostring(value) end
+    local out = {}
+    for key, entry in pairs(value) do
+        if type(key) == 'number' then
+            if type(entry) == 'string' and entry ~= '' then out[#out + 1] = entry end
+        elseif entry == true and type(key) == 'string' and key ~= '' then
+            out[#out + 1] = key
+        end
+    end
+    table.sort(out)
+    return table.concat(out, ', ')
+end
+
 function Pure.nameMatches(name, filter)
     if filter == nil or filter == '' then return true end
     if string.find(filter, '[,;\n]') then return Pure.nameInList(name, filter) end
@@ -2447,6 +2467,10 @@ end
 local ParryGrp   = (Tabs.blParry or Tabs.combat or Tab):AddLeftGroupbox('Auto Parry')
 local FarmGrp    = (Tabs.blBossFarm or Tab):AddLeftGroupbox('Boss Farm')
 local TargetGrp  = (Tabs.blBossFarm or Tab):AddRightGroupbox('Target')
+-- Everything that tunes the farm rather than aiming it. rin could not read
+-- the Boss Farm card with thirty-seven controls in it; it has seven now and
+-- the rest sit here, in the same place, one column over.
+local FarmAdv    = (Tabs.blBossFarm or Tab):AddRightGroupbox('Advanced')
 local UtilGrp    = (Tabs.blItemFarm or Tab):AddLeftGroupbox('Harvest')
 local QuestGrp   = (Tabs.blProgress or Tab):AddLeftGroupbox('Quests')
 local CharGrp    = (Tabs.blHome or Tab):AddLeftGroupbox('Character')
@@ -3621,18 +3645,108 @@ State.BloodlinesNpcProfile = profileFor
 --  (rt.tryMove); a retreat from Auto Safety pauses all of them without turning them off.
 -- ================================================================
 
+-- ================================================================
+--  LISTS THE GAME FILLS IN
+--
+--  rin: "I don't need to type in like my weapons I want to choose, it
+--  detects my inventory already." Both lists exist in the client and both
+--  were already being read elsewhere in this file, they were just never
+--  put in front of a dropdown.
+--
+--  Weapons come from _G.v.Loadout (the hotbar, slot -> { Item = name }) and
+--  _G.v.Inventory (everything else, same shape). Both are confirmed: the
+--  equip ladder above walks them, and the game's own SelectNewItem at
+--  ClientGui L4391 scans v.Inventory the same way.
+--
+--  Bosses come from GameManager.NPC, which carries every NPC in the game.
+--  An entry with a Combat table is something that fights, which is exactly
+--  what the farm targets. Confirmed at gm L410343 (Lava Snake) and L410380
+--  (Shukaku), both read by profileForName above.
+--
+--  Neither list can be invented, so when the client has not handed it over
+--  yet the dropdown stays empty and the refresh button says so.
+-- ================================================================
+
+--- Every weapon name on the hotbar or in the inventory, sorted, deduped.
+-- @return table names, number fromLoadout, number fromInventory
+local function weaponNames()
+    local v = clientState()
+    local seen, out = {}, {}
+    local counts = { loadout = 0, inventory = 0 }
+    local function take(tableName, key)
+        local source = v and rawget(v, tableName)
+        if type(source) ~= 'table' then return end
+        for _, entry in pairs(source) do
+            local item = type(entry) == 'table' and rawget(entry, 'Item') or nil
+            if type(item) == 'string' and item ~= '' then
+                counts[key] = counts[key] + 1
+                if not seen[item] then
+                    seen[item] = true
+                    out[#out + 1] = item
+                end
+            end
+        end
+    end
+    take('Loadout', 'loadout')
+    take('Inventory', 'inventory')
+    table.sort(out)
+    return out, counts.loadout, counts.inventory
+end
+
+--- Every NPC in GameManager that has a Combat table, sorted.
+-- @return table names
+local function combatNpcNames()
+    local data = gmData()
+    local npc = data and rawget(data, 'NPC')
+    if type(npc) ~= 'table' then return {} end
+    local out = {}
+    for name, entry in pairs(npc) do
+        if type(name) == 'string' and type(entry) == 'table'
+            and type(rawget(entry, 'Combat')) == 'table' then
+            out[#out + 1] = name
+        end
+    end
+    table.sort(out)
+    return out
+end
+
+-- Filled in once the controls below exist, then again whenever rin presses
+-- Refresh Lists or the farm is switched on.
+local function refreshFarmLists(quiet)
+    local weapons, onBar, inBag = weaponNames()
+    local bosses = combatNpcNames()
+    if Options.BL_Weapon then Options.BL_Weapon:SetValues(weapons) end
+    if Options.BL_TargetFilter then Options.BL_TargetFilter:SetValues(bosses) end
+    if Options.BL_PriorityNames then Options.BL_PriorityNames:SetValues(bosses) end
+    if not quiet then
+        if #weapons == 0 and #bosses == 0 then
+            Library:Notify('No lists yet. Load into the game first.', 5)
+        else
+            Library:Notify(string.format('%d weapons, %d bosses', #weapons, #bosses), 4)
+        end
+    end
+    print(string.format('[yazu] lists: %d weapons (%d on the hotbar, %d in the bag), %d combat NPCs',
+        #weapons, onBar, inBag, #bosses))
+    return #weapons, #bosses
+end
+
+State.BloodlinesRefreshLists = refreshFarmLists
+
 -- The master switch goes first, named after the card, which is named after
 -- the page. rin could not find this: it was called "Auto Farm (Combat NPCs)"
 -- and sat twenty-second in the card, under every setting that tunes it.
 FarmGrp:AddToggle('BL_AutoFarm', { Text = 'Boss Farm', Default = false,
     Tooltip = 'Fight Combat NPCs on a loop' })
-FarmGrp:AddLabel('Targets: Workspace models whose NPC value is Combat.', true)
-FarmGrp:AddInput('BL_Weapon', { Default = '', Text = 'Weapon to hold', Placeholder = 'e.g. Greatsword, Kunai',
-    -- A comma list is a priority order: the first one you actually have gets
-    -- equipped. Empty = whatever is already in hand. Falls back through the
-    -- list, then leaves your weapon alone.
-    Tooltip = 'Weapon to hold, first one you own' })
-FarmGrp:AddButton({ Text = "Identify the nearest enemy", Func = function()
+FarmGrp:AddDropdown('BL_Weapon', { Text = 'Weapon', Values = {}, Default = nil, AllowNull = true,
+    -- Filled from your own hotbar and bag, not typed. Nothing picked = the
+    -- farm leaves whatever is in your hand alone.
+    Tooltip = 'Weapon to hold while farming' })
+FarmGrp:AddDropdown('BL_TargetFilter', { Text = 'Boss', Values = {}, Multi = true, AllowNull = true,
+    -- Every NPC in GameManager that has a Combat table. Nothing picked =
+    -- whichever Combat NPC is nearest.
+    Tooltip = 'Which bosses to fight. None = the nearest one' })
+FarmGrp:AddButton({ Text = 'Refresh Lists', Func = function() refreshFarmLists(false) end })
+FarmAdv:AddButton({ Text = "Identify the nearest enemy", Func = function()
     local _, _, root = getCharacter()
     local best, bestDist
     if root then
@@ -3647,47 +3761,45 @@ FarmGrp:AddButton({ Text = "Identify the nearest enemy", Func = function()
         Library:Notify('No Combat NPC loaded near you.', 4)
     end
 end })
-FarmGrp:AddToggle('BL_UseGameRanges', { Text = 'Use Game Reach', Default = true,
+FarmAdv:AddToggle('BL_UseGameRanges', { Text = 'Use Game Reach', Default = true,
     Tooltip = "Reads AttackRange and MaxDistanceFromSpawn out of GameManager.NPC so the perch height and engage range fit each enemy. Your sliders stay as the floor; the derived value is used only when it is larger." })
 FarmGrp:AddToggle('BL_Platform', { Text = 'Hidden Platform', Default = true,
     Tooltip = "The game bans a rising character with nothing under it for five seconds (Offense 2E). A thin invisible part spawned below you is 'something under you', so the timer never starts. Removed when the farm stops." })
-FarmGrp:AddInput('BL_TargetFilter', { Default = '', Text = 'Only These Names', Placeholder = 'empty = any Combat NPC; a, b = several',
-    Tooltip = 'A comma list works: "Manda, Barbarian". Empty = every Combat NPC.' })
-FarmGrp:AddInput('BL_PriorityNames', { Default = '', Text = 'Quest Targets', Placeholder = 'Manda, Cratos, Bandit',
-    -- Names (or parts of names) of the Combat NPCs your quests ask for. Whenever
-    -- one of them is loaded, it is picked before any other mob.
+FarmGrp:AddDropdown('BL_PriorityNames', { Text = 'Quest Targets', Values = {}, Multi = true, AllowNull = true,
+    -- The Combat NPCs your quests ask for. Whenever one of them is loaded it
+    -- is picked before any other mob.
     Tooltip = 'Kill these first when they are loaded' })
 FarmGrp:AddToggle('BL_PriorityOnly', { Text = 'Quest Targets Only', Default = true,
     Tooltip = 'Only used when "My quest targets" is not empty. Off = fall back to the nearest Combat NPC.' })
-FarmGrp:AddSlider('BL_AttackInterval', { Text = 'Attack Interval', Default = 0.4, Min = 0.1, Max = 2, Rounding = 2 })
-FarmGrp:AddSlider('BL_HeavyEvery', { Text = 'Heavy Every N Swings', Default = 5, Min = 0, Max = 10, Rounding = 0,
+FarmAdv:AddSlider('BL_AttackInterval', { Text = 'Attack Interval', Default = 0.4, Min = 0.1, Max = 2, Rounding = 2 })
+FarmAdv:AddSlider('BL_HeavyEvery', { Text = 'Heavy Every N Swings', Default = 5, Min = 0, Max = 10, Rounding = 0,
     Tooltip = 'A heavy swing is the same call with "Ground" and "HeavyAttack" instead of "NormalAttack" (client L4718). 0 keeps every swing normal.' })
-FarmGrp:AddToggle('BL_IgnoreAttackGate', { Text = 'Ignore Attack Gate', Default = false,
+FarmAdv:AddToggle('BL_IgnoreAttackGate', { Text = 'Ignore Attack Gate', Default = false,
     -- Off (recommended): a swing is only sent when the game itself would allow
     -- one - no skill running, no melee or heavy cooldown, not stunned, blocking,
     -- gripping, knocked, dashing or occupied. On: send regardless.
     Tooltip = 'Swing even when the game would refuse' })
-FarmGrp:AddSlider('BL_StandDistance', { Text = 'Stand Distance', Default = 5, Min = 2, Max = 15, Rounding = 1 })
-FarmGrp:AddSlider('BL_StandHeight', { Text = 'Stand Height Offset', Default = 0, Min = -5, Max = 10, Rounding = 1 })
-FarmGrp:AddDropdown('BL_StandMode', { Text = 'Stand Position', Default = 'Hover', Values = { 'Behind', 'Front', 'Left', 'Right', 'Orbit', 'Hover' },
+FarmAdv:AddSlider('BL_StandDistance', { Text = 'Stand Distance', Default = 5, Min = 2, Max = 15, Rounding = 1 })
+FarmAdv:AddSlider('BL_StandHeight', { Text = 'Stand Height Offset', Default = 0, Min = -5, Max = 10, Rounding = 1 })
+FarmAdv:AddDropdown('BL_StandMode', { Text = 'Stand Position', Default = 'Hover', Values = { 'Behind', 'Front', 'Left', 'Right', 'Orbit', 'Hover' },
     -- Relative to the way the target faces. Behind is the way past a held block,
     -- if the block is directional (UNVERIFIED). Hover floats above and behind
     -- the target, facing it. The game bans (Offense 2E) for being airborne over
     -- 5 s with no ground within 9 studs below, so Hover keeps ground under you
     -- (see the Anti-Cheat dump).
     Tooltip = 'Where to stand relative to the target' })
-FarmGrp:AddToggle('BL_SmoothFollow', { Text = 'Smooth Follow', Default = true,
+FarmAdv:AddToggle('BL_SmoothFollow', { Text = 'Smooth Follow', Default = true,
     Tooltip = 'Moves a little every frame toward the stand spot and keeps facing the target. Off = old behaviour: one teleport per interval.' })
-FarmGrp:AddSlider('BL_FollowSpeed', { Text = 'Follow Speed', Default = 60, Min = 10, Max = 200, Rounding = 0 })
+FarmAdv:AddSlider('BL_FollowSpeed', { Text = 'Follow Speed', Default = 60, Min = 10, Max = 200, Rounding = 0 })
 FarmGrp:AddSlider('BL_HoverHeight', { Text = 'Hover Height', Default = 3, Min = 1, Max = 12, Rounding = 1,
     -- What you asked for. The game bans (2E) when nothing is within 9 studs
     -- below you for 5 s, so the follower measures the ground under the hover
     -- spot every frame and lowers it until the ground is within 7.5 studs.
     -- Directly above a mob counts as ground.
     Tooltip = 'Keep ground under you so 2E never fires' })
-FarmGrp:AddToggle('BL_HoverAim', { Text = 'Tilt To Aim', Default = true,
+FarmAdv:AddToggle('BL_HoverAim', { Text = 'Tilt To Aim', Default = true,
     Tooltip = 'Faces the target\'s body, not just its direction on the ground. Off = turns left/right only.' })
-FarmGrp:AddToggle('BL_IdleHigh', { Text = 'Float When Idle', Default = true,
+FarmAdv:AddToggle('BL_IdleHigh', { Text = 'Float When Idle', Default = true,
     -- While Auto Farm / Auto Target is on and there is no target to hit (between
     -- mobs, waiting, nothing loaded), you are lifted this high above the ground.
     -- You come down to the stand spot only when a target is picked, and swings
@@ -3696,42 +3808,51 @@ FarmGrp:AddToggle('BL_IdleHigh', { Text = 'Float When Idle', Default = true,
     -- on the way out by Block BanMe Reports, which this switches on; whether the
     -- server also checks height is UNVERIFIED.
     Tooltip = 'How high you float with no target' })
-FarmGrp:AddSlider('BL_IdleHeight', { Text = 'Idle Height', Default = 120, Min = 20, Max = 400, Rounding = 0 })
-FarmGrp:AddSlider('BL_PerchHeight', { Text = 'Perch Height', Default = 60, Min = 15, Max = 200, Rounding = 0,
+FarmAdv:AddSlider('BL_IdleHeight', { Text = 'Idle Height', Default = 120, Min = 20, Max = 400, Rounding = 0 })
+FarmAdv:AddSlider('BL_PerchHeight', { Text = 'Perch Height', Default = 60, Min = 15, Max = 200, Rounding = 0,
     Tooltip = 'Between swings you wait this high above the enemy (and PerchOffset to the side) and drop onto it only to swing.' })
-FarmGrp:AddSlider('BL_PerchOffset', { Text = 'Perch sideways offset (studs)', Default = 14, Min = 0, Max = 40, Rounding = 0,
+FarmAdv:AddSlider('BL_PerchOffset', { Text = 'Perch sideways offset (studs)', Default = 14, Min = 0, Max = 40, Rounding = 0,
     Tooltip = 'Keeps you off the spot where a jumping enemy lands for its ground slam.' })
-FarmGrp:AddSlider('BL_StrikeSpeed', { Text = 'Strike Speed', Default = 250, Min = 60, Max = 600, Rounding = 0 })
-FarmGrp:AddToggle('BL_FarmNoclip', { Text = 'No Enemy Collision', Default = true,
+FarmAdv:AddSlider('BL_StrikeSpeed', { Text = 'Strike Speed', Default = 250, Min = 60, Max = 600, Rounding = 0 })
+FarmAdv:AddToggle('BL_FarmNoclip', { Text = 'No Enemy Collision', Default = true,
     -- Turns off collision on your character while Auto Farm / Auto Target runs,
     -- so a jumping enemy cannot land on you and treat you as ground. Whether the
     -- game still counts you as standing there is UNVERIFIED.
     Tooltip = 'Enemies cannot land on you while farming' })
-FarmGrp:AddSlider('BL_IdleEngageRange', { Text = 'Swing only within (studs) while floating', Default = 30, Min = 8, Max = 80, Rounding = 0 })
-FarmGrp:AddSlider('BL_HoverOffset', { Text = 'Hover Horizontal Offset (studs)', Default = 2, Min = 0, Max = 10, Rounding = 1 })
-FarmGrp:AddSlider('BL_OrbitSpeed', { Text = 'Orbit Speed (deg/s)', Default = 180, Min = 30, Max = 720, Rounding = 0 })
-FarmGrp:AddDropdown('BL_TargetPriority', { Text = 'Target Priority', Default = 'Nearest', Values = { 'Nearest', 'Lowest Health' } })
-FarmGrp:AddSlider('BL_MaxTargetDistance', { Text = 'Max Target Distance', Default = 0, Min = 0, Max = 3000, Rounding = 0 })
+FarmAdv:AddSlider('BL_IdleEngageRange', { Text = 'Swing only within (studs) while floating', Default = 30, Min = 8, Max = 80, Rounding = 0 })
+FarmAdv:AddSlider('BL_HoverOffset', { Text = 'Hover Horizontal Offset (studs)', Default = 2, Min = 0, Max = 10, Rounding = 1 })
+FarmAdv:AddSlider('BL_OrbitSpeed', { Text = 'Orbit Speed (deg/s)', Default = 180, Min = 30, Max = 720, Rounding = 0 })
+FarmAdv:AddDropdown('BL_TargetPriority', { Text = 'Target Priority', Default = 'Nearest', Values = { 'Nearest', 'Lowest Health' } })
+FarmAdv:AddSlider('BL_MaxTargetDistance', { Text = 'Max Target Distance', Default = 0, Min = 0, Max = 3000, Rounding = 0 })
 
-FarmGrp:AddToggle('BL_AutoAttack', { Text = 'Auto Attack', Default = false })
-FarmGrp:AddToggle('BL_FinishKnocked', { Text = 'Finish And Collect', Default = true,
+FarmAdv:AddToggle('BL_AutoAttack', { Text = 'Auto Attack', Default = false })
+FarmAdv:AddToggle('BL_FinishKnocked', { Text = 'Finish And Collect', Default = true,
     -- When the Auto Farm target is knocked, grips it; when it is gone (gripped,
     -- killed or despawned), collects loose items nearby before the next target.
     Tooltip = 'Grip the target, then collect its drops' })
-FarmGrp:AddSlider('BL_DropWait', { Text = 'Wait For Drops', Default = 3, Min = 0.5, Max = 8, Rounding = 1 })
-FarmGrp:AddSlider('BL_DropRange', { Text = 'Pickup Range', Default = 60, Min = 10, Max = 200, Rounding = 0 })
-FarmGrp:AddButton({ Text = 'Target Filter: Manda', Func = function()
-    Options.BL_TargetFilter:SetValue('Manda')
+FarmAdv:AddSlider('BL_DropWait', { Text = 'Wait For Drops', Default = 3, Min = 0.5, Max = 8, Rounding = 1 })
+FarmAdv:AddSlider('BL_DropRange', { Text = 'Pickup Range', Default = 60, Min = 10, Max = 200, Rounding = 0 })
+FarmGrp:AddButton({ Text = 'Only Manda', Func = function()
+    Options.BL_TargetFilter:SetValue({ 'Manda' })
     Library:Notify('Auto Farm now only targets Combat NPCs with "Manda" in the name')
 end })
-FarmGrp:AddButton({ Text = 'Target Filter: Any', Func = function() Options.BL_TargetFilter:SetValue('') end })
-FarmGrp:AddButton({ Text = 'Set Farm Anchor Here', Func = function()
+FarmGrp:AddButton({ Text = 'Any Boss', Func = function() Options.BL_TargetFilter:SetValue({}) end })
+
+-- Fill the lists once now and again a few seconds in. The second pass is for
+-- the case where the client has not finished handing the inventory over yet:
+-- v.Inventory exists before UpdateItems has populated it.
+task.spawn(function()
+    pcall(refreshFarmLists, true)
+    task.wait(6)
+    pcall(refreshFarmLists, true)
+end)
+FarmAdv:AddButton({ Text = 'Set Farm Anchor Here', Func = function()
     local _, _, root = getCharacter()
     if not root then Library:Notify('No living character') return end
     rt.anchor = root.Position
     Library:Notify('Farm anchor saved')
 end })
-FarmGrp:AddButton({ Text = 'Clear Farm Anchor', Func = function() rt.anchor = nil end })
+FarmAdv:AddButton({ Text = 'Clear Farm Anchor', Func = function() rt.anchor = nil end })
 
 TargetGrp:AddToggle('BL_AutoTarget', { Text = 'Auto Target Player', Default = false,
     Tooltip = 'Same engine as Auto Farm, but the targets are other players. Turns Auto Farm off. Untested in game.' })
@@ -3775,7 +3896,7 @@ do
         for key, at in pairs(state.visited) do
             if now - at < 25 then skip[key] = true end
         end
-        local pick = Pure.pickNearest(Pure.filterKnown(rt.known.combat, Options.BL_TargetFilter.Value, skip), origin.X, origin.Y, origin.Z)
+        local pick = Pure.pickNearest(Pure.filterKnown(rt.known.combat, Pure.asFilter(Options.BL_TargetFilter.Value), skip), origin.X, origin.Y, origin.Z)
         if pick then
             state.visited[pick.key] = now
             if (Vector3.new(pick.x, pick.y, pick.z) - origin).Magnitude > 20 then
@@ -3913,18 +4034,18 @@ do
             end
         end
         if target and Options.BL_TargetPriority.Value == 'Lowest Health' and now - state.pickedAt > 1 then target = nil end
-        if target and kind == 'npc' and not Pure.nameMatches(target.name, Options.BL_TargetFilter.Value) then target = nil end
+        if target and kind == 'npc' and not Pure.nameMatches(target.name, Pure.asFilter(Options.BL_TargetFilter.Value)) then target = nil end
         if target then
             local maxDistance = Options.BL_MaxTargetDistance.Value
             if maxDistance > 0 and (target.root.Position - origin).Magnitude > maxDistance then target = nil end
         end
         if not target then
-            local list = (kind == 'npc') and collectTargets(Options.BL_TargetFilter.Value) or collectPlayers()
+            local list = (kind == 'npc') and collectTargets(Pure.asFilter(Options.BL_TargetFilter.Value)) or collectPlayers()
             local usable = {}
             for _, entry in ipairs(list) do
                 if not isKnocked(entry) then usable[#usable + 1] = entry end
             end
-            local mine = Options.BL_PriorityNames.Value
+            local mine = Pure.asFilter(Options.BL_PriorityNames.Value)
             if kind == 'npc' and mine ~= '' and not rt.missionActive then
                 local first = {}
                 for _, entry in ipairs(usable) do
@@ -4061,6 +4182,9 @@ do
 
     Toggles.BL_AutoFarm:OnChanged(function()
         if Toggles.BL_AutoFarm.Value and Toggles.BL_AutoTarget.Value then Toggles.BL_AutoTarget:SetValue(false) end
+        -- Switching the farm on is the moment the boss list has to be right,
+        -- so it refills quietly here rather than waiting for the button.
+        if Toggles.BL_AutoFarm.Value then pcall(refreshFarmLists, true) end
         startCombat('npc', Toggles.BL_AutoFarm)
     end)
     Toggles.BL_AutoTarget:OnChanged(function()
@@ -4137,7 +4261,7 @@ do
             local lastEquip = 0
             connect(RunService.Heartbeat, function()
                 if not (Toggles.BL_AutoFarm.Value or Toggles.BL_AutoTarget.Value) then return end
-                local wanted = Options.BL_Weapon and Options.BL_Weapon.Value or ''
+                local wanted = Pure.asFilter(Options.BL_Weapon and Options.BL_Weapon.Value)
                 if wanted == '' then return end
                 if os.clock() - lastEquip < 1.5 then return end
                 lastEquip = os.clock()
