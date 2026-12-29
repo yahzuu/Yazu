@@ -9385,6 +9385,129 @@ task.spawn(function()
 end)
 end
 
+-- ================================================================
+--  FARM POSTURE
+--
+--  rin: "when I'm auto-farming, it looks like I'm sitting down while I'm
+--  using my M1s ... I don't really understand it."
+--
+--  What it is, read out of the game's own code in his client. Every place
+--  Bloodlines sets Humanoid.PlatformStand it is putting a character into a
+--  knocked, ragdolled, grabbed or held state, and in the game's own code the
+--  call sits next to `Data2:stopAllAnimations(Object)` and
+--  `Humanoid.AutoRotate = false`. That is what the posture buys:
+--
+--    * the animation stack stops, so an attack fires without its windup
+--      playing out, which is what makes an M1 chain faster
+--    * AutoRotate off, so the character stops turning toward things and
+--      the mover no longer fights the Humanoid for the facing
+--
+--  What it does NOT buy: regeneration. There is no seated-regen mechanic
+--  anywhere in the source. ChakraRegen exists only as a multiplier on gear
+--  and clothing (Ring Of Vitality 1.05 to 1.3, Ascended Moon Rags 1.4), and
+--  nothing reads a posture to apply it.
+--
+--  Anti-cheat: no Offense check in ClientGui reads PlatformStand, Sit or
+--  Seated. Checked by searching every BanMe and Offense site for a posture
+--  reference and finding none. The 22 other PlatformStand sites are the
+--  game putting characters down, not watching them.
+--
+--  UNKNOWN: whether the server treats a self-set PlatformStand as knocked.
+--  Nothing in the client says it does, and `ragdolled` and `Invincible` are
+--  separate values the game sets alongside it, which this does not touch.
+-- ================================================================
+do
+local PostureGrp = (Tabs.blBossFarm or Tab):AddRightGroupbox('Posture')
+
+PostureGrp:AddToggle('BL_FarmSeated', { Text = 'Sit While Farming', Default = true,
+    Tooltip = 'Drops the attack windup animation so M1s chain faster' })
+PostureGrp:AddDropdown('BL_SeatedMode', { Text = 'Sit As', Default = 1,
+    Values = { 'Platform Stand', 'Seated' },
+    Tooltip = 'Which Humanoid state to hold while the farm runs' })
+PostureGrp:AddToggle('BL_SeatedHoldFacing', { Text = 'Stop Auto Rotate', Default = true,
+    Tooltip = 'Keeps the Humanoid from turning while the mover aims' })
+
+local posture = { held = false, autoRotate = nil }
+
+local function farmingNow()
+    return (Toggles.BL_AutoFarm and Toggles.BL_AutoFarm.Value)
+        or (Toggles.BL_AutoTarget and Toggles.BL_AutoTarget.Value)
+end
+
+--- Put the posture back exactly as it was found. Called when the farm stops,
+--- when the toggle goes off, and on a fresh character.
+local function releasePosture(hum)
+    local _, current = getCharacter()
+    hum = hum or current
+    if hum then
+        pcall(function()
+            hum.PlatformStand = false
+            hum.Sit = false
+            if posture.autoRotate ~= nil then hum.AutoRotate = posture.autoRotate end
+        end)
+    end
+    posture.held = false
+    posture.autoRotate = nil
+end
+
+local function holdPosture()
+    local _, hum = getCharacter()
+    if not hum then
+        if posture.held then posture.held = false posture.autoRotate = nil end
+        return
+    end
+    local wanted = farmingNow()
+        and Toggles.BL_FarmSeated and Toggles.BL_FarmSeated.Value
+    -- A rest owns the character while it travels and seats at a point, and
+    -- the click-detector path uses Humanoid:MoveTo, which a seated Humanoid
+    -- will not honour. Neither wants this posture on top of it.
+    if wanted and rt.mover and string.sub(tostring(rt.mover), 1, 7) ~= 'combat-' then
+        wanted = false
+    end
+    if not wanted then
+        if posture.held then releasePosture(hum) end
+        return
+    end
+    if not posture.held then
+        posture.autoRotate = hum.AutoRotate
+        posture.held = true
+    end
+    local seated = Options.BL_SeatedMode and Options.BL_SeatedMode.Value == 'Seated'
+    pcall(function()
+        if seated then
+            if not hum.Sit then hum.Sit = true end
+            if hum.PlatformStand then hum.PlatformStand = false end
+        else
+            if not hum.PlatformStand then hum.PlatformStand = true end
+            if hum.Sit then hum.Sit = false end
+        end
+        if Toggles.BL_SeatedHoldFacing and Toggles.BL_SeatedHoldFacing.Value then
+            if hum.AutoRotate then hum.AutoRotate = false end
+        elseif posture.autoRotate ~= nil and hum.AutoRotate ~= posture.autoRotate then
+            hum.AutoRotate = posture.autoRotate
+        end
+    end)
+end
+
+-- The Humanoid turns PlatformStand back off on its own after some state
+-- changes, so this is set on a heartbeat rather than once on the toggle.
+connect(RunService.Heartbeat, function() pcall(holdPosture) end)
+
+if Toggles.BL_FarmSeated then
+    Toggles.BL_FarmSeated:OnChanged(function()
+        if not Toggles.BL_FarmSeated.Value then releasePosture() end
+    end)
+end
+
+LocalPlayer.CharacterAdded:Connect(function()
+    posture.held = false
+    posture.autoRotate = nil
+end)
+
+State.BloodlinesReleasePosture = releasePosture
+State.BloodlinesPostureHeld = function() return posture.held end
+end
+
 TpGrp:AddDropdown('BL_Npc', { Text = 'Dialog NPC', Values = {}, AllowNull = true })
 TpGrp:AddButton({ Text = 'Teleport To NPC', Func = function()
     local entry = State.BL_NpcMap and State.BL_NpcMap[Options.BL_Npc.Value]
