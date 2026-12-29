@@ -4735,11 +4735,26 @@ do
 
     -- [npc_spots.json | Zero Hub workspace | handed over 2026-12-28 | not
     -- verified live by this bench]. nil means the scan never saw it.
+    --
+    -- Manda is the exception and carries its own provenance: it was read
+    -- out of rin's own world save, taken from his client while the model
+    -- was streamed in. Model with a Humanoid, MaxHealth 1000, PrimaryPart
+    -- referent 22343 named HumanoidRootPart:
+    --
+    --     X 1564.816162109375
+    --     Y -533.500244140625
+    --     Z  720.9486083984375   yaw -65.384
+    --
+    --     [world_1798534348.rbxlx | place 10266164381 | 2026-12-29]
+    --
+    -- That is a stronger source than the scan the rest came from, because
+    -- it is this build, this client and this week.
     local BOSS_SPOT = {
         ['Chakra Knight'] = Vector3.new(2659.5, -118.7, -1057.8),
         ['Frostrock']     = Vector3.new(-121, -207, -1071.4),
         ['Haku Boss']     = Vector3.new(-3827.5, -228, -9704),
         ['Hyuga Boss']    = Vector3.new(-674.9, -359, -773),
+        ['Manda']         = Vector3.new(1564.8162, -533.5002, 720.9486),
         ['Tairock']       = Vector3.new(-121, -207, -1071.4),
         ['Wooden Golem']  = Vector3.new(-4679.5, 364.2, -2935.5),
     }

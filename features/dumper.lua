@@ -336,11 +336,46 @@ task.spawn(function()
     --  "Durana Village".
     --      PointName part at 1887.2225, -128.1394, 1020.4687
     --      [world_1798533195.rbxlx | place 10266164381 | 2026-12-29]
+    --  Every entry is a chakra point, measured from its own Model's child
+    --  part named Main in the world save taken at Durana Village. rin:
+    --  "there's no need to walk to the second village, you can just
+    --  teleport to the chakra points." These are those points.
+    --
+    --  [world_1798534348.rbxlx | place 10266164381 | 2026-12-29]
+    --
+    --  One save per region is how the blanks get filled: a boss, an NPC or
+    --  an icon that is not near the player is simply not in the file, so
+    --  the file has to be taken near it.
     local SURVEY_SPOTS = {
         ['Yazu/run_durana_save.txt'] = {
             name = 'Durana Village',
-            cf = CFrame.new(1887.2225, -128.1394, 1020.4687),
+            cf = CFrame.new(1885.20, -125.47, 1019.00),
             waitFor = 'Durana Sensei',
+        },
+        ['Yazu/run_snow_save.txt'] = {
+            name = 'Snow Village',
+            cf = CFrame.new(-2750.07, -56.165, -5028.563),
+            waitFor = 'Snow Sensei',
+        },
+        ['Yazu/run_sorythia_save.txt'] = {
+            name = 'Sorythia Village',
+            cf = CFrame.new(123.501, -41.97, -69.5),
+            waitFor = 'Sorythia Sensei',
+        },
+        ['Yazu/run_rain_save.txt'] = {
+            name = 'Rain Village',
+            cf = CFrame.new(-2027.195, -15.969, 327.744),
+            waitFor = 'Rain Sensei',
+        },
+        ['Yazu/run_depths_save.txt'] = {
+            name = 'Flaming Depths',
+            cf = CFrame.new(2840.63, 212.315, -9979.237),
+            waitFor = 'Haku Boss',
+        },
+        ['Yazu/run_ascent_save.txt'] = {
+            name = 'The Ascent',
+            cf = CFrame.new(-4038.428, 218.638, -2935.614),
+            waitFor = 'Wooden Golem',
         },
     }
 
