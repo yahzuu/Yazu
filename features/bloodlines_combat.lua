@@ -418,21 +418,22 @@ end
 -- ---------------------------------------------------------------
 --  UI
 -- ---------------------------------------------------------------
-local ReadBox   = Tab:AddLeftTabbox('Read')
-local VisGrp    = ReadBox:AddTab('Visualizer')
-local StateGrp  = ReadBox:AddTab('State')
-local LogGrp    = ReadBox:AddTab('Move Log')
-local PunishGrp = ReadBox:AddTab('Punish')
-local BookBox   = Tab:AddLeftTabbox('Opponent Book')
-local BookGrp   = BookBox:AddTab('Book')
-local BookCfg   = BookBox:AddTab('Record')
-local AimBox    = Tab:AddLeftTabbox('Aim')
-local JutsuGrp  = AimBox:AddTab('Jutsu')
-local AssistGrp = AimBox:AddTab('Assist')
-local BoxGrp    = Tab:AddRightGroupbox('Hitboxes')
-local TimeGrp   = Tab:AddRightGroupbox('Timings')
-local ProbeGrp  = (Tabs.blSafety or Tab):AddRightGroupbox('Probe')
-local StatusGrp = (Tabs.blOverview or Tab):AddRightGroupbox('Status')
+-- Flat, and split by what each part is for. Reading an opponent and aiming
+-- at one are both Combat; drawing the visualizer is an overlay; the move log
+-- and the punish table are how the parry gets taught, so they belong with
+-- the Builder.
+local VisGrp    = (Tabs.blOverlays or Tab):AddLeftGroupbox('Visualizer')
+local StateGrp  = (Tabs.blOverlays or Tab):AddLeftGroupbox('State')
+local LogGrp    = (Tabs.blBuilder or Tab):AddLeftGroupbox('Move Log')
+local PunishGrp = (Tabs.blBuilder or Tab):AddLeftGroupbox('Punish')
+local BookGrp   = (Tabs.blCombat or Tab):AddLeftGroupbox('Opponent Book')
+local BookCfg   = (Tabs.blCombat or Tab):AddLeftGroupbox('Book Recording')
+local JutsuGrp  = (Tabs.blCombat or Tab):AddRightGroupbox('Jutsu')
+local AssistGrp = (Tabs.blCombat or Tab):AddRightGroupbox('Aim Assist')
+local BoxGrp    = (Tabs.blCombat or Tab):AddRightGroupbox('Hitboxes')
+local TimeGrp   = (Tabs.blBuilder or Tab):AddRightGroupbox('Timings')
+local ProbeGrp  = (Tabs.blReports or Tabs.blSafety or Tab):AddRightGroupbox('Probe')
+local StatusGrp = (Tabs.blHome or Tab):AddRightGroupbox('Status')
 
 VisGrp:AddToggle('BLC_Visualizer', { Text = 'Animation visualizer', Default = true,
     Tooltip = 'Shows, over each enemy, the animation they are playing, resolved to the name the game uses for it.' })
@@ -1471,7 +1472,7 @@ end })
 --  Growing the Hitbox parts in workspace.Debris changes only what you see.
 -- ================================================================
 
-local ReachGrp = (Tabs.combat or Tabs.bloodlines):AddRightGroupbox('Skill reach')
+local ReachGrp = (Tabs.blCombat or Tabs.combat or Tabs.bloodlines):AddRightGroupbox('Skill reach')
 
 ReachGrp:AddLabel('Only the three skills the client targets itself', true)
 ReachGrp:AddToggle('BLC_Reach', { Text = 'Widen client target selection', Default = false,

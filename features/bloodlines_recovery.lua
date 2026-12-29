@@ -36,7 +36,7 @@ return function(State, Tabs, Services, Library)
     local Travel = State.BloodlinesTravel
     local Data = State.BloodlinesData
 
-    local Tab = Tabs and (Tabs.blDrops or Tabs.bloodlines or Tabs.Bloodlines)
+    local Tab = Tabs and (Tabs.blItemFarm or Tabs.blDrops or Tabs.bloodlines or Tabs.Bloodlines)
     if not Tab then
         warn('[Yazu] recovery: no Bloodlines tab, nothing to attach to')
         return

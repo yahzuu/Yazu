@@ -240,7 +240,7 @@ local TeleportService   = game:GetService('TeleportService')
 local PLACE_ID = 10266164381
 if game.PlaceId ~= PLACE_ID then return end
 
-local Tab = Tabs.blFarm or Tabs.bloodlines or Tabs.combat
+local Tab = Tabs.blBeasts or Tabs.blFarm or Tabs.bloodlines or Tabs.combat
 if not Tab then
     pcall(function() warn('[Yazu] bloodlines_sniper: no tab to attach to') end)
     return
@@ -532,10 +532,12 @@ local postList, refreshFinds
 -- ---------------------------------------------------------------
 --  UI
 -- ---------------------------------------------------------------
-local SniperBox  = Tab:AddRightTabbox('Tailed Beast Sniper')
-local HuntGrp    = SniperBox:AddTab('Hunt')
-local JoinGrp    = SniperBox:AddTab('Join')
-local AlertGrp   = SniperBox:AddTab('Alert')
+-- Hunting and joining go on Tailed Beasts; the webhook alert goes on the
+-- Webhooks page with the other webhook settings, so there is one place that
+-- answers "where do my Discord messages come from".
+local HuntGrp    = (Tabs.blBeasts or Tab):AddLeftGroupbox('Tailed Beasts')
+local JoinGrp    = (Tabs.blBeasts or Tab):AddRightGroupbox('Join a Server')
+local AlertGrp   = (Tabs.blWebhooks or Tab):AddLeftGroupbox('Beast Alerts')
 
 HuntGrp:AddLabel('Finds a beast by joining servers and looking', true)
 local BeastStatus = HuntGrp:AddLabel('checking this server...', true)

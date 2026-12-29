@@ -75,7 +75,7 @@ return function(State, Tabs, Services, Library)
 
     local inLobby = (game.PlaceId == LOBBY_PLACE)
 
-    local Tab = Tabs and (Tabs.lobby or Tabs.Lobby or Tabs.blFarm or Tabs.bloodlines or Tabs.Bloodlines)
+    local Tab = Tabs and (Tabs.lobby or Tabs.Lobby or Tabs.blBossFarm or Tabs.blFarm or Tabs.bloodlines or Tabs.Bloodlines)
     if not Tab then
         warn('[Yazu] autoplay: no Lobby or Bloodlines tab, nothing to attach to')
         return

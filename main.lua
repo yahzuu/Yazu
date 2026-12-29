@@ -76,23 +76,60 @@ if placeId == 6348640020 then
 end
 
 if placeId == 10266164381 then
-    -- Eight tabs, not one. This used to be a single Bloodlines tab holding
-    -- thirteen groupboxes, which meant scrolling past Auto Parry to reach the
-    -- Recorder. The rail section is named after the game, so it reads
-    -- BLOODLINES with these underneath.
+    -- Twenty pages across seven rail groups, the shape Zero Hub uses and rin
+    -- asked for. The problem was never the look: the auto farm sat at
+    -- Overview > Progression tabbox > Farm sub-tab, three levels down with no
+    -- breadcrumb, so from inside it you could not see where you were.
+    --
+    -- The rule each page is built to: the page is named after the thing you
+    -- want to do, not after the file the code lives in. Boss Farm, not
+    -- Autoplay. Reports, not Diagnostics.
     Window:SetGameName('Bloodlines')
-    Tabs.blOverview = Window:AddTab('Overview')   -- status, where you are, what is on
-    Tabs.blFarm     = Window:AddTab('Farm')       -- autoplay, the tailed beast sniper
-    Tabs.blDodge    = Window:AddTab('Dodge')      -- boss dodging off the measured tables
-    Tabs.combat     = Window:AddTab('Combat')     -- visualizer, parry, hitboxes, reach
-    Tabs.blEsp      = Window:AddTab('Box ESP')    -- the player box, format eighteen
-    Tabs.blDrops    = Window:AddTab('Drops')      -- drop recovery
-    Tabs.blRecorder = Window:AddTab('Recorder')   -- the recorder and session watch
-    Tabs.blSafety   = Window:AddTab('Safety')     -- risky features, probe, full dump
-    -- Every feature file still looks for Tabs.bloodlines as its last
-    -- fallback. Pointing it at Overview means anything not yet routed lands
-    -- on a real tab rather than erroring on a nil.
-    Tabs.bloodlines = Tabs.blOverview
+
+    -- MAIN
+    Tabs.blHome       = Window:AddTab('Home', 'Main')
+    Tabs.blCombat     = Window:AddTab('Combat', 'Main')
+    Tabs.combat       = Tabs.blCombat
+
+    -- FARM
+    Tabs.blBossFarm   = Window:AddTab('Boss Farm', 'Farm')
+    Tabs.blBeasts     = Window:AddTab('Tailed Beasts', 'Farm')
+    Tabs.blItemFarm   = Window:AddTab('Item Farm', 'Farm')
+    Tabs.blProgress   = Window:AddTab('Progression', 'Farm')
+    Tabs.blWebhooks   = Window:AddTab('Webhooks', 'Farm')
+
+    -- AUTO PARRY: using it and teaching it are different jobs
+    Tabs.blParry      = Window:AddTab('Parry', 'Auto Parry')
+    Tabs.blBuilder    = Window:AddTab('Builder', 'Auto Parry')
+
+    -- DODGE
+    Tabs.blDodge      = Window:AddTab('Dodge', 'Dodge')
+
+    -- PLAYER
+    Tabs.blMovement   = Window:AddTab('Movement', 'Player')
+    Tabs.blTeleport   = Window:AddTab('Teleport', 'Player')
+    Tabs.blMisc       = Window:AddTab('Misc', 'Player')
+
+    -- VISUALS
+    Tabs.blPlayers    = Window:AddTab('Players', 'Visuals')
+    Tabs.blItemsMobs  = Window:AddTab('Items & Mobs', 'Visuals')
+    Tabs.blOverlays   = Window:AddTab('Overlays', 'Visuals')
+
+    -- WORLD
+    Tabs.blSafety     = Window:AddTab('Safety', 'World')
+    Tabs.blServers    = Window:AddTab('Servers', 'World')
+
+    -- TOOLS
+    Tabs.blRecorder   = Window:AddTab('Recorder', 'Tools')
+    Tabs.blReports    = Window:AddTab('Reports', 'Tools')
+
+    -- Older names every feature file still falls back to, so a groupbox that
+    -- was not re-routed lands on a real page instead of erroring on a nil.
+    Tabs.blOverview   = Tabs.blHome
+    Tabs.blFarm       = Tabs.blBossFarm
+    Tabs.blEsp        = Tabs.blPlayers
+    Tabs.blDrops      = Tabs.blItemFarm
+    Tabs.bloodlines   = Tabs.blHome
 end
 
 -- Bloodlines lobby, the menu place you land in after a failed hop:

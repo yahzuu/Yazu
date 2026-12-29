@@ -123,7 +123,7 @@ return function(State, Tabs, Services, Library)
     local ui = State.BloodlinesUI
     local G = ui and ui.Reports
     if not G then
-        local Tab = Tabs.blSafety or Tabs.bloodlines
+        local Tab = Tabs.blReports or Tabs.blSafety or Tabs.bloodlines
         if not Tab then return end
         G = Tab:AddRightGroupbox('Full Dump')
     end
