@@ -1301,6 +1301,8 @@ local HttpService       = game:GetService('HttpService')
 -- ================================================================
 
 local BUILD = {
+    StateCache = nil,                      -- runtime scratch, see clientState
+    StateFrom = 'not looked for yet',      -- runtime scratch, see clientState
     PlaceId      = 10266164381,   -- dump header; also old MAIN_PLACE_ID
     PlaceVersion = 1695,          -- dump header; informational check only
 
@@ -2026,12 +2028,68 @@ end
 local clientEnv = (type(getgenv) == 'function' and getgenv()) or _G
 
 -- _G.v, the client's state table. nil if the game stopped publishing it.
+-- BUILD.StateCache and BUILD.StateFrom are runtime scratch on the config
+-- table, not provenance. clientState runs before rt exists and this chunk is
+-- on Luau's 200-register ceiling, so a local of its own costs a CompileError
+-- and rt is nil at that point. BUILD is the only table already in scope.
+--- The client's own state table. _G.v is the hub's first guess and it is
+--- empty on this build: the module keeps its `v` as a local, not a global, so
+--- rawget finds a different table with the same name and no contents. That is
+--- why the inventory read had to go through the GUI at all.
+---
+--- d32 then showed the GUI is no better: Candy Cane was harvested twice, each
+--- verified gone from the world, and the count stayed at x136. LoadInventory
+--- at bl_source.txt:444261 repopulates those slots when the bag is OPENED, so
+--- the frame holds whatever it held the last time he looked at it.
+---
+--- So walk the heap for the real one. A match carries Inventory and Loadout,
+--- both keyed by number-strings whose entries carry an Item field -- the
+--- shape the client writes at bl_source.txt:455596-455600. Cached, because
+--- getgc over a live client is not a per-tick operation.
 local function clientState()
+    if type(BUILD.StateCache) == 'table' then return BUILD.StateCache end
     local t = rawget(clientEnv, BUILD.ClientGlobal)
-    if type(t) == 'table' then return t end
+    if type(t) == 'table' and type(rawget(t, 'Inventory')) == 'table' then
+        BUILD.StateCache = t
+        BUILD.StateFrom = '_G.v in the executor environment'
+        return t
+    end
+    local fallback = type(t) == 'table' and t or nil
     t = rawget(_G, BUILD.ClientGlobal)
-    if type(t) == 'table' then return t end
-    return nil
+    if type(t) == 'table' and type(rawget(t, 'Inventory')) == 'table' then
+        BUILD.StateCache = t
+        BUILD.StateFrom = '_G.v'
+        return t
+    end
+    fallback = fallback or (type(t) == 'table' and t or nil)
+    if type(getgc) == 'function' then
+        local ok, heap = pcall(getgc, true)
+        if ok and type(heap) == 'table' then
+            for _, value in ipairs(heap) do
+                if type(value) == 'table' then
+                    local okRead, hit = pcall(function()
+                        local inv, load = rawget(value, 'Inventory'), rawget(value, 'Loadout')
+                        if type(inv) ~= 'table' or type(load) ~= 'table' then return false end
+                        local entry = rawget(inv, '1')
+                        if type(entry) ~= 'table' then return false end
+                        return rawget(entry, 'Item') ~= nil
+                    end)
+                    if okRead and hit then
+                        BUILD.StateCache = value
+                        BUILD.StateFrom = 'the heap, by shape (getgc)'
+                        return value
+                    end
+                end
+            end
+        end
+        BUILD.StateFrom = 'not found: getgc ran and no table carried the shape'
+    else
+        BUILD.StateFrom = 'not found: this executor has no getgc'
+    end
+    if fallback then
+        BUILD.StateFrom = 'the empty _G.v, which is not the module\'s own'
+    end
+    return fallback
 end
 
 -- _G.Data, the player's saved data as this client last read it.
@@ -4517,6 +4575,7 @@ do
         end
         return {
             sawAnyGain = rt.sawAnyGain and true or false,
+            stateFrom = tostring(BUILD.StateFrom),
             barren = (function()
                 local out = {}
                 for name in pairs(rt.barren) do out[#out + 1] = name end

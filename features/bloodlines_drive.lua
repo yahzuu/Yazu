@@ -21,7 +21,7 @@ local Toggles = getgenv().Toggles
 local Players = Services and Services.Players or game:GetService('Players')
 local LocalPlayer = Players.LocalPlayer
 
-local DRIVE_BUILD = 'd32'
+local DRIVE_BUILD = 'd33'
 -- Sampled immediately before the sit remote fires and read immediately after,
 -- because a reading taken at the end of the run has two farms in between it.
 local sitHadFieldBefore = nil
@@ -1082,6 +1082,7 @@ local function checkFarm(label, flag, seconds, extras)
             tostring(inv.distinct), tostring(inv.units), tostring(inv.armed), tostring(inv.haveSnapshot)))
         say('  a stack bigger than one was seen: ' .. tostring(inv.stacked))
         say('  it was read through: ' .. tostring(inv.source))
+        say('  the client state table came from: ' .. tostring(inv.stateFrom))
         say('  this reader has been seen to notice a gain: ' .. tostring(inv.sawAnyGain)
             .. ' (until it has, nothing is called barren)')
         if #(inv.barren or {}) > 0 then
