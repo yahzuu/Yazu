@@ -25,7 +25,7 @@ local LocalPlayer = Players.LocalPlayer
 local ReplicatedStorage = (Services and Services.ReplicatedStorage)
     or game:GetService('ReplicatedStorage')
 
-local DRIVE_BUILD = 'd38'
+local DRIVE_BUILD = 'd39'
 -- Sampled immediately before the sit remote fires and read immediately after,
 -- because a reading taken at the end of the run has two farms in between it.
 local sitHadFieldBefore = nil
@@ -1524,6 +1524,40 @@ end
 -- two seconds rather than nine minutes, and because what it produces is
 -- meant to be looked at, not read.
 local ICON_TRIGGER = 'Yazu/run_icon_show.txt'
+--- Open a page of the hub by name, so a card can be shown without a click.
+--- Wave runs as administrator and its window cannot be driven from here, and
+--- the hub's own panel is a Roblox canvas, which refuses a background click
+--- as well. Both ends of the only pointer I have are shut, so the hub opens
+--- its own page instead.
+local PAGE_TRIGGER = 'Yazu/run_open_page.txt'
+
+local function openPage(title)
+    -- Library is not a local of this file; the hub leaves it on the executor
+    -- environment. Reading it as a bare global would be nil here.
+    local lib = rawget(getgenv and getgenv() or _G, 'Library')
+        or rawget(_G, 'Library')
+    local window = lib and (lib._window or (lib.Window and lib.Window._window))
+    if window == nil or type(window.getPage) ~= 'function' then
+        return false, 'the window did not hand itself over'
+    end
+    local page = window:getPage(title)
+    if page == nil then
+        local names = {}
+        for _, section in ipairs(window._sections or {}) do
+            for _, each in ipairs(section.pages or {}) do
+                names[#names + 1] = tostring(each.title)
+            end
+        end
+        return false, 'no page called ' .. tostring(title) .. '. There is: '
+            .. table.concat(names, ', ')
+    end
+    local ok, err = pcall(function() window:selectPage(page) end)
+    if not ok then return false, tostring(err) end
+    if type(window.setVisible) == 'function' then
+        pcall(function() window:setVisible(true) end)
+    end
+    return true, 'opened ' .. tostring(title)
+end
 
 --- A panel in the top-left corner holding each named item's own picture, for
 --- forty seconds. The drop list lives far down a scrolling page and rin
@@ -1607,6 +1641,18 @@ task.spawn(function()
     while true do
         task.wait(3)
         if type(readfile) == 'function' then
+            local openThere, openBody = pcall(readfile, PAGE_TRIGGER)
+            if openThere and iAmTheOwner() then
+                pcall(delfile, PAGE_TRIGGER)
+                local title = (string.gsub(tostring(openBody), '^%s*(.-)%s*$', '%1'))
+                title = (string.gsub(title, '\n.*$', ''))
+                local okOpen, why = openPage(title)
+                print('[yazu] open page: ' .. tostring(okOpen) .. ' ' .. tostring(why))
+                if type(writefile) == 'function' then
+                    pcall(writefile, 'Yazu/open_page.txt',
+                        tostring(okOpen) .. ' | ' .. tostring(why))
+                end
+            end
             local there, body = pcall(readfile, ICON_TRIGGER)
             if there and iAmTheOwner() then
                 pcall(delfile, ICON_TRIGGER)
