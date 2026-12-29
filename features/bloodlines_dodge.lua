@@ -452,8 +452,105 @@ return function(State, Tabs, Services, Library)
         return modelPosition(model)
     end
 
-    local function react(animationId, entry, model, combat)
+    -- ── the game's own substitution ───────────────────────────
+    --  The hub used to hand-roll every escape. The game ships a better one.
+    --
+    --  CONFIRMED, GameManager.Settings in the 2026-12-28 client dump:
+    --      SubCost     = 5     (chakra)
+    --      SubCooldown = 8     (seconds)
+    --  CONFIRMED, the HUD loop that draws SubIndicator.Cooldown: the seconds
+    --  left are
+    --      GameManager.Settings.SubCooldown
+    --        - (workspace:GetServerTimeNow() - Settings.SubCooldown.Value)
+    --  and the indicator shows while that is above zero. Settings.SubCooldown
+    --  is therefore the server-clock stamp of the last substitution, which is
+    --  why it is compared against GetServerTimeNow and not os.clock.
+    --  CONFIRMED, Data2.Sub, whole body behind `RunService:IsServer()`: the
+    --  server moves the character 15 studs along its own right or left (30 for
+    --  a non-player), raycasts that line against every humanoid model so it
+    --  does not land inside one, spawns SubstitutionLog at the old spot, then
+    --  adds Settings.RecentDamage back onto Health and clears the ailments
+    --  whose LastingTime has nearly run out.
+    --  CONFIRMED, item table: the Ring Of Substitution line cuts the cooldown.
+    --
+    --  UNKNOWN: what calls Data2.Sub, and whether its guard is
+    --  `chakra >= SubCost`. That call site is server code the client dump does
+    --  not carry. So nothing below predicts a substitution or spends chakra on
+    --  its behalf; it only reads the cooldown the game publishes.
+    local SUB_COOLDOWN = 8
+    local SUB_COST = 5
+    local SUB_RING_REDUCTION = {
+        ['Ring Of Substitution'] = 0.5,
+        ['Ring Of Substitution +1'] = 1,
+        ['Ring Of Substitution +2'] = 1.5,
+        ['Ring Of Substitution +3'] = 2,
+    }
+
+    local function ownSettings()
+        local char = LocalPlayer.Character
+        local folder = char and char:FindFirstChild('Settings')
+        if folder and folder:IsA('Folder') then return folder end
+        return nil
+    end
+
+    local function settingNumber(folder, name)
+        local node = folder and folder:FindFirstChild(name)
+        if node and node:IsA('ValueBase') and type(node.Value) == 'number' then
+            return node.Value
+        end
+        return nil
+    end
+
+    --- Seconds until the game will substitute for us again, or nil when the
+    --- value the sum needs is not there. nil is not zero: a missing folder
+    --- must never read as "ready", or the dodge would stand still waiting for
+    --- a mechanic that is not reporting.
+    local function subRemaining()
+        local folder = ownSettings()
+        local stamp = settingNumber(folder, 'SubCooldown')
+        if stamp == nil then return nil end
+        local cut = 0
+        for _, slot in ipairs({ 'Ring1', 'Ring2' }) do
+            local node = folder:FindFirstChild(slot)
+            local worn = node and node:IsA('ValueBase') and tostring(node.Value) or nil
+            local ring = worn and SUB_RING_REDUCTION[worn] or nil
+            if ring and ring > cut then cut = ring end
+        end
+        local left = (SUB_COOLDOWN - cut) - (Workspace:GetServerTimeNow() - stamp)
+        if left < 0 then return 0 end
+        return left
+    end
+
+    local function subReady()
+        local left = subRemaining()
+        return left ~= nil and left <= 0
+    end
+
+    local function react(animationId, entry, model, combat, track)
         if busy or not Travel then return false end
+
+        -- The game substitutes for us: 15 studs, raycast so it does not land
+        -- in a wall, and the damage just taken is added back. A hand-rolled
+        -- teleport on top of that is strictly worse, so when the game's own
+        -- escape is off cooldown the small attacks are left to it. A heavy
+        -- attack still gets a dodge, because one substitution refunds one hit.
+        if Toggles.BLD_TrustSub and Toggles.BLD_TrustSub.Value and subReady() then
+            -- A row rin mapped by hand carries no damage, so the move's
+            -- own name is the way back to the game's number for it.
+            local named = entry and entry.move and ATTACKS[entry.move] or nil
+            local damage = tonumber(entry and entry.damage)
+                or tonumber(named and named.damage)
+                or 0
+            if damage < (Options.BLD_SubCovers and Options.BLD_SubCovers.Value or 30) then
+                if statusLabel then
+                    statusLabel:SetText(string.format(
+                        'Left %s to the game\'s substitution (%d chakra, ready).',
+                        tostring(entry and entry.move or animationId), SUB_COST))
+                end
+                lastFired[animationId] = os.clock()
+                return true
+            end
+        end
         local root = rootOf()
         if not root then return false end
         local bossPos = modelPosition(model)
@@ -499,8 +596,9 @@ return function(State, Tabs, Services, Library)
 
         busy = true
         lastFired[animationId] = os.clock()
+        local target = CFrame.new(Vector3.new(tx, ty, tz))
         task.spawn(function()
-            local moved = Travel('dodge', CFrame.new(Vector3.new(tx, ty, tz)))
+            local moved = Travel('dodge', target)
             if not moved then
                 busy = false
                 return
@@ -509,8 +607,43 @@ return function(State, Tabs, Services, Library)
                 statusLabel:SetText(string.format('Dodging %s with a %s.',
                     tostring(entry.move or animationId), kind))
             end
-            task.wait(Pure.holdFor(entry,
-                (Options.BLD_HoldSeconds and Options.BLD_HoldSeconds.Value) or 1.5))
+
+            -- Holding is the whole point and it was missing. A lift wrote the
+            -- position once and let go; gravity put the character back on the
+            -- ground inside the first second, which at 120 studs is well
+            -- before the hold was meant to end. The position is re-asserted
+            -- every frame for as long as the dodge lasts, which is what makes
+            -- a lift a lift and not a hop.
+            local hold = Pure.holdFor(entry,
+                (Options.BLD_HoldSeconds and Options.BLD_HoldSeconds.Value) or 1.5)
+            local until_ = os.clock() + hold
+            local keep
+            if Toggles.BLD_HoldPosition and Toggles.BLD_HoldPosition.Value then
+                keep = RunService.Heartbeat:Connect(function()
+                    local root = rootOf()
+                    if not root then return end
+                    root.CFrame = target
+                    root.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+                end)
+            end
+            while os.clock() < until_ do task.wait() end
+
+            -- Returning to the exact spot the attack was aimed at, 1.5 s after
+            -- it started, put the character back inside anything that lingers.
+            -- The track the boss is playing is the only honest end signal we
+            -- have, so the return waits for it, capped so a looping or stuck
+            -- animation cannot hold the dodge open forever.
+            if Toggles.BLD_ReturnAfter and Toggles.BLD_ReturnAfter.Value then
+                local cap = os.clock() + ((Options.BLD_ReturnCap and Options.BLD_ReturnCap.Value) or 6)
+                while os.clock() < cap do
+                    local playing = false
+                    local ok, value = pcall(function() return track and track.IsPlaying end)
+                    if ok and value == true then playing = true end
+                    if not playing then break end
+                    task.wait(0.1)
+                end
+            end
+            if keep then keep:Disconnect() end
             if Toggles.BLD_ReturnAfter and Toggles.BLD_ReturnAfter.Value then
                 Travel('dodge', returnCF)
             end
@@ -555,7 +688,7 @@ return function(State, Tabs, Services, Library)
             lastFired[id], os.clock(),
             (Options.BLD_Cooldown and Options.BLD_Cooldown.Value) or 1)
         if verdict ~= 'fire' then return end
-        react(id, entry, model, combat)
+        react(id, entry, model, combat, track)
     end
 
     local function watch(model)
@@ -606,6 +739,23 @@ return function(State, Tabs, Services, Library)
     Grp:AddToggle('BLD_ReturnAfter', {
         Text = 'Go back after the dodge',
         Default = true,
+        Tooltip = 'Waits for the attack animation to stop first, so the return does not walk back into it',
+    })
+    Grp:AddToggle('BLD_HoldPosition', {
+        Text = 'Hold The Dodge', Default = true,
+        Tooltip = 'Re-asserts the spot every frame. Without this a lift is a hop: gravity returns you inside a second.',
+    })
+    Grp:AddToggle('BLD_TrustSub', {
+        Text = 'Let Substitution Handle The Small Ones', Default = true,
+        Tooltip = 'The game moves you 15 studs and refunds the damage for 5 chakra. Light attacks are left to it.',
+    })
+    Grp:AddSlider('BLD_SubCovers', {
+        Text = 'Substitution Covers Up To (damage)', Default = 30, Min = 0, Max = 200, Rounding = 0,
+        Tooltip = 'One substitution refunds one hit, so anything heavier than this still gets a dodge of its own.',
+    })
+    Grp:AddSlider('BLD_ReturnCap', {
+        Text = 'Animation Wait Cap (s)', Default = 6, Min = 1, Max = 30, Rounding = 0,
+        Tooltip = 'A looping or stuck animation cannot hold the dodge open past this',
     })
     Grp:AddSlider('BLD_Range', {
         Text = 'Watch Bosses Within (studs)', Default = 400, Min = 50, Max = 2000, Rounding = 0,
@@ -711,6 +861,12 @@ return function(State, Tabs, Services, Library)
                     move = name,
                     boss = nil,
                     seeded = true,
+                    -- Carried across so a reader does not have to go back to
+                    -- ATTACKS to know what this move hits for. Without it the
+                    -- substitution check below reads every attack as zero
+                    -- damage and defers the whole fight to the game.
+                    damage = entry and entry.damage or nil,
+                    blockable = entry and entry.blockable or nil,
                 }
                 added = added + 1
             end
@@ -739,5 +895,22 @@ return function(State, Tabs, Services, Library)
         lastScan = now
         local model = currentBoss()
         if model then watch(model) end
+
+        -- The substitution the dodge now leans on is invisible unless it is
+        -- shown, and an unreadable Settings folder has to read differently
+        -- from a ready one or the reason a dodge fired would be guesswork.
+        if not busy then
+            local left = subRemaining()
+            local sub
+            if left == nil then
+                sub = 'substitution not reported'
+            elseif left <= 0 then
+                sub = 'substitution ready'
+            else
+                sub = string.format('substitution in %.1fs', left)
+            end
+            statusLabel:SetText(string.format('%d mapping(s), %d learned, %s.',
+                countMapped(), countLearned(), sub))
+        end
     end)
 end
