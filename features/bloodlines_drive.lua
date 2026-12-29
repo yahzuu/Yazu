@@ -21,7 +21,7 @@ local Toggles = getgenv().Toggles
 local Players = Services and Services.Players or game:GetService('Players')
 local LocalPlayer = Players.LocalPlayer
 
-local DRIVE_BUILD = 'd3'
+local DRIVE_BUILD = 'd4'
 local TRIGGER = 'Yazu/run_feature_check.txt'
 local REPORT = 'Yazu/feature_check.txt'
 local SETTLE = 60
@@ -275,6 +275,34 @@ end
 --- click teleporting the character, and the retreat stops a farm moving
 --- while it is parked. Both are exactly what a check has to get past to
 --- find out whether the thing underneath them works.
+local GATES = 'Yazu/feature_check_gates.txt'
+local pendingRestore = nil
+local runSerial = 0
+
+--- Write the gates down before touching them. A thread that Roblox kills,
+--- or a second hub unloading this one, takes closeGates with it and leaves
+--- the toggles where the check put them. That happened once and rin found
+--- his farm running in the morning. The file outlives every thread, so the
+--- next load can put them back even when nothing in this session can.
+local function recordGates(restore)
+    if type(writefile) ~= 'function' then return end
+    local parts = {}
+    for key, value in pairs(restore) do
+        parts[#parts + 1] = key .. '=' .. tostring(value)
+    end
+    table.sort(parts)
+    pcall(writefile, GATES, table.concat(parts, '\n'))
+end
+
+local function forgetGates()
+    if type(delfile) == 'function' then pcall(delfile, GATES) end
+end
+
+--- Clear the two gates that refuse a check before it starts, and say so.
+--- Neither is a safety boundary: the risky-features gate stops a stray
+--- click teleporting the character, and the retreat stops a farm moving
+--- while it is parked. Both are exactly what a check has to get past to
+--- find out whether the thing underneath them works.
 local function openGates()
     local restore = {}
     local risky = Toggles.BL_UnlockRisky
@@ -292,18 +320,87 @@ local function openGates()
             .. ', set to false for this run (it refuses every other mover'
             .. ' while active, which is what parks the character)')
     end
+    pendingRestore = restore
+    recordGates(restore)
     return restore
 end
 
+--- Every toggle the check is allowed to turn on. closeGates puts all of
+--- them back down, not only the two gates, because a run that dies between
+--- turning a farm on and turning it off leaves the farm on.
+local CHECK_TOGGLES = {
+    'BL_AutoFarm', 'BL_AutoAttack',
+    'BL_AutoHarvest', 'BL_AutoLoot', 'BL_AutoFruits',
+}
+
 local function closeGates(restore)
+    restore = restore or pendingRestore
+    if type(restore) ~= 'table' then restore = {} end
     if restore.risky ~= nil and Toggles.BL_UnlockRisky then
         Toggles.BL_UnlockRisky:SetValue(restore.risky)
     end
     if restore.retreat ~= nil and Toggles.BL_AutoSafety then
         Toggles.BL_AutoSafety:SetValue(restore.retreat)
     end
+    local left = {}
+    for _, name in ipairs(CHECK_TOGGLES) do
+        local toggle = Toggles[name]
+        if toggle and toggle.Value then
+            toggle:SetValue(false)
+            left[#left + 1] = name
+        end
+    end
+    if #left > 0 then
+        say('these were still on at the end and went back down: '
+            .. table.concat(left, ', '))
+    end
+    pendingRestore = nil
+    forgetGates()
+    -- The file on disk is what the next session loads, so a restore that
+    -- only lives in memory is a restore rin never gets.
+    pcall(function()
+        local Library = rawget(getgenv(), 'Library')
+        if Library and Library.config then Library.config:save(nil, true) end
+    end)
     say('')
     say('gates put back where they were')
+end
+
+--- A run that never reaches closeGates still has to end. This watches the
+--- serial number: if the run that opened the gates is still the current one
+--- when the deadline passes, nothing closed them and this does.
+local function watchdog(serial, deadline)
+    task.spawn(function()
+        local waited = 0
+        while waited < deadline do
+            task.wait(5)
+            waited = waited + 5
+            if runSerial ~= serial or pendingRestore == nil then return end
+        end
+        if runSerial == serial and pendingRestore ~= nil then
+            say('')
+            say('the run went quiet for ' .. deadline
+                .. 's without finishing, putting the gates back')
+            closeGates(pendingRestore)
+        end
+    end)
+end
+
+--- Called once at load. If a previous run died with the gates open, the
+--- file is still there and says what they were.
+local function recoverGates()
+    if type(isfile) ~= 'function' or type(readfile) ~= 'function' then return end
+    local ok, there = pcall(isfile, GATES)
+    if not ok or not there then return end
+    local read, body = pcall(readfile, GATES)
+    local restore = {}
+    if read and type(body) == 'string' then
+        for key, value in string.gmatch(body, '(%w+)=(%w+)') do
+            restore[key] = (value == 'true')
+        end
+    end
+    say('a previous check left the gates open, putting them back')
+    closeGates(restore)
 end
 
 local function runChecks()
@@ -327,7 +424,9 @@ local function runChecks()
     say('Bloodlines keys on it: ' .. #keys)
     say('  ' .. (#keys > 0 and table.concat(keys, ', ') or 'none'))
 
+    runSerial = runSerial + 1
     local restore = openGates()
+    watchdog(runSerial, 600)
     checkChakraSit('Durana Village')
     checkItemTeleport()
     checkFarm('Boss Farm', 'BL_AutoFarm', 120, { 'BL_AutoAttack' })
@@ -345,6 +444,8 @@ State.BloodlinesFeatureCheck = runChecks
 -- press a button on a Roblox canvas. The settle wait is there because a
 -- second hub starts in the same session and unloads the first one about
 -- half a minute in, taking its threads with it.
+pcall(recoverGates)
+
 task.spawn(function()
     local born = os.clock()
     while true do
@@ -361,6 +462,7 @@ task.spawn(function()
                 local ok, err = pcall(runChecks)
                 if not ok then
                     say('the check run itself threw: ' .. tostring(err))
+                    pcall(closeGates, pendingRestore)
                 end
             end
         end
