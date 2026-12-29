@@ -373,7 +373,13 @@ return function(State, Tabs, Services, Library)
 
     Grp:AddToggle('BLP_Auto', {
         Text = 'Press Play on join',
-        Default = false,
+        -- On. rin: "the autoplay works, why can't you just make it on by
+        -- default." It is the whole point of the lobby page: land in the
+        -- lobby, play the slot the server already has you on, and carry on.
+        -- It never creates a character and an empty slot is refused before
+        -- anything is fired, so the worst case is that it gives up and says
+        -- so.
+        Default = true,
         Tooltip = 'In the lobby only. Plays the slot the server already has you on and never creates a character.',
         Callback = function(on)
             if on then
