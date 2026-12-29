@@ -120,14 +120,14 @@ return function(Theme, Util, Primitives, Glyph)
             self.frame.Visible = false
         end
 
-        self._maid:give(self._chipHit.Activated:Connect(function()
+        self._maid:give(self._chipHit.MouseButton1Down:Connect(function()
             if self._disabled then
                 return
             end
             self:listen()
         end))
 
-        self._maid:give(self._modeHit.Activated:Connect(function()
+        self._maid:give(self._modeHit.MouseButton1Down:Connect(function()
             if self._disabled then
                 return
             end

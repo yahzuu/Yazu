@@ -146,7 +146,7 @@ return function(Theme, Util, Primitives, Glyph)
                 ZIndex = 13,
                 Parent = self.frame,
             })
-            self._maid:give(gearHit.Activated:Connect(function()
+            self._maid:give(gearHit.MouseButton1Down:Connect(function()
                 Util.safeCall(options.gear, self)
             end))
             self._maid:give(Util.hover(gearHit, function()
@@ -162,7 +162,7 @@ return function(Theme, Util, Primitives, Glyph)
             self._hit.Size = UDim2.new(1, -24, 1, 0)
         end
 
-        self._maid:give(self._hit.Activated:Connect(function()
+        self._maid:give(self._hit.MouseButton1Down:Connect(function()
             self:setValue(not self._value, true)
         end))
 

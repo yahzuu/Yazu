@@ -25,6 +25,16 @@ print('ui: library load')
 
 local Library = UI_LOAD('ui/init.lua')(UI_LOAD)
 check('library table returned', type(Library) == 'table')
+-- rin called the two circles behind the window blobs. They are off under
+-- tactical, which is the default look, and still on under aurora.
+check('tactical draws no backdrop lights', Library.Theme.lights == false,
+    tostring(Library.Theme.lights))
+check('aurora still draws them', (function()
+    Library.Theme.setPreset('aurora')
+    local on = Library.Theme.lights
+    Library.Theme.setPreset('tactical')
+    return on == true
+end)(), tostring(Library.Theme.lights))
 check('version present', type(Library.version) == 'string', Library.version)
 check('widgets exposed', type(Library.Widgets) == 'table' and Library.Widgets.Toggle ~= nil)
 
@@ -103,7 +113,7 @@ tryCall('tile click', function()
     end
     walk(tile.frame)
     assert(#hits > 0, 'tile has no hit button')
-    hits[1].Activated:fire()
+    hits[1].MouseButton1Down:fire()
 end)
 check('tile is on after click', tile.getValue() == true)
 check('tile callback saw fromUser', tileFired and tileFired[1] == true and tileFired[2] == true)
@@ -125,7 +135,7 @@ tryCall('addToggle runs', function()
     })
 end)
 check('toggle default false', toggle and toggle:getValue() == false)
-tryCall('toggle click', function() toggle._hit.Activated:fire() end)
+tryCall('toggle click', function() toggle._hit.MouseButton1Down:fire() end)
 check('toggle flipped', toggle:getValue() == true)
 check('toggle callback fromUser true', toggleSeen and toggleSeen[2] == true)
 tryCall('toggle setValue', function() toggle:setValue(false, false) end)
@@ -173,7 +183,7 @@ check('dropdown default applied', dropdown and dropdown:getValue() == 'Kunai', d
 tryCall('dropdown setValue', function() dropdown:setValue('Katana', true) end)
 check('dropdown holds value', dropdown:getValue() == 'Katana')
 
-tryCall('dropdown open', function() dropdown._hit.Activated:fire() end)
+tryCall('dropdown open', function() dropdown._hit.MouseButton1Down:fire() end)
 check('popup drawn into the overlay', dropdown._popup ~= nil
     and dropdown._popup.Parent == Window._overlay,
     dropdown._popup and dropdown._popup.Parent and dropdown._popup.Parent._props.Name)
@@ -203,7 +213,7 @@ local pressed = 0
 tryCall('addButton runs', function()
     button = card:addButton({ text = 'Rejoin', callback = function() pressed = pressed + 1 end })
 end)
-tryCall('button press', function() button._hit.Activated:fire() end)
+tryCall('button press', function() button._hit.MouseButton1Down:fire() end)
 check('button fired once', pressed == 1, pressed)
 
 local wiped = 0
@@ -216,9 +226,9 @@ tryCall('confirm button runs', function()
         callback = function() wiped = wiped + 1 end,
     })
 end)
-tryCall('confirm first press', function() danger._hit.Activated:fire() end)
+tryCall('confirm first press', function() danger._hit.MouseButton1Down:fire() end)
 check('first press does not fire', wiped == 0, wiped)
-tryCall('confirm second press', function() danger._hit.Activated:fire() end)
+tryCall('confirm second press', function() danger._hit.MouseButton1Down:fire() end)
 check('second press fires', wiped == 1, wiped)
 
 tryCall('addLabel runs', function() card:addLabel('Block hold measured at 0.440 s') end)
@@ -356,12 +366,22 @@ do
 
     -- the close button hides the menu
     win:setVisible(true)
-    win._closeButton.Activated:fire()
+    win._closeButton.MouseButton1Down:fire()
     check('the close button hides the menu', win:isVisible() == false)
 
     -- the watermark brings it back
-    win._watermark.panel.Activated:fire()
+    win._watermark.panel.MouseButton1Down:fire()
     check('clicking the watermark brings it back', win:isVisible() == true)
+
+    -- rin asked for it in the top middle, not the top left corner
+    check('the watermark is centred on X',
+        win._watermark.panel.AnchorPoint.X == 0.5
+        and win._watermark.panel.Position.X.Scale == 0.5
+        and win._watermark.panel.Position.X.Offset == 0,
+        tostring(win._watermark.panel.Position))
+    check('and sits at the top',
+        win._watermark.panel.AnchorPoint.Y == 0
+        and win._watermark.panel.Position.Y.Scale == 0)
 
     -- the hotkey works, and is not eaten by a focused text box
     win:setHotkey(Enum.KeyCode.End)
@@ -671,7 +691,7 @@ do
     win.frame.AbsoluteSize = Vector2.new(880, 580)
     check('it starts open', win:isMinimised() == false)
     check('there is a minimise button', win._minButton ~= nil)
-    win._minButton.Activated:fire()
+    win._minButton.MouseButton1Down:fire()
     check('clicking it rolls the window up', win:isMinimised() == true)
     check('the rail goes', win._rail.Visible == false)
     check('the content goes', win._content.Visible == false)
@@ -682,7 +702,7 @@ do
         win.frame.Size.X.Offset == 880, win.frame.Size.X.Offset)
     check('the chrome spans the whole bar', win._chrome.Position.X.Offset == 0)
 
-    win._minButton.Activated:fire()
+    win._minButton.MouseButton1Down:fire()
     check('clicking again rolls it back down', win:isMinimised() == false)
     check('the rail comes back', win._rail.Visible == true)
     check('the content comes back', win._content.Visible == true)
@@ -796,7 +816,7 @@ do
     check('the Notify module is reachable', type(Library.NotifyModule) == 'table')
     check('and Library:Notify is still the method', type(Library.Notify) == 'function')
     local metrics = Library.NotifyModule.metrics
-    check('a toast opens 178 wide', metrics.width == 178, metrics.width)
+    check('a toast opens 150 wide', metrics.width == 150, metrics.width)
     check('5px between stacked toasts', metrics.gap == 5, metrics.gap)
     check('12px from the screen edge', metrics.margin == 12, metrics.margin)
     check('at most two live at once', metrics.maxLive == 2, metrics.maxLive)
@@ -812,9 +832,9 @@ do
     check('clampWidth caps above the maximum', N.clampWidth(9000) == 300, N.clampWidth(9000))
     check('clampWidth rounds a fraction', N.clampWidth(199.6) == 200, N.clampWidth(199.6))
     check('clampWidth reads a numeric string', N.clampWidth('164') == 164, N.clampWidth('164'))
-    check('clampWidth falls back on nonsense', N.clampWidth('wide') == 178, N.clampWidth('wide'))
-    check('clampWidth falls back on nil', N.clampWidth(nil) == 178, N.clampWidth(nil))
-    check('clampWidth falls back on nan', N.clampWidth(0 / 0) == 178, N.clampWidth(0 / 0))
+    check('clampWidth falls back on nonsense', N.clampWidth('wide') == 150, N.clampWidth('wide'))
+    check('clampWidth falls back on nil', N.clampWidth(nil) == 150, N.clampWidth(nil))
+    check('clampWidth falls back on nan', N.clampWidth(0 / 0) == 150, N.clampWidth(0 / 0))
     check('clampMax holds a sane value', N.clampMax(4) == 4, N.clampMax(4))
     check('clampMax floors at one', N.clampMax(0) == 1, N.clampMax(0))
     check('clampMax floors a negative at one', N.clampMax(-5) == 1, N.clampMax(-5))
@@ -853,7 +873,7 @@ do
 
     local first = win.notifications:post({ title = 'One', body = 'A line of body text.' })
     check('the toast holder takes the default width',
-        first ~= nil and win.notifications._holder.Size.X.Offset == 178,
+        first ~= nil and win.notifications._holder.Size.X.Offset == 150,
         win.notifications._holder.Size.X.Offset)
 
     -- six in a row, two survive, and the two that survive are the newest

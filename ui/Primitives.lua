@@ -159,7 +159,9 @@ return function(Theme, Util)
     -- ── invisible button over a row ───────────────────────────
     --- A transparent TextButton filling its parent, for whole-row clicks.
     -- Keeping the hit target as a real TextButton means keyboard focus and
-    -- Activated both work, which a Frame with an InputBegan handler does not.
+    -- MouseButton1Down both work, which a Frame with an InputBegan handler
+    -- does not. Every caller listens on MouseButton1Down rather than
+    -- Activated, so a control reacts on the press instead of on the release.
     function Primitives.hit(parent, zIndex)
         return Util.new('TextButton', {
             Size = UDim2.fromScale(1, 1),
@@ -210,6 +212,9 @@ return function(Theme, Util)
     --- The two radial lights behind the window. Roblox has no radial
     --- gradient, so each light is a circle with a transparency gradient
     --- fading to nothing at its edge.
+    -- Theme.lights is false under the tactical preset: rin called the two
+    -- circles blobs and asked for them gone. The holder is still built so
+    -- repaint() and the maid have something to hold, it just stays empty.
     function Primitives.lights(parent)
         local holder = Util.new('Frame', {
             Size = UDim2.fromScale(1, 1),
@@ -247,6 +252,13 @@ return function(Theme, Util)
                 Parent = circle,
             })
             return circle
+        end
+
+        if Theme.lights == false then
+            return {
+                frame = holder,
+                repaint = function() end,
+            }
         end
 
         local top = light(UDim2.fromScale(0.86, 0.78), UDim2.fromScale(0.84, -0.04),

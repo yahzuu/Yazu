@@ -377,11 +377,11 @@ UIGrp:AddDropdown('YazuLook', { Text = 'Look', Values = { 'Tactical', 'Aurora' }
 
 -- Toast size lives next to menu size because they are the same complaint.
 -- The default is 178 wide with two on screen, down from 232 and three.
-UIGrp:AddSlider('YazuToastWidth', { Text = 'Notification width', Default = 178, Min = 120, Max = 300,
+UIGrp:AddSlider('YazuToastWidth', { Text = 'Notification Width', Default = 150, Min = 120, Max = 300,
     Rounding = 0, Suffix = 'px',
     Tooltip = 'How wide a toast is. Drag it and post one with the button below to see the size change.',
     Callback = function(value) pcall(function() Library:SetNotifyWidth(value) end) end })
-UIGrp:AddSlider('YazuToastStack', { Text = 'Notifications on screen', Default = 2, Min = 1, Max = 6,
+UIGrp:AddSlider('YazuToastStack', { Text = 'Notifications On Screen', Default = 2, Min = 1, Max = 6,
     Rounding = 0,
     Tooltip = 'How many stack up before the oldest is dropped. Lower this if a drop feed walks up your screen.',
     Callback = function(value) pcall(function() Library:SetNotifyStack(value) end) end })

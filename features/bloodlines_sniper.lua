@@ -564,7 +564,9 @@ HuntGrp:AddToggle('BLS_SweepArenas', { Text = 'Walk the arenas before giving up'
 local HuntStatus = HuntGrp:AddLabel('idle', true)
 local PoolStatus = HuntGrp:AddLabel('', true)
 
-local ListGrp = SniperBox:AddTab('Found')
+-- Left over from the tabbox this page used to be. SniperBox stopped existing
+-- when the tabboxes went and this line errored the whole sniper file on load.
+local ListGrp = (Tabs.blBeasts or Tab):AddRightGroupbox('Found')
 ListGrp:AddLabel('What the scan has found', true)
 local ListBody = ListGrp:AddLabel('nothing found yet', true)
 ListGrp:AddDropdown('BLS_FoundPick', { Text = 'Join one of these', Default = 1, Values = { 'nothing found yet' } })

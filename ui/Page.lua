@@ -331,7 +331,7 @@ return function(Theme, Util, Primitives, Glyph, Card)
             pill.BackgroundColor3 = Theme.color.sunken
         end
 
-        maid:give(hit.Activated:Connect(function()
+        maid:give(hit.MouseButton1Down:Connect(function()
             state = not state
             paint(false)
             Util.safeCall(options.callback, state, true)

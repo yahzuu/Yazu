@@ -126,7 +126,7 @@ return function(Theme, Util, Primitives, Glyph)
 
         self._hit = Primitives.hit(self._surface.frame)
 
-        self._maid:give(self._hit.Activated:Connect(function()
+        self._maid:give(self._hit.MouseButton1Down:Connect(function()
             if self._disabled then
                 return
             end
@@ -269,7 +269,7 @@ return function(Theme, Util, Primitives, Glyph)
             end
 
             local hit = Primitives.hit(row, 304)
-            self._popMaid:give(hit.Activated:Connect(function()
+            self._popMaid:give(hit.MouseButton1Down:Connect(function()
                 self:_choose(value)
             end))
             self._popMaid:give(Util.hover(hit, function()

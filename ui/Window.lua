@@ -371,7 +371,7 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify, Icons)
                 Util.tween(button, Theme.motion.fast, { BackgroundTransparency = 1 })
                 icon.repaint(Theme.color.textDim)
             end)
-            button.Activated:Connect(onClick)
+            button.MouseButton1Down:Connect(onClick)
             return button, icon
         end
 
@@ -452,9 +452,14 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify, Icons)
             scaler(gui)
             self:_buildKeybindList(gui)
 
+            -- Top middle, not the top left corner. rin asked for it there and
+            -- it is also where it stops covering a game HUD that lives in the
+            -- corner. AnchorPoint carries the centring so the panel stays
+            -- centred when its width changes.
             local panel = Util.new('TextButton', {
                 Size = UDim2.fromOffset(238, 30),
-                Position = UDim2.fromOffset(18, 18),
+                AnchorPoint = Vector2.new(0.5, 0),
+                Position = UDim2.new(0.5, 0, 0, 12),
                 BackgroundColor3 = Theme.color.panelDeep,
                 BackgroundTransparency = 0.08,
                 BorderSizePixel = 0,
@@ -488,7 +493,10 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify, Icons)
             })
 
             Util.draggable(panel, panel)
-            panel.Activated:Connect(function()
+            -- MouseButton1Down, not Activated. Activated only fires once the
+            -- button is released over the button, which rin read as the click
+            -- landing on the release instead of on the press.
+            panel.MouseButton1Down:Connect(function()
                 self:toggle()
             end)
 
@@ -732,7 +740,7 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify, Icons)
 
         if section.collapsible then
             local hit = Primitives.hit(header, 6)
-            self._maid:give(hit.Activated:Connect(function()
+            self._maid:give(hit.MouseButton1Down:Connect(function()
                 section:setCollapsed(not section.collapsed)
             end))
             self._maid:give(Util.hover(hit, function()
@@ -925,7 +933,7 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify, Icons)
             rowBorder.Transparency = active and 0 or 1
         end
 
-        self._maid:give(hit.Activated:Connect(function()
+        self._maid:give(hit.MouseButton1Down:Connect(function()
             self:selectPage(page)
         end))
 
