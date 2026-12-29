@@ -38,7 +38,13 @@ D.RewardRooms = {
     ['Isobu']                  = Vector3.new(-3574.0, -389.5, -767.1),
     ['LavaSnake']              = Vector3.new(2396.2, -549.9, -13982.2),
     ['Lavarossa']              = Vector3.new(-500.2, -315.0, -193.0),
-    ['Manda']                  = Vector3.new(1527.2, -536.9, 727.3),
+    -- Measured in rin's own client, not handed over with the rest of this
+    -- table. The value here was 1527.2, -536.9, 727.3, which is 37.62 studs
+    -- out: close enough to be the same spawn, far enough to land beside the
+    -- boss rather than on it.
+    -- [world_1798534348.rbxlx | place 10266164381 | 2026-12-29 | PrimaryPart
+    --  referent 22343 HumanoidRootPart, Model with a Humanoid, MaxHealth 1000]
+    ['Manda']                  = Vector3.new(1564.8162, -533.5002, 720.9486),
     ['Matatabi']               = Vector3.new(302.9, -148.5, -2724.0),
     ['Samurai']                = Vector3.new(4609.6, 11.7, -10094.3),
     ['Shukaku']                = Vector3.new(1945.7, -126.4, -1212.7),
