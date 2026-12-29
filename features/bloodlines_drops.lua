@@ -583,6 +583,30 @@ return function(State, Tabs, Services, Library)
         Library:Notify('Stopped.', 4)
     end })
 
+    --- Draw a row for each named item, with its own picture, and leave it on
+    --- screen. rin asked to see the fruit icons rendering rather than read
+    --- that they are wired: five runs have found no drops in the world, so
+    --- the list has never had anything to draw. The rows are inert -- no
+    --- position, no click -- and the next scan replaces them.
+    State.BloodlinesIconShow = function(names)
+        if type(names) ~= 'table' then return false, 'no names given' end
+        local rows, drawn, missing = {}, 0, {}
+        for _, name in ipairs(names) do
+            local url = iconFor(name)
+            if url then drawn = drawn + 1 else missing[#missing + 1] = name end
+            rows[#rows + 1] = {
+                icon = url,
+                text = name,
+                detail = url and 'icon ok' or 'no picture',
+            }
+        end
+        dropList:SetRows(rows)
+        local line = drawn .. ' of ' .. #names .. ' drew the game\'s own picture'
+            .. (#missing > 0 and ('. No picture: ' .. table.concat(missing, ', ')) or '')
+        dropLabel:SetText(line)
+        return true, line
+    end
+
     State.BloodlinesDropPass = pass
 
     local connections = {}

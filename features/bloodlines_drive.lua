@@ -21,7 +21,7 @@ local Toggles = getgenv().Toggles
 local Players = Services and Services.Players or game:GetService('Players')
 local LocalPlayer = Players.LocalPlayer
 
-local DRIVE_BUILD = 'd35'
+local DRIVE_BUILD = 'd36'
 -- Sampled immediately before the sit remote fires and read immediately after,
 -- because a reading taken at the end of the run has two farms in between it.
 local sitHadFieldBefore = nil
@@ -1441,6 +1441,47 @@ local function iAmTheOwner()
     if not ok or type(held) ~= 'string' or held == '' then return true end
     return held == RUN_ID
 end
+
+-- Draws the drop list with a row and a picture for each named item and
+-- leaves it on screen. Separate from the feature check because it answers in
+-- two seconds rather than nine minutes, and because what it produces is
+-- meant to be looked at, not read.
+local ICON_TRIGGER = 'Yazu/run_icon_show.txt'
+
+task.spawn(function()
+    while true do
+        task.wait(3)
+        if type(readfile) == 'function' then
+            local there, body = pcall(readfile, ICON_TRIGGER)
+            if there and iAmTheOwner() then
+                pcall(delfile, ICON_TRIGGER)
+                local names = {}
+                for piece in string.gmatch(tostring(body), '[^,\n]+') do
+                    local trimmed = (string.gsub(piece, '^%s*(.-)%s*$', '%1'))
+                    if trimmed ~= '' and not string.match(trimmed, '^%d+$') then
+                        names[#names + 1] = trimmed
+                    end
+                end
+                if #names == 0 then
+                    names = { 'Life Up Fruit', 'Chakra Fruit',
+                        'Fruit Of Forgetfulness', 'Candy Cane', 'Aqua Gem' }
+                end
+                local showFn = State.BloodlinesIconShow
+                if type(showFn) == 'function' then
+                    local okShow, line = pcall(showFn, names)
+                    print('[yazu] icon show: ' .. tostring(okShow) .. ' ' .. tostring(line))
+                    if type(writefile) == 'function' then
+                        pcall(writefile, 'Yazu/icon_show.txt',
+                            tostring(okShow) .. ' | ' .. tostring(line))
+                    end
+                elseif type(writefile) == 'function' then
+                    pcall(writefile, 'Yazu/icon_show.txt',
+                        'the drop list is not published on this build')
+                end
+            end
+        end
+    end
+end)
 
 task.spawn(function()
     local born = os.clock()
