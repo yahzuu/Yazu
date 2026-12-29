@@ -498,3 +498,18 @@ do
         'the sensei is the default now, got ' .. tostring(Options.BL_SafeMode.Value))
     assert(Options.BL_SenseiBusy ~= nil, 'the busy range has no slider')
 end
+
+-- The Durana sensei's name is the one guess left in that feature, so a
+-- run reads rin's own world for it rather than this bench deciding.
+do
+    assert(type(State.BloodlinesSenseiCensus) == 'function',
+        'the sensei census is not exported')
+    local census = State.BloodlinesSenseiCensus()
+    assert(type(census) == 'table', 'the census returns a list')
+    for _, entry in ipairs(census) do
+        assert(type(entry.name) == 'string', 'every entry carries its name')
+        assert(string.find(string.lower(entry.name), 'sensei', 1, true) ~= nil,
+            'and only matches senseis, got ' .. entry.name)
+    end
+    print('  the sensei census returned ' .. #census .. ' models')
+end
