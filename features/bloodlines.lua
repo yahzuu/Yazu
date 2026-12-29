@@ -2049,14 +2049,16 @@ local clientEnv = (type(getgenv) == 'function' and getgenv()) or _G
 local function clientState()
     if type(BUILD.StateCache) == 'table' then return BUILD.StateCache end
     local t = rawget(clientEnv, BUILD.ClientGlobal)
-    if type(t) == 'table' and type(rawget(t, 'Inventory')) == 'table' then
+    if type(t) == 'table' and type(rawget(t, 'Inventory')) == 'table'
+        and type(rawget(t, 'InventorySlotCount')) == 'number' then
         BUILD.StateCache = t
         BUILD.StateFrom = '_G.v in the executor environment'
         return t
     end
     local fallback = type(t) == 'table' and t or nil
     t = rawget(_G, BUILD.ClientGlobal)
-    if type(t) == 'table' and type(rawget(t, 'Inventory')) == 'table' then
+    if type(t) == 'table' and type(rawget(t, 'Inventory')) == 'table'
+        and type(rawget(t, 'InventorySlotCount')) == 'number' then
         BUILD.StateCache = t
         BUILD.StateFrom = '_G.v'
         return t
@@ -2072,7 +2074,22 @@ local function clientState()
                         if type(inv) ~= 'table' or type(load) ~= 'table' then return false end
                         local entry = rawget(inv, '1')
                         if type(entry) ~= 'table' then return false end
-                        return rawget(entry, 'Item') ~= nil
+                        if rawget(entry, 'Item') == nil then return false end
+                        -- Inventory and Loadout alone are not enough. The
+                        -- server's data payload carries both (bl_source.txt
+                        -- :442458 does v.Inventory = Value.Inventory), and
+                        -- d34 picked one up: the deposit went through, the
+                        -- server confirmed it, and the count did not move,
+                        -- because a payload is written once and never again.
+                        --
+                        -- UpdateItems at 446934 then REPLACES v.Inventory
+                        -- with a fresh table, so the live reader has to hold
+                        -- the outer table and read the field each time.
+                        -- InventorySlotCount and SelectedSlot are fields the
+                        -- state table carries at 441111-441112 and a payload
+                        -- does not.
+                        return type(rawget(value, 'InventorySlotCount')) == 'number'
+                            or rawget(value, 'SelectedSlot') ~= nil
                     end)
                     if okRead and hit then
                         BUILD.StateCache = value
