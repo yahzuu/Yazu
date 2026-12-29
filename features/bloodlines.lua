@@ -2551,6 +2551,11 @@ do
     -- ================================================================
 
     local CONTINUE_TEXT = 'continue'
+    -- Bumped by hand whenever this section changes. raw.githubusercontent
+    -- caches for minutes, so without a stamp there is no way to tell from a
+    -- screenshot whether the client fetched the build that was just merged
+    -- or the one before it.
+    local LOADIN_BUILD = 'b4'
     local continueState = { fired = false, path = nil, looked = 0, taps = 0, seen = 0 }
 
     --- Trim, strip rich-text tags, lower. Pure.
@@ -2682,7 +2687,15 @@ do
             if ok and type(list) == 'table' and #list > 0 then
                 local fired = false
                 for _, connection in ipairs(list) do
-                    if pcall(function() connection:Fire() end) then fired = true end
+                    -- Fire first, then the connection's own function.
+                    -- Executors disagree about which of the two a
+                    -- connection object carries.
+                    if pcall(function() connection:Fire() end) then
+                        fired = true
+                    elseif type(connection.Function) == 'function'
+                        and pcall(connection.Function) then
+                        fired = true
+                    end
                 end
                 if fired then return true, signalName end
             end
@@ -2758,7 +2771,7 @@ do
     --- way a run reports back.
     local function writeButtonReport(note)
         if type(writefile) ~= 'function' then return false end
-        local lines = { '[yazu] ' .. tostring(note) }
+        local lines = { '[yazu] load-in ' .. LOADIN_BUILD .. ': ' .. tostring(note) }
         local gui = LocalPlayer:FindFirstChildOfClass('PlayerGui')
         if gui then
             local ok, kids = pcall(function() return gui:GetChildren() end)
@@ -2879,14 +2892,18 @@ do
                     if Toggles.BL_PressAnything and Toggles.BL_PressAnything.Value and tapShowing() then
                         pressAnything()
                     elseif Toggles.BL_AutoContinue and Toggles.BL_AutoContinue.Value then
-                        pressContinue()
-                        -- One report, written once Continue has had a
-                        -- fair number of tries, because the console is
-                        -- not reachable on an elevated executor.
-                        if not continueState.fired and not reported
-                            and continueState.looked >= 3 then
+                        local pressed, why = pressContinue()
+                        -- One report every run, pressed or not, because
+                        -- the console is not reachable on an elevated
+                        -- executor and a run that worked is worth as much
+                        -- evidence as one that did not.
+                        if not reported and continueState.looked >= 3 then
                             reported = true
-                            writeButtonReport('Continue not found after ' .. continueState.looked .. ' passes')
+                            local note = pressed
+                                and ('pressed on pass ' .. continueState.looked)
+                                or ('not pressed after ' .. continueState.looked
+                                    .. ' passes: ' .. tostring(why))
+                            pcall(writeButtonReport, note)
                         end
                     end
                 end
@@ -2901,12 +2918,13 @@ do
             if continueState.fired then
                 text = 'Pressed Continue at ' .. tostring(continueState.path)
             elseif continueState.looked == 0 and continueState.taps == 0 then
-                text = 'Idle.'
+                text = LOADIN_BUILD .. ' idle.'
             elseif tapShowing() then
                 text = 'Tap screen is up. ' .. continueState.taps .. ' clicks sent.'
             else
-                text = continueState.looked .. ' passes, ' .. continueState.seen
-                    .. ' buttons on screen, ' .. continueState.taps .. ' clicks sent.'
+                text = LOADIN_BUILD .. ': ' .. continueState.looked .. ' passes, '
+                    .. continueState.seen .. ' buttons on screen, '
+                    .. continueState.taps .. ' clicks sent.'
             end
             pcall(function() ContinueStatus:SetText(text) end)
         end
