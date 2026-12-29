@@ -9302,6 +9302,103 @@ ServerGrp:AddButton({ Text = 'Show Smallest Servers', Func = function()
 end })
 
 -- ================================================================
+--  SERVER LIFESPAN
+--  rin: servers seem to shut down around the three hour mark, and a run that
+--  is still farming when that happens just gets dropped.
+--
+--  CONFIRMED, and better than an approximation: the game publishes the
+--  current server's age itself, as workspace:GetAttribute('ServerAge'), in
+--  seconds. Its own HUD reads that attribute and formats it "%dd, %dh, %dm",
+--  and the server browser reads the same attribute off each listed server
+--  alongside ServerName, ServerRegion, CountryCode and Players. So the age
+--  here is the game's own number, not a clock this hub started.
+--
+--  What is NOT confirmed is the three hours. That is rin's observation of
+--  when his servers go down, so the thresholds default around it and are
+--  sliders rather than constants. Nothing in the client states a maximum
+--  lifespan, and nothing here pretends to know one.
+--
+--  The honest gap: the public server list this hub hops with returns id,
+--  playing and maxPlayers, and no age at all. A hop therefore cannot aim at
+--  a young server -- it can only land somewhere and read the age on arrival.
+--  So the watch re-checks after a hop and will hop again if it lands on one
+--  that is already old, with a cooldown so that cannot run away.
+do
+    local LifeGrp = (Tabs.blServers or Tab):AddRightGroupbox('Server Lifespan')
+
+    --- The server's own age in seconds, or nil when the attribute is not there.
+    --- nil is not zero: a missing attribute must not read as a brand new server.
+    local function serverAgeSeconds()
+        local ok, value = pcall(function() return workspace:GetAttribute('ServerAge') end)
+        if not ok then return nil end
+        local number = tonumber(value)
+        if type(number) ~= 'number' or number ~= number or number < 0 then return nil end
+        return number
+    end
+    State.BloodlinesServerAge = serverAgeSeconds
+
+    local function clock(seconds)
+        local hours = math.floor(seconds / 3600)
+        local minutes = math.floor(seconds % 3600 / 60)
+        return string.format('%dh %02dm', hours, minutes)
+    end
+
+    LifeGrp:AddToggle('BL_ServerWatch', { Text = 'Watch Server Age', Default = true,
+        Tooltip = 'Reads the age the game itself publishes on the workspace' })
+    LifeGrp:AddToggle('BL_ServerHopOld', { Text = 'Hop Before The Shutdown', Default = true,
+        Tooltip = 'Leaves on your terms instead of being dropped mid-farm' })
+    LifeGrp:AddSlider('BL_ServerWarnAt', { Text = 'Warn At (minutes)', Default = 150,
+        Min = 30, Max = 600, Rounding = 0,
+        Tooltip = 'From rin\'s own observation that servers go at about three hours. The game states no maximum.' })
+    LifeGrp:AddSlider('BL_ServerHopAt', { Text = 'Hop At (minutes)', Default = 165,
+        Min = 30, Max = 600, Rounding = 0,
+        Tooltip = 'Kept under the warning\'s own three-hour mark so there is margin to land and re-run' })
+    local lifeLabel = LifeGrp:AddLabel('Server age: not read yet.', true)
+
+    LifeGrp:AddButton({ Text = 'Read Server Age Now', Func = function()
+        local age = serverAgeSeconds()
+        Library:Notify(age and ('This server has been up ' .. clock(age))
+            or 'The server does not publish ServerAge on this build', 8)
+    end })
+
+    local warned, hoppedAt = false, nil
+    connect(RunService.Heartbeat, function()
+        local now = os.clock()
+        if now - (rt.serverWatchAt or 0) < 15 then return end
+        rt.serverWatchAt = now
+        if not Toggles.BL_ServerWatch.Value then return end
+
+        local age = serverAgeSeconds()
+        if age == nil then
+            lifeLabel:SetText('Server age: the game does not publish ServerAge here.')
+            rt.status.server = 'server age not published'
+            return
+        end
+        local hopAt = Options.BL_ServerHopAt.Value * 60
+        local left = hopAt - age
+        lifeLabel:SetText(string.format('Server age: %s. %s the hop mark.',
+            clock(age), left > 0 and (clock(left) .. ' to') or 'past'))
+        rt.status.server = string.format('up %s', clock(age))
+
+        if not warned and age >= Options.BL_ServerWarnAt.Value * 60 then
+            warned = true
+            Library:Notify('This server has been up ' .. clock(age)
+                .. '. It is near the age yours tend to shut down at.', 10)
+        end
+
+        if age >= hopAt and Toggles.BL_ServerHopOld.Value then
+            -- The cooldown is the whole safety here. A hop that lands on an
+            -- equally old server would otherwise hop again immediately, and
+            -- again, for as long as the list kept handing back old ones.
+            if hoppedAt and now - hoppedAt < 300 then return end
+            hoppedAt = now
+            Library:Notify('Server is ' .. clock(age) .. ' old; hopping before it goes down', 8)
+            task.spawn(findSmallServer)
+        end
+    end)
+end
+
+-- ================================================================
 --  TELEPORTS
 -- ================================================================
 

@@ -21,7 +21,7 @@ local Toggles = getgenv().Toggles
 local Players = Services and Services.Players or game:GetService('Players')
 local LocalPlayer = Players.LocalPlayer
 
-local DRIVE_BUILD = 'd6'
+local DRIVE_BUILD = 'd7'
 local TRIGGER = 'Yazu/run_feature_check.txt'
 local REPORT = 'Yazu/feature_check.txt'
 local SETTLE = 60
@@ -156,6 +156,38 @@ local function checkSubstitution()
         if name == 'SubCooldown' then found = true end
     end
     say('  SubCooldown value present: ' .. tostring(found))
+end
+
+--- The server's own age, and what the hub intends to do about it. Read-only,
+--- so it runs before the gates with the substitution readout.
+local function checkServerAge()
+    say('')
+    say('== Server lifespan')
+    local read = State.BloodlinesServerAge
+    if type(read) ~= 'function' then
+        say('  could not run: the hub did not publish the readout')
+        return
+    end
+    local age = read()
+    if age == nil then
+        say('  ServerAge: NOT PUBLISHED on this build')
+        say('  the watch cannot work here and says so on its own label')
+    else
+        say(string.format('  ServerAge: %d seconds (%dh %02dm), read off the workspace',
+            math.floor(age), math.floor(age / 3600), math.floor(age % 3600 / 60)))
+        local warnAt = Options.BL_ServerWarnAt and Options.BL_ServerWarnAt.Value
+        local hopAt = Options.BL_ServerHopAt and Options.BL_ServerHopAt.Value
+        say('  warn at ' .. tostring(warnAt) .. ' min, hop at ' .. tostring(hopAt) .. ' min')
+        if hopAt then
+            local left = hopAt * 60 - age
+            say(left > 0
+                and string.format('  %d min to the hop mark', math.floor(left / 60))
+                or '  already past the hop mark')
+        end
+    end
+    local name = select(2, pcall(function() return workspace:GetAttribute('ServerName') end))
+    local region = select(2, pcall(function() return workspace:GetAttribute('ServerRegion') end))
+    say('  ServerName: ' .. tostring(name) .. ', ServerRegion: ' .. tostring(region))
 end
 
 --- Sit at a chakra point: travel, unlock, sit, and read the Humanoid
@@ -526,6 +558,7 @@ local function runChecks()
     -- Before the gates open: it reads values and moves nothing, so there is
     -- no reason to run it inside a window where a farm is switched on.
     checkSubstitution()
+    checkServerAge()
 
     runSerial = runSerial + 1
     local restore = openGates()
