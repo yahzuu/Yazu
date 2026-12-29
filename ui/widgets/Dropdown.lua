@@ -64,9 +64,22 @@ return function(Theme, Util, Primitives, Glyph)
         -- Selection is a set for multi, a single string (or nil) for single.
         self._selected = {}
         if self._multi then
+            -- Both shapes. A multi default is written as a list in some
+            -- feature files and as a set in others, and until 2026-12-29 only
+            -- the list was read: the loop ran to #default, which is 0 for a
+            -- set, so a set default selected nothing at all. The symptom is a
+            -- dropdown that looks configured and behaves as empty. It cost
+            -- the staff watch both of its extra signals, reported as
+            -- "staff friends: false, server followers: false" with both set
+            -- on, and gpo.lua's skill picker has the same shape.
             if type(options.default) == 'table' then
                 for index = 1, #options.default do
                     self._selected[tostring(options.default[index])] = true
+                end
+                for key, value in pairs(options.default) do
+                    if type(key) == 'string' and value == true then
+                        self._selected[key] = true
+                    end
                 end
             elseif type(options.default) == 'string' then
                 self._selected[options.default] = true
@@ -496,7 +509,14 @@ return function(Theme, Util, Primitives, Glyph)
     function Dropdown:setValue(value, silent)
         if self._multi then
             self._selected = {}
+            -- Set shape too, for the same reason as the default above: a
+            -- saved config written as { ['X'] = true } must load back as X.
             if type(value) == 'table' then
+                for key, entry in pairs(value) do
+                    if type(key) == 'string' and entry == true then
+                        self._selected[key] = true
+                    end
+                end
                 for index = 1, #value do
                     self._selected[tostring(value[index])] = true
                 end
