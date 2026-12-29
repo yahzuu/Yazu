@@ -21,7 +21,7 @@ local Toggles = getgenv().Toggles
 local Players = Services and Services.Players or game:GetService('Players')
 local LocalPlayer = Players.LocalPlayer
 
-local DRIVE_BUILD = 'd10'
+local DRIVE_BUILD = 'd11'
 local TRIGGER = 'Yazu/run_feature_check.txt'
 local REPORT = 'Yazu/feature_check.txt'
 local SETTLE = 60
@@ -127,6 +127,44 @@ end
 --- server. A nil is the interesting answer: it means the sum the dodge now
 --- leans on cannot be evaluated on this build, and the children of the
 --- Settings folder say why.
+--  rin asked for a hard guard on his life force before any more testing on
+--  his account: read the real number, and stop rather than guess at it.
+--  The floor and the stop live in the hub itself, on the Safety page, so the
+--  farm holds whether or not this driver is the thing that started it. What
+--  this check adds is that the destructive half of the sweep -- the two
+--  farms, which take swings and get him hit back -- does not open at all
+--  when the number is at or under the floor, or cannot be read.
+--- true when the farms may run.
+local function checkLifeForce()
+    say('')
+    say('== Life force ==')
+    local reader = State.BloodlinesLifeForce
+    if type(reader) ~= 'function' then
+        say('  the hub does not publish a life force reader on this build')
+        say('  VERDICT: holding the farms, because the number cannot be read')
+        return false
+    end
+    local value, info = reader()
+    info = info or {}
+    local floor = tonumber(info.floor) or 25
+    say('  guard: ' .. tostring(info.guarding) .. ', floor ' .. tostring(floor))
+    say('  ' .. tostring(info.fruitHeld) .. ' ' .. tostring(info.fruitName)
+        .. ' held, worth ' .. tostring(info.fruitAddition) .. ' each')
+    if info.reanimated ~= nil then say('  reanimated: ' .. tostring(info.reanimated)) end
+    if value == nil then
+        say('  life force: NOT READABLE (' .. tostring(info.source) .. ')')
+        say('  VERDICT: holding the farms. An unreadable number is not a pass.')
+        return false
+    end
+    say('  life force: ' .. tostring(value) .. ' (read off the HUD ' .. tostring(info.source) .. ')')
+    if value <= floor then
+        say('  VERDICT: holding the farms. At or under his floor.')
+        return false
+    end
+    say('  VERDICT: ' .. tostring(value - floor) .. ' above the floor, farms may run')
+    return true
+end
+
 local function checkSubstitution()
     say('')
     say('== Substitution cooldown')
@@ -628,14 +666,22 @@ local function runChecks()
     checkSubstitution()
     checkServerAge()
     checkGameIcons()
+    local mayFarm = checkLifeForce()
 
     runSerial = runSerial + 1
     local restore = openGates()
     watchdog(runSerial, 600)
     checkChakraSit('Durana Village')
     checkItemTeleport()
-    checkFarm('Boss Farm', 'BL_AutoFarm', 120, { 'BL_AutoAttack' })
-    checkFarm('Item Farm', 'BL_AutoHarvest', 120, { 'BL_AutoLoot', 'BL_AutoFruits' })
+    if mayFarm then
+        checkFarm('Boss Farm', 'BL_AutoFarm', 120, { 'BL_AutoAttack' })
+        checkFarm('Item Farm', 'BL_AutoHarvest', 120, { 'BL_AutoLoot', 'BL_AutoFruits' })
+    else
+        say('')
+        say('== Boss Farm / Item Farm ==')
+        say('  SKIPPED on the life force guard. Nothing was farmed and nothing')
+        say('  was fought. The travel and sit checks above moved only.')
+    end
     checkWebhook()
     closeGates(restore)
 
