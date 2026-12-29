@@ -2497,6 +2497,10 @@ local TargetGrp  = (Tabs.blBossFarm or Tab):AddRightGroupbox('Target')
 local FarmAdv    = (Tabs.blBossFarm or Tab):AddRightGroupbox('Attack')
 local FarmBox = {
     stand = (Tabs.blBossFarm or Tab):AddRightGroupbox('Positioning'),
+    -- Where to stand and how you get there are two jobs. Positioning holds the
+    -- spot; Approach holds the travel to it and the follower that keeps you on
+    -- it once the fight starts.
+    approach = (Tabs.blBossFarm or Tab):AddRightGroupbox('Approach'),
     after = (Tabs.blBossFarm or Tab):AddRightGroupbox('After The Kill'),
 }
 -- The page is Item Farm and so is its master toggle, so the card is too.
@@ -4655,9 +4659,11 @@ FarmBox.stand:AddDropdown('BL_StandMode', { Text = 'Stand Position', Default = '
     -- 5 s with no ground within 9 studs below, so Hover keeps ground under you
     -- (see the Anti-Cheat dump).
     Tooltip = 'Where to stand relative to the target' })
-FarmBox.stand:AddToggle('BL_SmoothFollow', { Text = 'Smooth Follow', Default = true,
-    Tooltip = 'Moves a little every frame toward the stand spot and keeps facing the target. Off = old behaviour: one teleport per interval.' })
-FarmBox.stand:AddSlider('BL_FollowSpeed', { Text = 'Follow Speed', Default = 60, Min = 10, Max = 200, Rounding = 0 })
+FarmBox.approach:AddToggle('BL_ApproachTeleport', { Text = 'Teleport To The Target', Default = true,
+    Tooltip = 'Getting to a boss is a straight teleport. Only once you are inside its reach does the follower take over.' })
+FarmBox.approach:AddToggle('BL_SmoothFollow', { Text = 'Smooth Follow', Default = true,
+    Tooltip = 'Moves a little every frame to stay on the target during a fight. Off = old behaviour: one teleport per interval.' })
+FarmBox.approach:AddSlider('BL_FollowSpeed', { Text = 'Follow Speed', Default = 60, Min = 10, Max = 200, Rounding = 0 })
 FarmGrp:AddSlider('BL_HoverHeight', { Text = 'Hover Height', Default = 3, Min = 1, Max = 12, Rounding = 1,
     -- What you asked for. The game bans (2E) when nothing is within 9 studs
     -- below you for 5 s, so the follower measures the ground under the hover
@@ -4680,8 +4686,8 @@ FarmBox.stand:AddSlider('BL_PerchHeight', { Text = 'Perch Height', Default = 60,
     Tooltip = 'Between swings you wait this high above the enemy (and PerchOffset to the side) and drop onto it only to swing.' })
 FarmBox.stand:AddSlider('BL_PerchOffset', { Text = 'Perch sideways offset (studs)', Default = 14, Min = 0, Max = 40, Rounding = 0,
     Tooltip = 'Keeps you off the spot where a jumping enemy lands for its ground slam.' })
-FarmBox.stand:AddSlider('BL_StrikeSpeed', { Text = 'Strike Speed', Default = 250, Min = 60, Max = 600, Rounding = 0 })
-FarmBox.stand:AddToggle('BL_FarmNoclip', { Text = 'No Enemy Collision', Default = true,
+FarmBox.approach:AddSlider('BL_StrikeSpeed', { Text = 'Strike Speed', Default = 250, Min = 60, Max = 600, Rounding = 0 })
+FarmBox.approach:AddToggle('BL_FarmNoclip', { Text = 'No Enemy Collision', Default = true,
     -- Turns off collision on your character while Auto Farm / Auto Target runs,
     -- so a jumping enemy cannot land on you and treat you as ground. Whether the
     -- game still counts you as standing there is UNVERIFIED.
@@ -5089,7 +5095,25 @@ do
         if smooth then
             -- The Heartbeat follower does the moving. Only a far target needs a one-off jump (streaming-aware).
             state.following = true
-            if math.sqrt((tp.X - origin.X) ^ 2 + (tp.Z - origin.Z) ^ 2) > FOLLOW_JUMP_DISTANCE then
+            -- rin, watching it on his screen: "it should teleport me to the
+            -- bosses or the entities I want to auto-farm. But during the
+            -- fight, you can do whatever. I don't recommend teleporting
+            -- during the fight."
+            --
+            -- So the two cases are split. Getting there is a teleport; staying
+            -- on it is the follower. The line between them is the game's own
+            -- engage reach rather than a number somebody picked: inside it you
+            -- are fighting, outside it you are travelling. The old fixed 40
+            -- studs is the fallback for when the reach cannot be read, and it
+            -- is what made the approach look like a glide -- 40 studs at
+            -- Follow Speed 60 is most of a second of visible drifting.
+            local jumpBeyond = FOLLOW_JUMP_DISTANCE
+            if Toggles.BL_ApproachTeleport.Value then
+                local reach = Options.BL_IdleEngageRange and Options.BL_IdleEngageRange.Value or nil
+                if rt.engageModel and reach then reach = engageFor(rt.engageModel, reach) end
+                if type(reach) == 'number' and reach > 0 then jumpBeyond = reach end
+            end
+            if math.sqrt((tp.X - origin.X) ^ 2 + (tp.Z - origin.Z) ^ 2) > jumpBeyond then
                 if not travelTo(owner, CFrame.new(tp + Vector3.new(0, 3, 0))) then return interval, true end
             end
             local ready = swingAllowed() and not (Toggles.BL_IdleHigh.Value and targetAirborne(target))
