@@ -2972,8 +2972,23 @@ local function buildEngine(C)
     local function chosenSkills()
         local out, pick = {}, Options.GPOSkills and Options.GPOSkills.Value
         if type(pick) ~= 'table' then pick = {} end
+        -- A multi dropdown's getValue returns an ARRAY of the ticked names
+        -- (Dropdown.lua _selectedList builds out[#out + 1] = value), and this
+        -- read indexed it as a set, so pick['Laser Pulsar'] was always nil and
+        -- nothing the user ticked was ever cast. The comment below records the
+        -- symptom being seen and answered with a default instead of a fix.
+        -- Both shapes are accepted here, because a saved config can hold
+        -- either.
+        local ticked = {}
+        for key, value in pairs(pick) do
+            if type(key) == 'number' and type(value) == 'string' then
+                ticked[value] = true
+            elseif type(key) == 'string' and value == true then
+                ticked[key] = true
+            end
+        end
         for _, n in ipairs(C.skillNames()) do
-            if pick[n] then out[#out + 1] = n end
+            if ticked[n] then out[#out + 1] = n end
         end
         -- Log of a Skills-only farm: skills=[] for the whole run, so Missile Shower never cast. Linoria multi-dropdowns can ignore a
         -- dictionary Default, which leaves nothing ticked. Nothing ticked now means Missile Shower (if the style has it).
@@ -6009,8 +6024,18 @@ local function buildTools(C)
             task.wait(1.5)
             local points, statsRemote = C.stat('SkillPoints'), C.remote('stats')
             local chosen, weights = {}, {}
-            for n, on in pairs(Options.GPOStatPick.Value or {}) do
-                if on then chosen[#chosen + 1] = n weights[n] = 1 end
+            -- Over an array, pairs yields n = 1, 2, 3 and on = 'Strength', and
+            -- every truthy string passed the test, so this filled `chosen`
+            -- with integers and then fired the stats remote with a number
+            -- where the stat name belongs. Worse than inert: it sent junk.
+            for key, value in pairs(Options.GPOStatPick.Value or {}) do
+                local name = nil
+                if type(key) == 'number' and type(value) == 'string' then
+                    name = value
+                elseif type(key) == 'string' and value == true then
+                    name = key
+                end
+                if name then chosen[#chosen + 1] = name weights[name] = 1 end
             end
             table.sort(chosen)
             if points and statsRemote and points.Value > 0 and #chosen > 0 then

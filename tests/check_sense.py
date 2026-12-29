@@ -171,6 +171,67 @@ def check_unwritten_counters(sources, failures):
     return checked
 
 
+# A multi dropdown's getValue returns an ARRAY of the ticked names, built by
+# Dropdown.lua's _selectedList as out[#out + 1] = value. Code that indexes that
+# value by name, or walks it with pairs and trusts the key, reads nothing or
+# reads the index as the name. Each entry below is a reader that is allowed to
+# look set-shaped, with the fact that makes it safe.
+ALLOWED_SET_READS = {
+    # Normalises both shapes itself before anything indexes it.
+    'Pure.asFilter': 'turns either shape into a comma string',
+    'asFilter': 'turns either shape into a comma string',
+}
+
+
+def check_multi_dropdown_reads(sources, failures):
+    """A Multi dropdown whose .Value is read as a set.
+
+    Four faults came from this one shape. A set-shaped default selected
+    nothing, which silently switched off two staff-detection signals. The GPO
+    skill picker indexed the array by skill name, so nothing a user ticked was
+    ever cast and a fallback cast Missile Shower forever. GPO's auto-stats
+    walked it with pairs and sent the integer index to the stats remote in
+    place of the stat name. And the feature check's own boss-filter readout
+    reported "any boss" however many were ticked.
+
+    A reader is accepted when, inside the same function, it also tests for a
+    numeric key, or hands the value to a normaliser. Anything else fails.
+    """
+    multi = set()
+    for text in sources.values():
+        for name in re.findall(
+                r"Add(?:Dropdown|Combo)\(\s*'([A-Za-z_][A-Za-z0-9_]*)'[^\n]*Multi\s*=\s*true", text):
+            multi.add(name)
+        # Multi can also sit on the line after the flag.
+        for block in re.findall(r"Add(?:Dropdown|Combo)\(\s*'([A-Za-z_][A-Za-z0-9_]*)'\s*,\s*\{(.{0,400}?)\}\)",
+                                text, re.S):
+            if re.search(r'Multi\s*=\s*true', block[1]):
+                multi.add(block[0])
+    checked = 0
+    for path, text in sources.items():
+        lines = text.split('\n')
+        for index, line in enumerate(lines):
+            hit = re.search(r'Options\.([A-Za-z_][A-Za-z0-9_]*)\.Value', line)
+            if hit is None or hit.group(1) not in multi:
+                continue
+            checked += 1
+            # The window is the twenty lines after the read, which is where any
+            # walk of the value lives in this codebase.
+            window = '\n'.join(lines[index:index + 20])
+            if 'type(key) == \'number\'' in window or 'type(k) == \'number\'' in window:
+                continue
+            if any(allowed in line or allowed in window for allowed in ALLOWED_SET_READS):
+                continue
+            # A read that only passes the value along, or only type-checks it,
+            # is not a set read.
+            if not re.search(r'\bpairs\(|\[\s*(?:n|name|key|item|entry)\s*\]|\bpick\[', window):
+                continue
+            failures.append(
+                '%s:%d :: %s is a Multi dropdown and this reads its value as a set'
+                % (os.path.basename(path), index + 1, hit.group(1)))
+    return checked
+
+
 def check_default_on_vetoes(sources, failures):
     """Any feature that is on by default and can stop every other feature has
     to be declared here, with a reason.
@@ -267,11 +328,13 @@ def main():
     vetoes = check_default_on_vetoes(sources, failures)
     maps = check_ipairs_over_maps(sources, failures)
     counters = check_unwritten_counters(sources, failures)
+    multi = check_multi_dropdown_reads(sources, failures)
 
     for line in failures:
         print('FAIL ' + line)
     print('sense sweep: %d published table(s), %d retreating loop(s), %d keyed table(s), '
-          '%d counter(s), over %d file(s)' % (tables, vetoes, maps, counters, len(sources)))
+          '%d counter(s), %d multi read(s), over %d file(s)'
+          % (tables, vetoes, maps, counters, multi, len(sources)))
     if failures:
         print('%d failure(s)' % len(failures))
         return 1
