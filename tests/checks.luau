@@ -254,14 +254,25 @@ assert(equip('Nonexistent Blade') == false, 'equipped a weapon that is not on th
 
 print('== drop feed end to end ==')
 assert(Toggles.BL_DropFeed, 'drop feed toggle missing')
-local before = #HTTP_LOG
 GENV.v = GENV.v or {}
 GENV.v.Inventory = { ['1'] = { Item = 'Spark Gem', Quantity = 2 } }
 GENV.v.Loadout = {}
 Toggles.BL_DropFeed:SetValue(true)
 assert(type(State.BloodlinesDropTick) == 'function', 'drop feed tick not exposed for the harness')
 local feed = State.BloodlinesDropTick
-feed()                       -- seeds the snapshot, posts nothing
+-- The tally no longer sits behind the feed toggle -- it counted nothing for
+-- days because it did -- so the snapshot is kept warm from the moment the hub
+-- loads, and the frames the earlier checks ran have already filled it. This
+-- test plants an inventory, which a real client never does, so the first pass
+-- legitimately reads the plant itself as a gain. Flush that pass out through
+-- a full post before measuring, so `pending` starts empty: harness
+-- bookkeeping, not a softened assertion. The four-item sum below is still
+-- measured end to end, from a gain in the inventory to the embed title.
+feed()                        -- sees the planted inventory as a gain
+STUBCLOCK = os.clock() + 5
+feed()                        -- flushes it, leaving pending empty
+STUBCLOCK = nil
+local before = #HTTP_LOG
 GENV.v.Inventory['2'] = { Item = 'Life Up Fruit', Quantity = 1 }
 GENV.v.Inventory['1'].Quantity = 5
 feed()                       -- sees +3 Spark Gem, +1 Life Up Fruit; arms the batch

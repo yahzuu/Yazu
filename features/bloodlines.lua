@@ -4330,23 +4330,29 @@ do
     end
 
     local function dropTick()
-        if not (Toggles.BL_DropFeed and Toggles.BL_DropFeed.Value) then
-            lastSnap = nil
-            return
-        end
+        -- The session item tally used to sit behind this toggle, so d22
+        -- harvested Training Bells and Sealing Bells, logged "3 succeeded, 0
+        -- failed", and still reported "items picked up: 0" -- because the
+        -- Discord drop feed was off and the only line that counted an item was
+        -- inside the feed. Counting an item is not a notification feature.
+        -- The snapshot and the tally run whatever the toggle says; the toggle
+        -- now gates the posting alone, which is all it ever named.
+        local feeding = Toggles.BL_DropFeed and Toggles.BL_DropFeed.Value or false
         local snap = inventorySnapshot()
         if lastSnap == nil then lastSnap = snap armed = true return end
         if armed then
             local gains = Pure.inventoryGains(lastSnap, snap)
             for _, g in ipairs(gains) do
-                pending[g.name] = (pending[g.name] or 0) + g.gained
                 dropSession.items = dropSession.items + g.gained
                 dropSession.itemsBy[g.name] = (dropSession.itemsBy[g.name] or 0) + g.gained
-                batchUntil = os.clock() + 2  -- gather a multi-drop into one post
+                if feeding then
+                    pending[g.name] = (pending[g.name] or 0) + g.gained
+                    batchUntil = os.clock() + 2  -- gather a multi-drop into one post
+                end
             end
         end
         lastSnap = snap
-        if batchUntil > 0 and os.clock() >= batchUntil and next(pending) then
+        if feeding and batchUntil > 0 and os.clock() >= batchUntil and next(pending) then
             batchUntil = 0
             postBatch()
         end
@@ -5359,8 +5365,23 @@ do
         connect(RunService.Heartbeat, function(dt) pcall(lift.step, dt) end)
         -- keep the 2E platform under the character whenever it is floating
         connect(RunService.Heartbeat, function() pcall(ensurePlatform) end)
-        -- the drop feed watches the inventory on the same clock
-        connect(RunService.Heartbeat, function() if rt.dropFeedTick then pcall(rt.dropFeedTick) end end)
+        -- The inventory tally runs on this clock and the Discord feed posts off
+        -- the same snapshot when it is turned on. With the feed off the tick
+        -- used to return on its first line; now it always does the accounting,
+        -- so the throttle lives here rather than inside it. Twice a second is
+        -- plenty for an item tally, and walking the inventory sixty times a
+        -- second is the shape of fault 10. It is here and not in dropTick
+        -- because the bench harness drives dropTick three times in a row and
+        -- is entitled to have all three do their work.
+        do
+            local lastTally = 0
+            connect(RunService.Heartbeat, function()
+                local now = os.clock()
+                if now - lastTally < 0.5 then return end
+                lastTally = now
+                if rt.dropFeedTick then pcall(rt.dropFeedTick) end
+            end)
+        end
         -- hold the chosen weapon while farming: checked slowly, and only acted
         -- on when the wrong thing is in hand, so no key is spammed
         do
