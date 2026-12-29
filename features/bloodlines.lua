@@ -7305,12 +7305,17 @@ local PICKUP_METHODS = {
                 local want = math.max(3, max * 0.5)
                 local from = ctx.part.Position
                 if (root.Position - from).Magnitude > want then
+                    -- A seated Humanoid ignores MoveTo, and the farm posture
+                    -- seats it, so stand up for exactly this walk.
+                    local standUp = State.BloodlinesSuspendPosture
+                    local putBack = type(standUp) == 'function' and standUp() or nil
                     hum:MoveTo(from + Vector3.new(0, 0, math.min(4, want)))
                     local waited = 0
                     while waited < 2.5 and (root.Position - from).Magnitude > want do
                         task.wait(0.1)
                         waited = waited + 0.1
                     end
+                    if putBack then putBack() end
                 end
             end
             fire(ctx.parts.click)
@@ -9417,21 +9422,32 @@ end
 --  separate values the game sets alongside it, which this does not touch.
 -- ================================================================
 do
-local PostureGrp = (Tabs.blBossFarm or Tab):AddRightGroupbox('Posture')
+-- Not the Boss Farm page. This is how the character fights in every farm, so
+-- it sits on Combat, next to Aim, and one setting serves all of them.
+local PostureGrp = (Tabs.blCombat or Tab):AddLeftGroupbox('Farm Posture')
 
 PostureGrp:AddToggle('BL_FarmSeated', { Text = 'Sit While Farming', Default = true,
-    Tooltip = 'Drops the attack windup animation so M1s chain faster' })
+    Tooltip = 'Drops the attack windup so M1s chain faster, on every auto farm' })
 PostureGrp:AddDropdown('BL_SeatedMode', { Text = 'Sit As', Default = 1,
     Values = { 'Platform Stand', 'Seated' },
     Tooltip = 'Which Humanoid state to hold while the farm runs' })
 PostureGrp:AddToggle('BL_SeatedHoldFacing', { Text = 'Stop Auto Rotate', Default = true,
     Tooltip = 'Keeps the Humanoid from turning while the mover aims' })
 
-local posture = { held = false, autoRotate = nil }
+local posture = { held = false, autoRotate = nil, suspended = 0 }
+
+-- rin: "it should be implemented by default on auto farms in general." Every
+-- farming loop, not the Boss Farm page it happened to be written on.
+local FARM_TOGGLES = { 'BL_AutoFarm', 'BL_AutoTarget', 'BL_AutoAttack',
+                       'BL_AutoHarvest', 'BL_AutoLoot', 'BL_AutoFruits',
+                       'BL_AutoGrip', 'BL_AutoQuest', 'BL_AutoProgress' }
 
 local function farmingNow()
-    return (Toggles.BL_AutoFarm and Toggles.BL_AutoFarm.Value)
-        or (Toggles.BL_AutoTarget and Toggles.BL_AutoTarget.Value)
+    for _, name in ipairs(FARM_TOGGLES) do
+        local toggle = Toggles[name]
+        if toggle and toggle.Value then return true end
+    end
+    return false
 end
 
 --- Put the posture back exactly as it was found. Called when the farm stops,
@@ -9458,9 +9474,10 @@ local function holdPosture()
     end
     local wanted = farmingNow()
         and Toggles.BL_FarmSeated and Toggles.BL_FarmSeated.Value
-    -- A rest owns the character while it travels and seats at a point, and
-    -- the click-detector path uses Humanoid:MoveTo, which a seated Humanoid
-    -- will not honour. Neither wants this posture on top of it.
+    -- A seated Humanoid will not honour Humanoid:MoveTo, and a rest owns the
+    -- character while it travels and seats at a point. Anything that has to
+    -- walk raises the suspension count for as long as it needs the legs.
+    if wanted and posture.suspended > 0 then wanted = false end
     if wanted and rt.mover and string.sub(tostring(rt.mover), 1, 7) ~= 'combat-' then
         wanted = false
     end
@@ -9504,8 +9521,24 @@ LocalPlayer.CharacterAdded:Connect(function()
     posture.autoRotate = nil
 end)
 
+--- Stand the character up for as long as the caller needs to walk, and give
+--- back the one function that puts it down again. Counted, so two callers
+--- cannot undo each other.
+local function suspendPosture()
+    posture.suspended = posture.suspended + 1
+    releasePosture()
+    local done = false
+    return function()
+        if done then return end
+        done = true
+        posture.suspended = math.max(0, posture.suspended - 1)
+    end
+end
+
 State.BloodlinesReleasePosture = releasePosture
+State.BloodlinesSuspendPosture = suspendPosture
 State.BloodlinesPostureHeld = function() return posture.held end
+State.BloodlinesPostureFarming = farmingNow
 end
 
 TpGrp:AddDropdown('BL_Npc', { Text = 'Dialog NPC', Values = {}, AllowNull = true })
