@@ -453,4 +453,12 @@ do
     assert(Toggles.BL_PressAnything ~= nil, 'Tap To Start has no toggle')
     assert(Toggles.BL_PressAnything.Value == true, 'Tap To Start starts on')
     assert(Options.BL_ContinueDelay ~= nil, 'the settle delay has no slider')
+
+    -- Wave runs elevated, so its console cannot be read from the bench.
+    -- A run reports what it saw by writing a file instead.
+    assert(type(State.BloodlinesButtonReport) == 'function',
+        'the button report is not exported')
+    local wrote = State.BloodlinesButtonReport('check')
+    assert(wrote == false or wrote == true, 'the report says whether it wrote')
+    print('  the button report ran, wrote = ' .. tostring(wrote))
 end

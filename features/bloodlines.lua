@@ -2748,6 +2748,81 @@ do
         return false, 'no Continue on screen (' .. #found .. ' buttons showing)'
     end
 
+    --- Write every showing button to disk, once, so the bench can read
+    --- the real tree without rin pressing anything. The console is not
+    --- reachable from here: Wave runs elevated, so the file is the only
+    --- way a run reports back.
+    local function writeButtonReport(note)
+        local writefile = rawget(getfenv(), 'writefile')
+        if type(writefile) ~= 'function' then return false end
+        local lines = { '[yazu] ' .. tostring(note) }
+        local gui = LocalPlayer:FindFirstChildOfClass('PlayerGui')
+        if gui then
+            local ok, kids = pcall(function() return gui:GetChildren() end)
+            if ok and type(kids) == 'table' then
+                for _, node in ipairs(kids) do
+                    local enabled = 'n/a'
+                    pcall(function() enabled = tostring(node.Enabled) end)
+                    lines[#lines + 1] = 'root  ' .. node.Name .. '  ' .. node.ClassName
+                        .. '  enabled=' .. enabled
+                end
+            end
+        end
+        local client = gui and gui:FindFirstChild('ClientGui')
+        lines[#lines + 1] = 'ClientGui found: ' .. tostring(client ~= nil)
+        local screen = client and client:FindFirstChild('MenuScreen')
+        lines[#lines + 1] = 'MenuScreen found: ' .. tostring(screen ~= nil)
+        if screen then
+            local vis = 'n/a'
+            pcall(function() vis = tostring(screen.Visible) end)
+            lines[#lines + 1] = 'MenuScreen.Visible: ' .. vis
+            local ok, kids = pcall(function() return screen:GetChildren() end)
+            if ok and type(kids) == 'table' then
+                for _, node in ipairs(kids) do
+                    local nvis = 'n/a'
+                    pcall(function() nvis = tostring(node.Visible) end)
+                    lines[#lines + 1] = '  MenuScreen.' .. node.Name .. '  '
+                        .. node.ClassName .. '  visible=' .. nvis
+                end
+            end
+        end
+        local menu = screen and screen:FindFirstChild('Menu')
+        lines[#lines + 1] = 'Menu found: ' .. tostring(menu ~= nil)
+        if menu then
+            local ok, kids = pcall(function() return menu:GetChildren() end)
+            if ok and type(kids) == 'table' then
+                for _, node in ipairs(kids) do
+                    local nvis, ntext = 'n/a', ''
+                    pcall(function() nvis = tostring(node.Visible) end)
+                    pcall(function() ntext = tostring(node.Text) end)
+                    lines[#lines + 1] = '  Menu.' .. node.Name .. '  ' .. node.ClassName
+                        .. '  visible=' .. nvis .. '  text="' .. ntext .. '"'
+                end
+            end
+        end
+        local found = showingButtons()
+        lines[#lines + 1] = 'showing buttons: ' .. #found
+        for _, entry in ipairs(found) do
+            lines[#lines + 1] = '  ' .. entry.name .. '  "' .. entry.text .. '"  ' .. entry.path
+        end
+        local connections = rawget(getfenv(), 'getconnections')
+        lines[#lines + 1] = 'getconnections: ' .. tostring(type(connections))
+        if menu and connections then
+            local target = menu:FindFirstChild('Continue')
+            lines[#lines + 1] = 'Menu.Continue: ' .. tostring(target ~= nil)
+            if target then
+                for _, signalName in ipairs({ 'MouseButton1Down', 'MouseButton1Click', 'Activated' }) do
+                    local okSig, list = pcall(function() return connections(target[signalName]) end)
+                    lines[#lines + 1] = '  ' .. signalName .. ': '
+                        .. (okSig and tostring(type(list) == 'table' and #list or list) or 'error')
+                end
+            end
+        end
+        pcall(writefile, 'Yazu/loadin_report.txt', table.concat(lines, '\n'))
+        return true
+    end
+
+    State.BloodlinesButtonReport = writeButtonReport
     State.BloodlinesPressContinue = pressContinue
     State.BloodlinesShowingButtons = showingButtons
     State.BloodlinesPressAnything = pressAnything
@@ -2787,6 +2862,8 @@ do
     end })
     local ContinueStatus = LoadGrp:AddLabel('Idle.', true)
 
+    local reported = false
+
     task.spawn(function()
         local startedAt = os.clock()
         while not Library.Unloaded do
@@ -2800,6 +2877,14 @@ do
                         pressAnything()
                     elseif Toggles.BL_AutoContinue and Toggles.BL_AutoContinue.Value then
                         pressContinue()
+                        -- One report, written once Continue has had a
+                        -- fair number of tries, because the console is
+                        -- not reachable on an elevated executor.
+                        if not continueState.fired and not reported
+                            and continueState.looked == 20 then
+                            reported = true
+                            writeButtonReport('Continue not found after 20 passes')
+                        end
                     end
                 end
             end
