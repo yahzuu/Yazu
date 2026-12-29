@@ -541,19 +541,26 @@ local AlertGrp   = (Tabs.blWebhooks or Tab):AddLeftGroupbox('Beast Alerts')
 
 HuntGrp:AddLabel('Finds a beast by joining servers and looking', true)
 local BeastStatus = HuntGrp:AddLabel('checking this server...', true)
-HuntGrp:AddToggle('BLS_Hunt', { Text = 'Scan servers for tailed beasts', Default = false,
-    Tooltip = 'Checks this server, then keeps moving through the server list, reporting every beast it finds to the webhook and to the list below. It does not park you anywhere unless the toggle under it says to.' })
-HuntGrp:AddToggle('BLS_JoinOnFind', { Text = 'Stop and stay when it finds one', Default = false,
-    Tooltip = 'Off: it reports the find and carries on scanning. On: the scan stops in the first server where a beast is up and leaves you there.' })
-HuntGrp:AddSlider('BLS_ScanLimit', { Text = 'Servers to check per run (0 = until stopped)', Default = 0, Min = 0, Max = 200, Rounding = 0 })
+HuntGrp:AddToggle('BLS_Hunt', { Text = 'Tailed Beasts', Default = false,
+    -- Checks this server, then keeps moving through the server list, reporting
+    -- every beast it finds to the webhook and to the list below. It does not
+    -- park you anywhere unless the toggle under it says to.
+    Tooltip = 'Hop servers looking for tailed beasts' })
+HuntGrp:AddToggle('BLS_JoinOnFind', { Text = 'Stay When Found', Default = false,
+    -- Off: it reports the find and carries on scanning. On: the scan stops in
+    -- the first server where a beast is up and leaves you there.
+    Tooltip = 'Stay in the server where a beast is up' })
+HuntGrp:AddSlider('BLS_ScanLimit', { Text = 'Servers Per Run', Default = 0, Min = 0, Max = 200, Rounding = 0 })
 HuntGrp:AddDropdown('BLS_Order', { Text = 'Try servers', Default = 'Fullest first',
     Values = { 'Fullest first', 'Emptiest first', 'Random' },
     Tooltip = 'A beast draws a crowd, so the fullest joinable servers are tried first by default.' })
-HuntGrp:AddSlider('BLS_SettleSeconds', { Text = 'Look for this long after joining (s)', Default = 6, Min = 2, Max = 30, Rounding = 0,
+HuntGrp:AddSlider('BLS_SettleSeconds', { Text = 'Look For This Long', Default = 6, Min = 2, Max = 30, Rounding = 0,
     Tooltip = 'How long to let the world replicate before deciding a server has no beast.' })
-HuntGrp:AddSlider('BLS_RevisitMinutes', { Text = 'Do not revisit a server for (min)', Default = 25, Min = 1, Max = 240, Rounding = 0 })
+HuntGrp:AddSlider('BLS_RevisitMinutes', { Text = 'Do Not Revisit For', Default = 25, Min = 1, Max = 240, Rounding = 0 })
 HuntGrp:AddToggle('BLS_SweepArenas', { Text = 'Walk the arenas before giving up', Default = false,
-    Tooltip = 'Teleports to the arena parts and looks there, in case the beast model had not replicated. Uses the movement exploits, so it carries their risk.' })
+    -- Teleports to the arena parts and looks there, in case the beast model had
+    -- not replicated. Uses the movement exploits, so it carries their risk.
+    Tooltip = 'Teleport to the arena to check' })
 local HuntStatus = HuntGrp:AddLabel('idle', true)
 local PoolStatus = HuntGrp:AddLabel('', true)
 
@@ -562,7 +569,7 @@ ListGrp:AddLabel('What the scan has found', true)
 local ListBody = ListGrp:AddLabel('nothing found yet', true)
 ListGrp:AddDropdown('BLS_FoundPick', { Text = 'Join one of these', Default = 1, Values = { 'nothing found yet' } })
 ListGrp:AddSlider('BLS_FindKeepMinutes', { Text = 'Forget a find after (min)', Default = 20, Min = 2, Max = 180, Rounding = 0 })
-ListGrp:AddSlider('BLS_ListEvery', { Text = 'Post the whole list every N finds (0 = never)', Default = 5, Min = 0, Max = 25, Rounding = 0 })
+ListGrp:AddSlider('BLS_ListEvery', { Text = 'Post The List Every', Default = 5, Min = 0, Max = 25, Rounding = 0 })
 
 ListGrp:AddButton({ Text = 'Join the one picked above', Func = function()
     local label = Options.BLS_FoundPick.Value
@@ -627,12 +634,12 @@ AlertGrp:AddLabel('Tell yourself when a beast is found', true)
 -- yazu's own webhook, given for this purpose. Every client that loads this
 -- hub posts its finds there, which is how a spawn feed gets filled.
 local DEFAULT_WEBHOOK = 'https://discord.com/api/webhooks/1324701716465061950/meOo2qaYrtXZJIDPRUi_7k-dzW7X7C5w0LtPKDT_McUPJvxWq5JCRf9ATco75x9X5e2Z'
-AlertGrp:AddToggle('BLS_Webhook', { Text = 'Post to a Discord webhook', Default = true,
+AlertGrp:AddToggle('BLS_Webhook', { Text = 'Beast Alerts', Default = true,
     Tooltip = 'Posts the beast, the area, the player count and the Job ID to the webhook below as soon as one is found.' })
 AlertGrp:AddInput('BLS_WebhookUrl', { Default = DEFAULT_WEBHOOK, Text = 'Webhook URL',
     Placeholder = 'https://discord.com/api/webhooks/...' })
-AlertGrp:AddToggle('BLS_CopyJobId', { Text = 'Copy the Job ID when one is found', Default = true })
-AlertGrp:AddToggle('BLS_BeastEsp', { Text = 'Mark the beast while it is up', Default = true })
+AlertGrp:AddToggle('BLS_CopyJobId', { Text = 'Copy The Job ID', Default = true })
+AlertGrp:AddToggle('BLS_BeastEsp', { Text = 'Mark The Beast', Default = true })
 local AlertStatus = AlertGrp:AddLabel('', true)
 
 -- ---------------------------------------------------------------

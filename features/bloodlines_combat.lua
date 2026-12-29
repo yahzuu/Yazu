@@ -435,44 +435,50 @@ local TimeGrp   = (Tabs.blBuilder or Tab):AddRightGroupbox('Timings')
 local ProbeGrp  = (Tabs.blReports or Tabs.blSafety or Tab):AddRightGroupbox('Probe')
 local StatusGrp = (Tabs.blHome or Tab):AddRightGroupbox('Status')
 
-VisGrp:AddToggle('BLC_Visualizer', { Text = 'Animation visualizer', Default = true,
+VisGrp:AddToggle('BLC_Visualizer', { Text = 'Visualizer', Default = true,
     Tooltip = 'Shows, over each enemy, the animation they are playing, resolved to the name the game uses for it.' })
 VisGrp:AddToggle('BLC_VisPlayers', { Text = 'Players', Default = true })
 VisGrp:AddToggle('BLC_VisNpcs', { Text = 'Combat NPCs', Default = false })
 VisGrp:AddToggle('BLC_VisState', { Text = 'Add their state flags', Default = true,
     Tooltip = 'Blocking, perfect-guard window, stun with the time left, hyper armour, invincible, armour broken, clash.' })
 VisGrp:AddToggle('BLC_VisCombo', { Text = 'Add combo step and damage', Default = true,
-    Tooltip = 'Matches the playing animation against GameManager.Combat for their combat type, so the step number and its damage come from the game, not from a guess.' })
+    -- Matches the playing animation against GameManager.Combat for their combat
+    -- type, so the step number and its damage come from the game, not from a
+    -- guess.
+    Tooltip = 'Name the combat step they are on' })
 VisGrp:AddSlider('BLC_VisDistance', { Text = 'Distance (studs)', Default = 300, Min = 30, Max = 600, Rounding = 0,
     Tooltip = 'GameManager.Settings.RenderDistance is 600 on this build.' })
 local VisStatus = VisGrp:AddLabel('No enemy read yet.', true)
 
 local StateTitle = StateGrp:AddLabel('Nearest enemy state', true)
 local StateBody  = StateGrp:AddLabel('nothing in range', true)
-StateGrp:AddToggle('BLC_StateSelf', { Text = 'Show my own state instead', Default = false })
+StateGrp:AddToggle('BLC_StateSelf', { Text = 'My Own State', Default = false })
 
-LogGrp:AddToggle('BLC_Log', { Text = 'Record a move log', Default = true,
+LogGrp:AddToggle('BLC_Log', { Text = 'Move Log', Default = true,
     Tooltip = 'Every animation an enemy starts, with the time between it and the one before.' })
 LogGrp:AddSlider('BLC_LogLength', { Text = 'Lines kept', Default = 24, Min = 6, Max = 80, Rounding = 0 })
 local LogBody = LogGrp:AddLabel('empty', true)
 
 PunishGrp:AddLabel('An opening is a state the game itself is in, not a guess: Stunned with its stunEndTime, ArmorBroken, Knocked with KnockedTime, ParryStun. The window left is counted off the same clock the server stamped it with.', true)
-PunishGrp:AddToggle('BLC_Punish', { Text = 'Watch for openings', Default = true })
-PunishGrp:AddToggle('BLC_PunishMark', { Text = 'Colour their billboard while it is open', Default = true })
+PunishGrp:AddToggle('BLC_Punish', { Text = 'Punish', Default = true })
+PunishGrp:AddToggle('BLC_PunishMark', { Text = 'Colour Their Billboard', Default = true })
 local PunishBody = PunishGrp:AddLabel('nothing open', true)
 PunishGrp:AddToggle('BLC_DamageFeed', { Text = 'Damage feed', Default = true,
     Tooltip = 'Reads your own RecentDamage and RecentDamageDealer values, which the server writes into your Settings folder.' })
 local DamageBody = PunishGrp:AddLabel('no damage seen yet', true)
 
-BoxGrp:AddToggle('BLC_Hitboxes', { Text = 'Show hitboxes', Default = false,
-    Tooltip = 'The game builds every hitbox as a Part named Hitbox in workspace.Debris at Transparency 1 (GameManager.hitBoxCreate). This makes those parts visible as they are: the real size, the real position, no guessing.' })
+BoxGrp:AddToggle('BLC_Hitboxes', { Text = 'Hitboxes', Default = false,
+    -- The game builds every hitbox as a Part named Hitbox in workspace.Debris at
+    -- Transparency 1 (GameManager.hitBoxCreate). This makes those parts visible
+    -- as they are: the real size, the real position, no guessing.
+    Tooltip = 'Draw the game\'s own hitboxes' })
 BoxGrp:AddSlider('BLC_BoxTransparency', { Text = 'Fill transparency', Default = 0.75, Min = 0, Max = 1, Rounding = 2 })
 BoxGrp:AddToggle('BLC_BoxOutline', { Text = 'Outline them', Default = true })
-BoxGrp:AddToggle('BLC_BoxWarn', { Text = 'Colour one red while it covers me', Default = true })
+BoxGrp:AddToggle('BLC_BoxWarn', { Text = 'Colour The One On Me', Default = true })
 local BoxStatus = BoxGrp:AddLabel('none seen yet', true)
 
 local TimeBody = TimeGrp:AddLabel('reading GameManager...', true)
-TimeGrp:AddToggle('BLC_TimeLive', { Text = 'Re-read every 5 seconds', Default = false,
+TimeGrp:AddToggle('BLC_TimeLive', { Text = 'Re-read Live', Default = false,
     Tooltip = 'Off: read once at load. On: pick up a change the developers push without a rejoin.' })
 
 ProbeGrp:AddLabel('The block-start call is not in the dump because the decompiler refused the key-down handler ("irreducible bytecode cannot be decompiled safely" at ClientGui.LocalScript L12452). The call itself is still in the bytecode. This reads the string constants out of that function so the name can be recovered.', true)
@@ -503,7 +509,7 @@ local ProbeStatus = ProbeGrp:AddLabel('not run', true)
 -- ---------------------------------------------------------------
 local hook = (type(getgenv) == 'function' and getgenv() or _G).__YazuBloodlinesHook
 
-JutsuGrp:AddToggle('BLC_JutsuAim', { Text = 'Jutsu aim (silent)', Default = false,
+JutsuGrp:AddToggle('BLC_JutsuAim', { Text = 'Jutsu', Default = false,
     Tooltip = 'Points the stored aim at your target only while you are charging, holding or casting. Your camera does not move.' })
 JutsuGrp:AddToggle('BLC_JutsuPlayers', { Text = 'Players', Default = true })
 JutsuGrp:AddToggle('BLC_JutsuNpcs', { Text = 'Combat NPCs', Default = false })
@@ -511,14 +517,16 @@ JutsuGrp:AddDropdown('BLC_JutsuPart', { Text = 'Aim part', Default = 'HumanoidRo
     Values = { 'HumanoidRootPart', 'Head', 'Torso' } })
 JutsuGrp:AddSlider('BLC_JutsuFov', { Text = 'Field of view (degrees)', Default = 60, Min = 5, Max = 180, Rounding = 0 })
 JutsuGrp:AddSlider('BLC_JutsuRange', { Text = 'Range (studs)', Default = 200, Min = 20, Max = 600, Rounding = 0 })
-JutsuGrp:AddSlider('BLC_JutsuBias', { Text = 'Centred vs close (1 = centred only)', Default = 0.7, Min = 0, Max = 1, Rounding = 2 })
+JutsuGrp:AddSlider('BLC_JutsuBias', { Text = 'Centred Vs Close', Default = 0.7, Min = 0, Max = 1, Rounding = 2 })
 JutsuGrp:AddSlider('BLC_JutsuLead', { Text = 'Lead the target (ms)', Default = 0, Min = 0, Max = 400, Rounding = 0,
-    Tooltip = 'Aims where the target is heading. Uncalibrated: nothing in the dump gives projectile speeds, so the right value is per jutsu and has to be felt out.' })
+    -- Aims where the target is heading. Uncalibrated: nothing in the dump gives
+    -- projectile speeds, so the right value is per jutsu and has to be felt out.
+    Tooltip = 'Lead the target with jutsu. Uncalibrated' })
 JutsuGrp:AddToggle('BLC_JutsuSkipGuard', { Text = 'Skip anyone in their perfect window', Default = false,
     Tooltip = 'Reads their own canPerfectBlock value. A jutsu thrown into an open guard window is a wasted jutsu.' })
 local JutsuStatus = JutsuGrp:AddLabel('off', true)
 
-AssistGrp:AddToggle('BLC_AimAssist', { Text = 'Camera aim assist', Default = false,
+AssistGrp:AddToggle('BLC_AimAssist', { Text = 'Aim Assist', Default = false,
     Tooltip = 'Turns the camera toward the target. Visible on your screen and in a recording.' })
 AssistGrp:AddSlider('BLC_AssistStrength', { Text = 'Strength', Default = 0.25, Min = 0.02, Max = 1, Rounding = 2 })
 AssistGrp:AddSlider('BLC_AssistFov', { Text = 'Only inside this many degrees', Default = 35, Min = 5, Max = 180, Rounding = 0 })
@@ -636,7 +644,7 @@ local function loadBook()
 end
 
 local BookBody = BookGrp:AddLabel('empty', true)
-BookGrp:AddToggle('BLC_BookShow', { Text = 'Show the book', Default = true })
+BookGrp:AddToggle('BLC_BookShow', { Text = 'Opponent Book', Default = true })
 BookGrp:AddSlider('BLC_BookMin', { Text = 'Swings before advice', Default = 6, Min = 2, Max = 40, Rounding = 0 })
 BookGrp:AddButton({ Text = 'Save book', Func = function()
     local ok, info = saveBook()
@@ -651,7 +659,7 @@ BookGrp:AddButton({ Text = 'Clear book', Func = function()
     Library:Notify('Book cleared (the saved file is untouched until you save again)', 6)
 end })
 
-BookCfg:AddToggle('BLC_Record', { Text = 'Record opponents', Default = true,
+BookCfg:AddToggle('BLC_Record', { Text = 'Book Recording', Default = true,
     Tooltip = 'Watches each enemy\'s own canPerfectBlock, Blocking and ArmorBroken values and keeps a count per player.' })
 BookCfg:AddToggle('BLC_AutoSave', { Text = 'Save when a record changes', Default = false,
     Tooltip = 'Writes the file at most once every 20 seconds.' })
@@ -1475,13 +1483,19 @@ end })
 local ReachGrp = (Tabs.blCombat or Tabs.combat or Tabs.bloodlines):AddRightGroupbox('Skill reach')
 
 ReachGrp:AddLabel('Only the three skills the client targets itself', true)
-ReachGrp:AddToggle('BLC_Reach', { Text = 'Widen client target selection', Default = false,
-    Tooltip = 'Grows the region the client scans for Lightning Teleport, Flicker Teleport and Instantaneous Swap, and raises the swap range the client reads. The server may still refuse the target.' })
+ReachGrp:AddToggle('BLC_Reach', { Text = 'Skill Reach', Default = false,
+    -- Grows the region the client scans for Lightning Teleport, Flicker Teleport
+    -- and Instantaneous Swap, and raises the swap range the client reads. The
+    -- server may still refuse the target.
+    Tooltip = 'Widen the reach of the teleport skills' })
 ReachGrp:AddSlider('BLC_ReachBox', { Text = 'Scan box multiplier', Default = 3, Min = 1, Max = 12, Rounding = 1,
     Tooltip = 'The game scans 7 studs each way for the teleports and 10 for the swap. 3 makes those 21 and 30.' })
 ReachGrp:AddSlider('BLC_ReachSwap', { Text = 'Instantaneous Swap range multiplier', Default = 2, Min = 1, Max = 8, Rounding = 1 })
-ReachGrp:AddToggle('BLC_ReachAnySkill', { Text = 'Widen for every skill, not just those three', Default = false,
-    Tooltip = 'Off: the region is only grown while one of the three named skills is selected, so nothing else in the game sees a different region. On: every createRegion3 call is grown, which touches other client systems too.' })
+ReachGrp:AddToggle('BLC_ReachAnySkill', { Text = 'Widen Every Skill', Default = false,
+    -- Off: the region is only grown while one of the three named skills is
+    -- selected, so nothing else in the game sees a different region. On: every
+    -- createRegion3 call is grown, which touches other client systems too.
+    Tooltip = 'Widen reach for every skill, not only three' })
 local ReachStatus = ReachGrp:AddLabel('off', true)
 
 local REACH_SKILLS = {

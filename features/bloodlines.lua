@@ -2478,8 +2478,10 @@ State.BloodlinesUI = { Recorder = RecGrp, Reports = DiagGrp }
 local RISKY_IDS = { 'BL_Speed', 'BL_Fly', 'BL_Noclip', 'BL_NoKillBricks', 'BL_MultiJump', 'BL_NoCooldowns', 'BL_SilentAim' }
 State.BloodlinesRiskyIds = RISKY_IDS
 
-GateGrp:AddToggle('BL_UnlockRisky', { Text = 'Unlock risky features', Default = false,
-    Tooltip = 'Speed, Fly, No Clip, No Kill Bricks and the Teleport tab stay locked until this is on. Off again turns them all off. Never saved with a config.' })
+GateGrp:AddToggle('BL_UnlockRisky', { Text = 'Risky Features', Default = false,
+    -- Speed, Fly, No Clip, No Kill Bricks and the Teleport tab stay locked until
+    -- this is on. Off again turns them all off. Never saved with a config.
+    Tooltip = 'Unlock speed, fly, noclip and teleport' })
 GateGrp:AddLabel('Locked: Speed, Fly, No Clip, No Kill Bricks, Multi Jump, Clear client cooldowns, Aim Point, Teleport tab.', true)
 
 -- ================================================================
@@ -2507,7 +2509,7 @@ if DataEvent then
 end
 
 SafeGrp:AddToggle('BL_BlockBan', {
-    Text = 'Block BanMe Reports', Default = true,
+    Text = 'Block BanMe', Default = true,
     Tooltip = 'Drops DataEvent:FireServer("BanMe", ...) from the client anti-cheat. Server-side checks are not visible from the client.',
     Callback = function(state)
         if state and not installHook() then
@@ -2519,7 +2521,11 @@ SafeGrp:AddToggle('BL_BlockBan', {
 })
 SafeGrp:AddToggle('BL_NoFall', {
     Text = 'No Fall Damage', Default = true,
-    Tooltip = 'Two layers. The fall damage is worked out on this client, so the scale it multiplies by is set to zero and the height it starts at is pushed out of reach; the namecall hook still drops the TakeDamage and KillMe calls as a backstop.',
+    -- Two layers. The fall damage is worked out on this client, so the scale it
+    -- multiplies by is set to zero and the height it starts at is pushed out of
+    -- reach; the namecall hook still drops the TakeDamage and KillMe calls as a
+    -- backstop.
+    Tooltip = 'Never take fall damage',
     Callback = function(state)
         if state and not installHook() then
             if Toggles.BL_NoFall then Toggles.BL_NoFall:SetValue(false) end
@@ -2635,21 +2641,24 @@ end
 --  accepts the position jump (BanMe reports are dropped by the hook while Block BanMe Reports is on).
 -- ================================================================
 
-RetreatGrp:AddToggle('BL_AutoSafety', { Text = 'Auto Safety (retreat on low HP)', Default = true,
+RetreatGrp:AddToggle('BL_AutoSafety', { Text = 'Retreat', Default = true,
     Tooltip = 'Teleports to a far platform below the retreat HP and back once healed. Pauses every other mover meanwhile.' })
 RetreatGrp:AddSlider('BL_SafeEnterHP', { Text = 'Retreat Below HP %', Default = 50, Min = 5, Max = 90, Rounding = 0 })
 RetreatGrp:AddSlider('BL_SafeExitHP', { Text = 'Return At HP %', Default = 90, Min = 20, Max = 100, Rounding = 0 })
 RetreatGrp:AddDropdown('BL_SafeMode', { Text = 'Safe Spot', Default = 'Sky above you', Values = { 'Sky above you', 'Far away', 'Saved spot' } })
 RetreatGrp:AddSlider('BL_SafeDistance', { Text = 'Safe Spot Distance (studs)', Default = 3000, Min = 500, Max = 20000, Rounding = 0 })
 RetreatGrp:AddDivider()
-RetreatGrp:AddToggle('BL_AvoidPlayers', { Text = 'Avoid players (flee when one is near)', Default = true,
-    Tooltip = 'When another player gets within range, you go to the Safe Spot and every mover pauses. You come back once they are clear and the minimum time has passed. Fruit and quest trips also skip places with a player near.' })
+RetreatGrp:AddToggle('BL_AvoidPlayers', { Text = 'Avoid Players', Default = true,
+    -- When another player gets within range, you go to the Safe Spot and every
+    -- mover pauses. You come back once they are clear and the minimum time has
+    -- passed. Fruit and quest trips also skip places with a player near.
+    Tooltip = 'Hide at the safe spot when someone is near' })
 RetreatGrp:AddSlider('BL_AvoidRange', { Text = 'Avoid Range (studs)', Default = 150, Min = 30, Max = 600, Rounding = 0,
     Tooltip = 'Uncalibrated. Players farther than the game streams to are not loaded and cannot be seen at all.' })
 RetreatGrp:AddSlider('BL_AvoidMinAway', { Text = 'Minimum Time Away (s)', Default = 8, Min = 2, Max = 90, Rounding = 0 })
 RetreatGrp:AddInput('BL_AvoidIgnore', { Default = '', Text = 'Never avoid (names)', Placeholder = 'friend1, friend2' })
 RetreatGrp:AddDivider()
-RetreatGrp:AddSlider('BL_SafeMaxAway', { Text = 'Max Time Away (s, 0 = until healed)', Default = 0, Min = 0, Max = 600, Rounding = 0 })
+RetreatGrp:AddSlider('BL_SafeMaxAway', { Text = 'Max Time Away', Default = 0, Min = 0, Max = 600, Rounding = 0 })
 
 do
     local safety = rt.safety
@@ -3013,7 +3022,11 @@ do
 end
 
 LocalGrp:AddToggle('BL_NoCooldowns', { Text = 'Clear client cooldowns', Default = false,
-    Tooltip = 'Clears the cooldown flags this client keeps for itself (pickup, drop, grip, dash, keys, rings, accessories, ailments, carry, extraction, debris, chakra feet, commands). The server keeps its own: this only stops your client refusing to ask.' })
+    -- Clears the cooldown flags this client keeps for itself (pickup, drop,
+    -- grip, dash, keys, rings, accessories, ailments, carry, extraction, debris,
+    -- chakra feet, commands). The server keeps its own: this only stops your
+    -- client refusing to ask.
+    Tooltip = 'Clear the client-side cooldown flags' })
 do
     local snapshot = {}
     local function restore()
@@ -3155,10 +3168,13 @@ AimGrp:AddToggle('BL_SilentAim', { Text = 'Aim Point', Default = false,
 AimGrp:AddDropdown('BL_AimTargets', { Text = 'Aim at', Default = 'Players', Values = { 'Players', 'Combat NPCs', 'Both' } })
 AimGrp:AddDropdown('BL_AimPart', { Text = 'Aim part', Default = 'HumanoidRootPart', Values = { 'HumanoidRootPart', 'Head', 'Torso' },
     Tooltip = 'Falls back to the root part when the chosen part is missing.' })
-AimGrp:AddSlider('BL_AimFov', { Text = 'Field of view (degrees from the camera centre)', Default = 40, Min = 5, Max = 180, Rounding = 0 })
+AimGrp:AddSlider('BL_AimFov', { Text = 'Field Of View', Default = 40, Min = 5, Max = 180, Rounding = 0 })
 AimGrp:AddSlider('BL_AimRange', { Text = 'Range (studs)', Default = 150, Min = 20, Max = 600, Rounding = 0 })
-AimGrp:AddSlider('BL_AimLead', { Text = 'Lead the target (ms of its own velocity)', Default = 0, Min = 0, Max = 400, Rounding = 0,
-    Tooltip = 'Aims where the target is heading instead of where it is. 0 = no lead. Uncalibrated: the right value depends on the skill, and nothing in the dump gives projectile speeds.' })
+AimGrp:AddSlider('BL_AimLead', { Text = 'Lead The Target', Default = 0, Min = 0, Max = 400, Rounding = 0,
+    -- Aims where the target is heading instead of where it is. 0 = no lead.
+    -- Uncalibrated: the right value depends on the skill, and nothing in the
+    -- dump gives projectile speeds.
+    Tooltip = 'Lead the target. Uncalibrated' })
 AimGrp:AddToggle('BL_AimKnocked', { Text = 'Skip knocked targets', Default = true,
     Tooltip = 'Reads the target\'s own Settings.Knocked flag.' })
 local AimStatus = AimGrp:AddLabel('Aim: off', true)
@@ -3605,9 +3621,17 @@ State.BloodlinesNpcProfile = profileFor
 --  (rt.tryMove); a retreat from Auto Safety pauses all of them without turning them off.
 -- ================================================================
 
+-- The master switch goes first, named after the card, which is named after
+-- the page. rin could not find this: it was called "Auto Farm (Combat NPCs)"
+-- and sat twenty-second in the card, under every setting that tunes it.
+FarmGrp:AddToggle('BL_AutoFarm', { Text = 'Boss Farm', Default = false,
+    Tooltip = 'Fight Combat NPCs on a loop' })
 FarmGrp:AddLabel('Targets: Workspace models whose NPC value is Combat.', true)
 FarmGrp:AddInput('BL_Weapon', { Default = '', Text = 'Weapon to hold', Placeholder = 'e.g. Greatsword, Kunai',
-    Tooltip = 'A comma list is a priority order: the first one you actually have gets equipped. Empty = whatever is already in hand. Falls back through the list, then leaves your weapon alone.' })
+    -- A comma list is a priority order: the first one you actually have gets
+    -- equipped. Empty = whatever is already in hand. Falls back through the
+    -- list, then leaves your weapon alone.
+    Tooltip = 'Weapon to hold, first one you own' })
 FarmGrp:AddButton({ Text = "Identify the nearest enemy", Func = function()
     local _, _, root = getCharacter()
     local best, bestDist
@@ -3623,55 +3647,79 @@ FarmGrp:AddButton({ Text = "Identify the nearest enemy", Func = function()
         Library:Notify('No Combat NPC loaded near you.', 4)
     end
 end })
-FarmGrp:AddToggle('BL_UseGameRanges', { Text = "Use the game's own reach numbers", Default = true,
+FarmGrp:AddToggle('BL_UseGameRanges', { Text = 'Use Game Reach', Default = true,
     Tooltip = "Reads AttackRange and MaxDistanceFromSpawn out of GameManager.NPC so the perch height and engage range fit each enemy. Your sliders stay as the floor; the derived value is used only when it is larger." })
-FarmGrp:AddToggle('BL_Platform', { Text = 'Stand on a hidden platform while floating', Default = true,
+FarmGrp:AddToggle('BL_Platform', { Text = 'Hidden Platform', Default = true,
     Tooltip = "The game bans a rising character with nothing under it for five seconds (Offense 2E). A thin invisible part spawned below you is 'something under you', so the timer never starts. Removed when the farm stops." })
-FarmGrp:AddInput('BL_TargetFilter', { Default = '', Text = 'Only target names containing', Placeholder = 'empty = any Combat NPC; a, b = several',
+FarmGrp:AddInput('BL_TargetFilter', { Default = '', Text = 'Only These Names', Placeholder = 'empty = any Combat NPC; a, b = several',
     Tooltip = 'A comma list works: "Manda, Barbarian". Empty = every Combat NPC.' })
-FarmGrp:AddInput('BL_PriorityNames', { Default = '', Text = 'My quest targets (kill these first)', Placeholder = 'Manda, Cratos, Bandit',
-    Tooltip = 'Names (or parts of names) of the Combat NPCs your quests ask for. Whenever one of them is loaded, it is picked before any other mob.' })
-FarmGrp:AddToggle('BL_PriorityOnly', { Text = 'Skip every other mob when none of mine is loaded', Default = true,
+FarmGrp:AddInput('BL_PriorityNames', { Default = '', Text = 'Quest Targets', Placeholder = 'Manda, Cratos, Bandit',
+    -- Names (or parts of names) of the Combat NPCs your quests ask for. Whenever
+    -- one of them is loaded, it is picked before any other mob.
+    Tooltip = 'Kill these first when they are loaded' })
+FarmGrp:AddToggle('BL_PriorityOnly', { Text = 'Quest Targets Only', Default = true,
     Tooltip = 'Only used when "My quest targets" is not empty. Off = fall back to the nearest Combat NPC.' })
-FarmGrp:AddSlider('BL_AttackInterval', { Text = 'Attack / Reposition Interval (s) - uncalibrated', Default = 0.4, Min = 0.1, Max = 2, Rounding = 2 })
-FarmGrp:AddSlider('BL_HeavyEvery', { Text = 'Heavy attack every N swings (0 = never)', Default = 5, Min = 0, Max = 10, Rounding = 0,
+FarmGrp:AddSlider('BL_AttackInterval', { Text = 'Attack Interval', Default = 0.4, Min = 0.1, Max = 2, Rounding = 2 })
+FarmGrp:AddSlider('BL_HeavyEvery', { Text = 'Heavy Every N Swings', Default = 5, Min = 0, Max = 10, Rounding = 0,
     Tooltip = 'A heavy swing is the same call with "Ground" and "HeavyAttack" instead of "NormalAttack" (client L4718). 0 keeps every swing normal.' })
-FarmGrp:AddToggle('BL_IgnoreAttackGate', { Text = 'Ignore the client attack gate', Default = false,
-    Tooltip = 'Off (recommended): a swing is only sent when the game itself would allow one - no skill running, no melee or heavy cooldown, not stunned, blocking, gripping, knocked, dashing or occupied. On: send regardless.' })
-FarmGrp:AddSlider('BL_StandDistance', { Text = 'Stand Distance (studs) - uncalibrated', Default = 5, Min = 2, Max = 15, Rounding = 1 })
+FarmGrp:AddToggle('BL_IgnoreAttackGate', { Text = 'Ignore Attack Gate', Default = false,
+    -- Off (recommended): a swing is only sent when the game itself would allow
+    -- one - no skill running, no melee or heavy cooldown, not stunned, blocking,
+    -- gripping, knocked, dashing or occupied. On: send regardless.
+    Tooltip = 'Swing even when the game would refuse' })
+FarmGrp:AddSlider('BL_StandDistance', { Text = 'Stand Distance', Default = 5, Min = 2, Max = 15, Rounding = 1 })
 FarmGrp:AddSlider('BL_StandHeight', { Text = 'Stand Height Offset', Default = 0, Min = -5, Max = 10, Rounding = 1 })
 FarmGrp:AddDropdown('BL_StandMode', { Text = 'Stand Position', Default = 'Hover', Values = { 'Behind', 'Front', 'Left', 'Right', 'Orbit', 'Hover' },
-    Tooltip = 'Relative to the way the target faces. Behind is the way past a held block, if the block is directional (UNVERIFIED). Hover floats above and behind the target, facing it. The game bans (Offense 2E) for being airborne over 5 s with no ground within 9 studs below, so Hover keeps ground under you (see the Anti-Cheat dump).' })
-FarmGrp:AddToggle('BL_SmoothFollow', { Text = 'Smooth Follow (every frame, no stop-motion)', Default = true,
+    -- Relative to the way the target faces. Behind is the way past a held block,
+    -- if the block is directional (UNVERIFIED). Hover floats above and behind
+    -- the target, facing it. The game bans (Offense 2E) for being airborne over
+    -- 5 s with no ground within 9 studs below, so Hover keeps ground under you
+    -- (see the Anti-Cheat dump).
+    Tooltip = 'Where to stand relative to the target' })
+FarmGrp:AddToggle('BL_SmoothFollow', { Text = 'Smooth Follow', Default = true,
     Tooltip = 'Moves a little every frame toward the stand spot and keeps facing the target. Off = old behaviour: one teleport per interval.' })
-FarmGrp:AddSlider('BL_FollowSpeed', { Text = 'Follow Speed (studs/s) - uncalibrated', Default = 60, Min = 10, Max = 200, Rounding = 0 })
-FarmGrp:AddSlider('BL_HoverHeight', { Text = 'Hover Height Above Target (studs)', Default = 3, Min = 1, Max = 12, Rounding = 1,
-    Tooltip = 'What you asked for. The game bans (2E) when nothing is within 9 studs below you for 5 s, so the follower measures the ground under the hover spot every frame and lowers it until the ground is within 7.5 studs. Directly above a mob counts as ground.' })
-FarmGrp:AddToggle('BL_HoverAim', { Text = 'Hover: tilt to aim at the target (off = stay upright, turn to face it)', Default = true,
+FarmGrp:AddSlider('BL_FollowSpeed', { Text = 'Follow Speed', Default = 60, Min = 10, Max = 200, Rounding = 0 })
+FarmGrp:AddSlider('BL_HoverHeight', { Text = 'Hover Height', Default = 3, Min = 1, Max = 12, Rounding = 1,
+    -- What you asked for. The game bans (2E) when nothing is within 9 studs
+    -- below you for 5 s, so the follower measures the ground under the hover
+    -- spot every frame and lowers it until the ground is within 7.5 studs.
+    -- Directly above a mob counts as ground.
+    Tooltip = 'Keep ground under you so 2E never fires' })
+FarmGrp:AddToggle('BL_HoverAim', { Text = 'Tilt To Aim', Default = true,
     Tooltip = 'Faces the target\'s body, not just its direction on the ground. Off = turns left/right only.' })
-FarmGrp:AddToggle('BL_IdleHigh', { Text = 'Float high when not attacking', Default = true,
-    Tooltip = 'While Auto Farm / Auto Target is on and there is no target to hit (between mobs, waiting, nothing loaded), you are lifted this high above the ground. You come down to the stand spot only when a target is picked, and swings are only sent from inside the attack reach. Turning Auto Farm off lowers you to the ground first. The game\'s airborne check (Offense 2E) is dropped on the way out by Block BanMe Reports, which this switches on; whether the server also checks height is UNVERIFIED.' })
-FarmGrp:AddSlider('BL_IdleHeight', { Text = 'Idle float height above ground (studs)', Default = 120, Min = 20, Max = 400, Rounding = 0 })
-FarmGrp:AddSlider('BL_PerchHeight', { Text = 'Perch height above the target while not striking (studs)', Default = 60, Min = 15, Max = 200, Rounding = 0,
+FarmGrp:AddToggle('BL_IdleHigh', { Text = 'Float When Idle', Default = true,
+    -- While Auto Farm / Auto Target is on and there is no target to hit (between
+    -- mobs, waiting, nothing loaded), you are lifted this high above the ground.
+    -- You come down to the stand spot only when a target is picked, and swings
+    -- are only sent from inside the attack reach. Turning Auto Farm off lowers
+    -- you to the ground first. The game's airborne check (Offense 2E) is dropped
+    -- on the way out by Block BanMe Reports, which this switches on; whether the
+    -- server also checks height is UNVERIFIED.
+    Tooltip = 'How high you float with no target' })
+FarmGrp:AddSlider('BL_IdleHeight', { Text = 'Idle Height', Default = 120, Min = 20, Max = 400, Rounding = 0 })
+FarmGrp:AddSlider('BL_PerchHeight', { Text = 'Perch Height', Default = 60, Min = 15, Max = 200, Rounding = 0,
     Tooltip = 'Between swings you wait this high above the enemy (and PerchOffset to the side) and drop onto it only to swing.' })
 FarmGrp:AddSlider('BL_PerchOffset', { Text = 'Perch sideways offset (studs)', Default = 14, Min = 0, Max = 40, Rounding = 0,
     Tooltip = 'Keeps you off the spot where a jumping enemy lands for its ground slam.' })
-FarmGrp:AddSlider('BL_StrikeSpeed', { Text = 'Strike / retreat speed (studs/s) - uncalibrated', Default = 250, Min = 60, Max = 600, Rounding = 0 })
-FarmGrp:AddToggle('BL_FarmNoclip', { Text = 'No collision with enemies while farming', Default = true,
-    Tooltip = 'Turns off collision on your character while Auto Farm / Auto Target runs, so a jumping enemy cannot land on you and treat you as ground. Whether the game still counts you as standing there is UNVERIFIED.' })
+FarmGrp:AddSlider('BL_StrikeSpeed', { Text = 'Strike Speed', Default = 250, Min = 60, Max = 600, Rounding = 0 })
+FarmGrp:AddToggle('BL_FarmNoclip', { Text = 'No Enemy Collision', Default = true,
+    -- Turns off collision on your character while Auto Farm / Auto Target runs,
+    -- so a jumping enemy cannot land on you and treat you as ground. Whether the
+    -- game still counts you as standing there is UNVERIFIED.
+    Tooltip = 'Enemies cannot land on you while farming' })
 FarmGrp:AddSlider('BL_IdleEngageRange', { Text = 'Swing only within (studs) while floating', Default = 30, Min = 8, Max = 80, Rounding = 0 })
 FarmGrp:AddSlider('BL_HoverOffset', { Text = 'Hover Horizontal Offset (studs)', Default = 2, Min = 0, Max = 10, Rounding = 1 })
 FarmGrp:AddSlider('BL_OrbitSpeed', { Text = 'Orbit Speed (deg/s)', Default = 180, Min = 30, Max = 720, Rounding = 0 })
 FarmGrp:AddDropdown('BL_TargetPriority', { Text = 'Target Priority', Default = 'Nearest', Values = { 'Nearest', 'Lowest Health' } })
-FarmGrp:AddSlider('BL_MaxTargetDistance', { Text = 'Max Target Distance (0 = any)', Default = 0, Min = 0, Max = 3000, Rounding = 0 })
+FarmGrp:AddSlider('BL_MaxTargetDistance', { Text = 'Max Target Distance', Default = 0, Min = 0, Max = 3000, Rounding = 0 })
 
-FarmGrp:AddToggle('BL_AutoAttack', { Text = 'Auto Attack (no movement)', Default = false })
-FarmGrp:AddToggle('BL_AutoFarm', { Text = 'Auto Farm (Combat NPCs)', Default = false,
-    Tooltip = 'Moves next to the target, faces it, swings. Travels back to remembered spawns or the farm anchor when none is loaded. Untested in game.' })
-FarmGrp:AddToggle('BL_FinishKnocked', { Text = 'Finish targets: grip, then collect drops', Default = true,
-    Tooltip = 'When the Auto Farm target is knocked, grips it; when it is gone (gripped, killed or despawned), collects loose items nearby before the next target.' })
-FarmGrp:AddSlider('BL_DropWait', { Text = 'Wait For Drops (s)', Default = 3, Min = 0.5, Max = 8, Rounding = 1 })
-FarmGrp:AddSlider('BL_DropRange', { Text = 'Drop Pickup Range (studs)', Default = 60, Min = 10, Max = 200, Rounding = 0 })
+FarmGrp:AddToggle('BL_AutoAttack', { Text = 'Auto Attack', Default = false })
+FarmGrp:AddToggle('BL_FinishKnocked', { Text = 'Finish And Collect', Default = true,
+    -- When the Auto Farm target is knocked, grips it; when it is gone (gripped,
+    -- killed or despawned), collects loose items nearby before the next target.
+    Tooltip = 'Grip the target, then collect its drops' })
+FarmGrp:AddSlider('BL_DropWait', { Text = 'Wait For Drops', Default = 3, Min = 0.5, Max = 8, Rounding = 1 })
+FarmGrp:AddSlider('BL_DropRange', { Text = 'Pickup Range', Default = 60, Min = 10, Max = 200, Rounding = 0 })
 FarmGrp:AddButton({ Text = 'Target Filter: Manda', Func = function()
     Options.BL_TargetFilter:SetValue('Manda')
     Library:Notify('Auto Farm now only targets Combat NPCs with "Manda" in the name')
@@ -3689,15 +3737,15 @@ TargetGrp:AddToggle('BL_AutoTarget', { Text = 'Auto Target Player', Default = fa
     Tooltip = 'Same engine as Auto Farm, but the targets are other players. Turns Auto Farm off. Untested in game.' })
 TargetGrp:AddInput('BL_PlayerIgnore', { Default = '', Text = 'Ignore player names', Placeholder = 'name, name' })
 TargetGrp:AddToggle('BL_PlayerSkipFriends', { Text = 'Skip Friends', Default = true })
-TargetGrp:AddToggle('BL_AutoGrip', { Text = 'Auto Grip (knocked targets)', Default = false,
+TargetGrp:AddToggle('BL_AutoGrip', { Text = 'Auto Grip', Default = false,
     Tooltip = 'Moves next to a knocked target and fires Grip. NPCs: Settings.Knocked. Players: unknown flag, see the HP setting.' })
-TargetGrp:AddToggle('BL_GripAnyNpc', { Text = 'Grip any NPC type once it is knocked', Default = true,
+TargetGrp:AddToggle('BL_GripAnyNpc', { Text = 'Grip Any NPC', Default = true,
     Tooltip = 'Quest targets are not always Combat NPCs. Only NPCs whose Settings.Knocked is true are considered.' })
 TargetGrp:AddToggle('BL_GripNpcs', { Text = 'Grip Combat NPCs', Default = true })
 TargetGrp:AddToggle('BL_GripPlayers', { Text = 'Grip Players', Default = true })
 TargetGrp:AddSlider('BL_GripRange', { Text = 'Grip Search Range (studs)', Default = 80, Min = 10, Max = 500, Rounding = 0 })
 TargetGrp:AddSlider('BL_GripDistance', { Text = 'Grip Stand Distance (studs) - uncalibrated', Default = 4, Min = 1, Max = 10, Rounding = 1 })
-TargetGrp:AddSlider('BL_GripPlayerHP', { Text = 'Player Counts As Knocked Below HP % - uncalibrated', Default = 15, Min = 1, Max = 50, Rounding = 0 })
+TargetGrp:AddSlider('BL_GripPlayerHP', { Text = 'Knocked Below HP %', Default = 15, Min = 1, Max = 50, Rounding = 0 })
 
 do
     local combatRun = { npc = 0, player = 0 }
@@ -4414,41 +4462,73 @@ ParryGrp:AddSlider('BL_ParryRange', { Text = 'Trigger Range (studs)', Default = 
 ParryGrp:AddToggle('BL_ParryFacing', { Text = 'Only when the enemy faces me', Default = true })
 ParryGrp:AddSlider('BL_ParryDelay', { Text = 'Delay After Trigger (s) - uncalibrated', Default = 0, Min = 0, Max = 1, Rounding = 2 })
 ParryGrp:AddSlider('BL_ParryHold', { Text = 'Hold Block (s) - uncalibrated', Default = 0.45, Min = 0.1, Max = 3.5, Rounding = 2 })
-ParryGrp:AddToggle('BL_ParryHoldAnim', { Text = 'Hold until the animation ends (max 3.5 s)', Default = true,
-    Tooltip = 'Recording: Manda\'s hits land 1.2 to 2.9 s after its attack animation starts, so a 0.45 s block is over before they arrive.' })
-ParryGrp:AddToggle('BL_ParryPlayers', { Text = 'Also parry other players', Default = false })
-ParryGrp:AddToggle('BL_ParryLearn', { Text = 'Learn attack animations from hits I take', Default = true })
+ParryGrp:AddToggle('BL_ParryHoldAnim', { Text = 'Hold Until It Ends', Default = true,
+    -- Recording: Manda's hits land 1.2 to 2.9 s after its attack animation
+    -- starts, so a 0.45 s block is over before they arrive.
+    Tooltip = 'Measured: Manda hits 1.2 to 2.9 s after the animation' })
+ParryGrp:AddToggle('BL_ParryPlayers', { Text = 'Parry Players', Default = false })
+ParryGrp:AddToggle('BL_ParryLearn', { Text = 'Learn From My Hits', Default = true })
 ParryGrp:AddInput('BL_ParryInclude', { Default = '', Text = 'Always parry animation ids', Placeholder = '123456, 789012' })
 ParryGrp:AddInput('BL_ParryExclude', { Default = '', Text = 'Never parry animation ids', Placeholder = '123456, 789012' })
 local PARRY_MODE_SMART, PARRY_MODE_PERFECT, PARRY_MODE_REGULAR = 'Smart (perfect, else regular)', 'Perfect only', 'Regular only'
 ParryGrp:AddDropdown('BL_ParryMode', { Text = 'Block Type', Default = PARRY_MODE_SMART,
     Values = { PARRY_MODE_SMART, PARRY_MODE_PERFECT, PARRY_MODE_REGULAR },
-    Tooltip = 'Regular block: held up around the attack, takes less damage. Perfect block: Block raised just before the hit lands (inside about 0.6 s of the call), which stuns the attacker. Smart: perfect once it knows that animation\'s timing (learned from the hits and guards you take, saved between sessions), a regular block until then. Perfect only: skips animations whose timing is not learned yet. Regular only: never uses timing.' })
+    -- Regular block: held up around the attack, takes less damage. Perfect
+    -- block: Block raised just before the hit lands (inside about 0.6 s of the
+    -- call), which stuns the attacker. Smart: perfect once it knows that
+    -- animation's timing (learned from the hits and guards you take, saved
+    -- between sessions), a regular block until then. Perfect only: skips
+    -- animations whose timing is not learned yet. Regular only: never uses
+    -- timing.
+    Tooltip = 'Regular block, or the tighter perfect block' })
 ParryGrp:AddToggle('BL_ParryFace', { Text = 'Face the attacker when blocking', Default = true,
-    Tooltip = 'The study notes say blocks only work when you face the attacker. Turns your character toward the enemy (no movement) as the block goes up.' })
-ParryGrp:AddToggle('BL_ParryOnMelee', { Text = 'Trigger: enemy MeleeCooldown on (never fired in the log)', Default = false })
+    -- The study notes say blocks only work when you face the attacker. Turns
+    -- your character toward the enemy (no movement) as the block goes up.
+    Tooltip = 'Turn to face the attacker when blocking' })
+ParryGrp:AddToggle('BL_ParryOnMelee', { Text = 'Trigger On MeleeCooldown', Default = false })
 ParryGrp:AddToggle('BL_ParryOnSkill', { Text = 'Trigger: enemy CurrentSkill set', Default = true })
 ParryGrp:AddToggle('BL_ParryLog', { Text = 'Log animations, hits and my blocks', Default = true })
-ParryGrp:AddToggle('BL_ParryProjectiles', { Text = 'Parry projectiles (kunai, fireballs, jutsu)', Default = true,
-    Tooltip = 'Watches moving things in Workspace.Debris (where the server puts projectiles, e.g. SmallFireball<owner>, <owner>Hirudora, WaterDragonHead). When one is on course for you it raises Block so the hit lands about "lead" seconds after the call, inside the perfect window. The game\'s own skill code lets the perfect block work on projectiles that carry the CanBePerfectBlocked flag. Needs Auto Parry on. Untested in game.' })
-ParryGrp:AddSlider('BL_ProjLead', { Text = 'Projectile: block this long before impact (s)', Default = 0.3, Min = 0.1, Max = 0.55, Rounding = 2 })
+ParryGrp:AddToggle('BL_ParryProjectiles', { Text = 'Parry Projectiles', Default = true,
+    -- Watches moving things in Workspace.Debris (where the server puts
+    -- projectiles, e.g. SmallFireball<owner>, <owner>Hirudora, WaterDragonHead).
+    -- When one is on course for you it raises Block so the hit lands about
+    -- "lead" seconds after the call, inside the perfect window. The game's own
+    -- skill code lets the perfect block work on projectiles that carry the
+    -- CanBePerfectBlocked flag. Needs Auto Parry on. Untested in game.
+    Tooltip = 'Parry thrown projectiles, not just melee' })
+ParryGrp:AddSlider('BL_ProjLead', { Text = 'Projectile Lead', Default = 0.3, Min = 0.1, Max = 0.55, Rounding = 2 })
 ParryGrp:AddSlider('BL_ProjLatency', { Text = 'Projectile: network allowance (s)', Default = 0.08, Min = 0, Max = 0.4, Rounding = 2,
     Tooltip = 'The Block call takes about this long to reach the server, so it is sent this much earlier. Uncalibrated.' })
-ParryGrp:AddSlider('BL_ProjRadius', { Text = 'Projectile: counts as a hit within (studs)', Default = 6, Min = 2, Max = 20, Rounding = 0 })
+ParryGrp:AddSlider('BL_ProjRadius', { Text = 'Projectile Radius', Default = 6, Min = 2, Max = 20, Rounding = 0 })
 ParryGrp:AddSlider('BL_ProjMinSpeed', { Text = 'Projectile: ignore slower than (studs/s)', Default = 25, Min = 5, Max = 120, Rounding = 0 })
 ParryGrp:AddInput('BL_ProjExclude', { Default = '', Text = 'Projectile names to ignore', Placeholder = 'Rock, Debris' })
 ParryGrp:AddToggle('BL_ParryGoodOnly', { Text = 'Train only from good outcomes', Default = true,
-    Tooltip = 'Timing samples and lead changes come only from blocks that worked (perfect or regular guard), mine and other players\'. Hits taken with no block, broken guards and unblocked hits seen on others are never trained on. Trade-off: an animation whose block keeps failing stops improving.' })
-ParryGrp:AddToggle('BL_ParryWorld', { Text = 'Learn timings from everyone nearby', Default = true,
-    Tooltip = 'Watches the animations of other players and NPCs around you and the hits that land on other players, and adds their timing to the same model as your own hits. Skips a hit when several fighters are close together. Untested in game.' })
-ParryGrp:AddSlider('BL_ParryWorldRange', { Text = 'Server learning range (studs, 0 = everyone loaded)', Default = 0, Min = 0, Max = 3000, Rounding = 0,
+    -- Timing samples and lead changes come only from blocks that worked (perfect
+    -- or regular guard), mine and other players'. Hits taken with no block,
+    -- broken guards and unblocked hits seen on others are never trained on.
+    -- Trade-off: an animation whose block keeps failing stops improving.
+    Tooltip = 'Only learn from blocks that worked' })
+ParryGrp:AddToggle('BL_ParryWorld', { Text = 'Learn From Everyone', Default = true,
+    -- Watches the animations of other players and NPCs around you and the hits
+    -- that land on other players, and adds their timing to the same model as
+    -- your own hits. Skips a hit when several fighters are close together.
+    -- Untested in game.
+    Tooltip = 'Learn timings from everyone, not just you' })
+ParryGrp:AddSlider('BL_ParryWorldRange', { Text = 'Learning Range', Default = 0, Min = 0, Max = 3000, Rounding = 0,
     Tooltip = 'The server only streams characters near you (StreamingEnabled), so "everyone" means everyone your client currently has loaded, nearest first, up to 150.' })
 ParryGrp:AddSlider('BL_ParryWorldReach', { Text = 'Attacker to victim reach (studs)', Default = 30, Min = 8, Max = 80, Rounding = 0,
     Tooltip = 'How far an attacker may be from the victim when a hit is credited to its animation. Smaller = fewer wrong guesses.' })
-ParryGrp:AddToggle('BL_ParryKnowledge', { Text = 'Log everyone\'s blocks, perfect blocks and hits', Default = true,
-    Tooltip = 'Records block starts (PBCooldown), perfect/regular/broken guards and unblocked hits for every watched character, per animation. Saved to YazuDumper/BL_ParryKnowledge_latest.txt every 2 minutes. Perfect vs regular is inferred from timing.' })
-ParryGrp:AddToggle('BL_FireDash', { Text = 'Dash to put myself out when on fire', Default = true,
-    Tooltip = 'When ReplicatedStorage.Ailments[me].Fire exists, presses the game\'s own dash (Q, holding W if you are standing still); the game then sends RemoveFireAilment itself. Untested in game.' })
+ParryGrp:AddToggle('BL_ParryKnowledge', { Text = 'Log Everyone', Default = true,
+    -- Records block starts (PBCooldown), perfect/regular/broken guards and
+    -- unblocked hits for every watched character, per animation. Saved to
+    -- YazuDumper/BL_ParryKnowledge_latest.txt every 2 minutes. Perfect vs
+    -- regular is inferred from timing.
+    Tooltip = 'Record every block and hit for learning' })
+ParryGrp:AddToggle('BL_FireDash', { Text = 'Dash Out Of Fire', Default = true,
+    -- When ReplicatedStorage.Ailments[me].Fire exists, presses the game's own
+    -- dash (Q, holding W if you are standing still); the game then sends
+    -- RemoveFireAilment itself. Untested in game.
+    Tooltip = 'Dash to put out a fire' })
 ParryGrp:AddDropdown('BL_FireDashMode', { Text = 'Fire put-out method', Default = 'Real dash, then remove ailment',
     Values = { 'Real dash, then remove ailment', 'Remove-ailment remote only' } })
 
@@ -5121,7 +5201,10 @@ do
     local loaded = loadModel()
     if loaded > 0 then Library:Notify('Auto Parry: loaded ' .. loaded .. ' trained animations') end
 
-    ParryGrp:AddButton({ Text = 'Clean Parry Model', Tooltip = 'Drops timing samples far from each animation\'s main cluster, resets the leads that bad outcomes moved, and removes animations left with under 2 samples. Run it once on a model trained before good-outcomes-only.', Func = function()
+    -- Drops timing samples far from each animation's main cluster, resets the
+    -- leads that bad outcomes moved, and removes animations left with under 2
+    -- samples. Run it once on a model trained before good-outcomes-only.
+    ParryGrp:AddButton({ Text = 'Clean Parry Model', Tooltip = 'Throw away the samples that do not agree', Func = function()
         local before, removed, dropped, n = 0, 0, 0, 0
         for id, profile in pairs(parry.model) do
             before = before + 1
@@ -5591,7 +5674,7 @@ local function spacer(group, title)
     if title then group:AddLabel(title) end
 end
 spacer(EspGrp, 'Player labels')
-EspGrp:AddToggle('BL_EspSmart', { Text = 'Smart player ESP', Default = true,
+EspGrp:AddToggle('BL_EspSmart', { Text = 'Player ESP', Default = true,
     Tooltip = 'Players: full detail only when near, highlights only on the nearest few, friends green, hurt players orange.' })
 EspGrp:AddToggle('BL_EspClan', { Text = 'Show player clan', Default = true,
     Tooltip = 'Read from the answer the game itself gets for GetPlayerList (needs the namecall hook; no extra requests are sent).',
@@ -5603,10 +5686,12 @@ EspGrp:AddToggle('BL_EspChakraBar', { Text = 'Show chakra', Default = true,
 EspGrp:AddToggle('BL_EspBlood', { Text = 'Show blood', Default = true,
     Tooltip = 'Players\' Backpack.blood value (0 on the probed player). UNVERIFIED: that this is the blood bar the notes describe.' })
 EspGrp:AddToggle('BL_EspBloodline', { Text = 'Show player bloodline', Default = true,
-    Tooltip = 'Read from the boolean attribute on the player character that is true (eight names seen in recordings). "?" = none of them is set yet.' })
+    -- Read from the boolean attribute on the player character that is true
+    -- (eight names seen in recordings). "?" = none of them is set yet.
+    Tooltip = 'Which state the character is in' })
 spacer(EspGrp, 'Detail and distance')
 EspGrp:AddSlider('BL_EspDetail', { Text = 'Full Detail Within (studs)', Default = 150, Min = 20, Max = 1000, Rounding = 0 })
-EspGrp:AddSlider('BL_EspMaxHighlights', { Text = 'Highlight Nearest Players', Default = 8, Min = 1, Max = 30, Rounding = 0 })
+EspGrp:AddSlider('BL_EspMaxHighlights', { Text = 'Highlight Nearest', Default = 8, Min = 1, Max = 30, Rounding = 0 })
 spacer(EspGrp, 'NPC labels')
 EspGrp:AddToggle('BL_EspStatus', { Text = 'NPC Status (stun, block, skill)', Default = true })
 EspGrp:AddSlider('BL_EspDistance', { Text = 'Max Distance', Default = 1000, Min = 100, Max = 5000, Rounding = 0 })
@@ -6076,7 +6161,7 @@ end
 
 UtilGrp:AddInput('BL_HarvestFilter', { Default = '', Text = 'Harvest name contains', Placeholder = 'empty = any item' })
 UtilGrp:AddSlider('BL_HarvestInterval', { Text = 'Harvest Interval (s) - uncalibrated', Default = 1.5, Min = 0.5, Max = 5, Rounding = 1 })
-UtilGrp:AddSlider('BL_HarvestSkip', { Text = 'Skip Collected Item For (s) - uncalibrated', Default = 30, Min = 0, Max = 300, Rounding = 0 })
+UtilGrp:AddSlider('BL_HarvestSkip', { Text = 'Skip Collected For', Default = 30, Min = 0, Max = 300, Rounding = 0 })
 UtilGrp:AddSlider('BL_HarvestAttempts', { Text = 'Pickup Attempts Per Item', Default = 4, Min = 1, Max = 10, Rounding = 0 })
 UtilGrp:AddSlider('BL_HarvestVerify', { Text = 'Wait For Item To Change (s)', Default = 1.2, Min = 0.3, Max = 4, Rounding = 1 })
 UtilGrp:AddSlider('BL_HarvestFailCooldown', { Text = 'Retry Failed Item After (s)', Default = 20, Min = 3, Max = 300, Rounding = 0 })
@@ -6376,7 +6461,7 @@ UtilGrp:AddButton({ Text = 'Harvest Nearest Item', Func = function()
     if not acted then Library:Notify('No harvestable item loaded (StreamingEnabled hides far ones)')
     elseif not ok then Library:Notify('Item did not change after the attempts; see Save Collect Log') end
 end })
-UtilGrp:AddToggle('BL_AutoHarvest', { Text = 'Auto Harvest (verified pickup)', Default = false,
+UtilGrp:AddToggle('BL_AutoHarvest', { Text = 'Item Farm', Default = false,
     Tooltip = 'Moves next to the item, fires the click, waits for the item to change, retries. Untested in game.' })
 
 do
@@ -6415,9 +6500,12 @@ end
 -- ---------------- Loot drops (includes quest rewards and other players' drops) ----------------
 UtilGrp:AddSlider('BL_LootInterval', { Text = 'Loot Interval (s)', Default = 1, Min = 0.3, Max = 5, Rounding = 1 })
 UtilGrp:AddInput('BL_LootIgnore', { Default = '', Text = 'Never pick up (names)', Placeholder = 'empty = take everything',
-    Tooltip = 'Empty = every drop is taken. The progression guide lists Sand Cloud (Gaara) as a rare drop that makes the Desert Master armor, so it is no longer skipped by default.' })
+    -- Empty = every drop is taken. The progression guide lists Sand Cloud
+    -- (Gaara) as a rare drop that makes the Desert Master armor, so it is no
+    -- longer skipped by default.
+    Tooltip = 'Drops to leave on the ground' })
 UtilGrp:AddSlider('BL_LootRange', { Text = 'Loot Range (studs)', Default = 200, Min = 20, Max = 1500, Rounding = 0 })
-UtilGrp:AddToggle('BL_AutoLoot', { Text = 'Auto Loot Drops (verified pickup)', Default = false,
+UtilGrp:AddToggle('BL_AutoLoot', { Text = 'Auto Loot', Default = false,
     Tooltip = 'Picks up loose items: objects with an ID value and an Active flag (the PickUp click handler). Untested in game.' })
 
 local function nearestLoot(maxRange)
@@ -6496,10 +6584,16 @@ end
 
 -- ---------------- Fruits ----------------
 UtilGrp:AddSlider('BL_FruitInterval', { Text = 'Fruit Scan Interval (s)', Default = 3, Min = 1, Max = 30, Rounding = 0 })
-UtilGrp:AddToggle('BL_AutoFruits', { Text = 'Auto Fruits (NearbyFruitsPlease)', Default = false,
-    Tooltip = 'Takes fruit that is in the world (ID + Active, the same objects the game\'s own click handler uses) by walking to it and sending PickUp. The game only lets you take it from under 8 studs, so the trip ends right on top of it.' })
-UtilGrp:AddToggle('BL_FruitRoam', { Text = 'Fruit farm: revisit remembered fruit spots', Default = true,
-    Tooltip = 'Every spot where a fruit was seen is remembered (and saved). When nothing is nearby, the nearest spot not visited for the respawn time is visited next. Fruit trees keep their place; the respawn time is a guess.' })
+UtilGrp:AddToggle('BL_AutoFruits', { Text = 'Auto Fruits', Default = false,
+    -- Takes fruit that is in the world (ID + Active, the same objects the game's
+    -- own click handler uses) by walking to it and sending PickUp. The game only
+    -- lets you take it from under 8 studs, so the trip ends right on top of it.
+    Tooltip = 'Walk to fruit and pick it up' })
+UtilGrp:AddToggle('BL_FruitRoam', { Text = 'Revisit Fruit Spots', Default = true,
+    -- Every spot where a fruit was seen is remembered (and saved). When nothing
+    -- is nearby, the nearest spot not visited for the respawn time is visited
+    -- next. Fruit trees keep their place; the respawn time is a guess.
+    Tooltip = 'Go back to spots where fruit was seen' })
 UtilGrp:AddSlider('BL_FruitRespawn', { Text = 'Fruit Respawn Guess (s)', Default = 180, Min = 30, Max = 1200, Rounding = 0 })
 UtilGrp:AddInput('BL_FruitPriority', { Default = 'Life Up, Chakra Fruit', Text = 'Fruits to take first (name contains)',
     Placeholder = 'Life Up, Chakra',
@@ -6507,7 +6601,12 @@ UtilGrp:AddInput('BL_FruitPriority', { Default = 'Life Up, Chakra Fruit', Text =
 
 UtilGrp:AddInput('BL_FruitNames', { Default = 'Apple, Orange, Banana, Mango, Pear, Life Up Fruit, Chakra Fruit, Fruit Of Forgetfulness', Text = 'Fruit names to take',
     Placeholder = 'Apple, Orange, ...',
-    Tooltip = 'The game\'s own client script puts fruit into the world as objects with an ID, an Active flag and a Pickupable tag (it asks NearbyFruitsPlease about every 11 s; the true/false in your collect log means "none nearby"). Those objects are found here by name. The names come from the game\'s fruit table (GameManager.FruitRarity and the item list).' })
+    -- The game's own client script puts fruit into the world as objects with an
+    -- ID, an Active flag and a Pickupable tag (it asks NearbyFruitsPlease about
+    -- every 11 s; the true/false in your collect log means "none nearby"). Those
+    -- objects are found here by name. The names come from the game's fruit table
+    -- (GameManager.FruitRarity and the item list).
+    Tooltip = 'Collect fruit lying in the world' })
 
 -- Fruit that is in the world right now: the same objects the game's click handler uses (an ID value plus an Active flag, which the
 -- loose-item registry already tracks), filtered by the fruit names and by the game's own ClearedToPickUp rule.
@@ -6536,7 +6635,11 @@ local function scanFruitObjects(origin, radius)
     return out
 end
 
-UtilGrp:AddButton({ Text = 'Probe Drops and Fruits (write file)', Tooltip = 'Writes every pickable object (ID + Active) within 600 studs - fruit, trinkets, quest rewards, mob drops - with its name, real name and children, to YazuDumper/BL_DropProbe_<time>.txt. Press it right after a kill or next to a fruit and paste the file back.',
+-- Writes every pickable object (ID + Active) within 600 studs - fruit,
+-- trinkets, quest rewards, mob drops - with its name, real name and
+-- children, to YazuDumper/BL_DropProbe_<time>.txt. Press it right after a
+-- kill or next to a fruit and paste the file back.
+UtilGrp:AddButton({ Text = 'Probe Drops and Fruits (write file)', Tooltip = 'Dump every pickable object nearby',
     Func = function()
         ensureItemScan()
         local _, _, root = getCharacter()
@@ -6835,7 +6938,7 @@ MethodGrp:AddLabel('What works on this build', true)
 local MethodVerdict = MethodGrp:AddLabel('nothing tried yet', true)
 local MethodBody    = MethodGrp:AddLabel('', true)
 local MethodTrail   = MethodGrp:AddLabel('', true)
-MethodGrp:AddToggle('BL_MethodAutoSave', { Text = 'Save the ledger as it changes', Default = true,
+MethodGrp:AddToggle('BL_MethodAutoSave', { Text = 'Save As It Changes', Default = true,
     Tooltip = 'Writes Yazu/bloodlines_methods.json after every method that works, so a crash does not lose it.' })
 MethodGrp:AddToggle('BL_MethodShowTrail', { Text = 'Show the last attempts', Default = true })
 MethodGrp:AddSlider('BL_MethodTrailLines', { Text = 'Lines of trail', Default = 10, Min = 3, Max = 40, Rounding = 0 })
@@ -6971,7 +7074,7 @@ do
     connect(LocalPlayer.CharacterAdded, watchHealth)
 
     UtilGrp:AddSlider('BL_HookReport', {
-        Text = 'Session Report Every (min, 0 = off)', Default = 0, Min = 0, Max = 240, Rounding = 0,
+        Text = 'Session Report Every', Default = 0, Min = 0, Max = 240, Rounding = 0,
         Tooltip = 'Posts the running totals and the item tally to the same webhook as the drop feed.',
     })
     UtilGrp:AddButton({ Text = 'Post Session Report Now', Func = function()
@@ -7041,25 +7144,49 @@ end
 -- ================================================================
 
 AutoGrp:AddDropdown('BL_QuestMode', { Text = 'Quests To Run', Default = 'Starter set', Values = { 'Starter set', 'All discovered', 'Typed list' },
-    Tooltip = 'Starter set: repeatable early quests from your dumps, checked against the live game. All discovered: every quest the game lists (except proposals). Typed list: only the names below. Names typed below are always added.' })
+    -- Starter set: repeatable early quests from your dumps, checked against the
+    -- live game. All discovered: every quest the game lists (except proposals).
+    -- Typed list: only the names below. Names typed below are always added.
+    Tooltip = 'Which quests to take' })
 AutoGrp:AddInput('BL_QuestNames', { Default = '', Text = 'Extra quest names (optional)', Placeholder = 'Quest, Quest@Npc Name' })
 AutoGrp:AddToggle('BL_QuestByReward', { Text = 'Best-paying quests first', Default = true,
-    Tooltip = 'Orders the list by the rewards in the game\'s own quest table (fragments first). Not used for Typed list, which keeps your order. In All discovered, quests the game blocks from auto start are left out.' })
-AutoGrp:AddSlider('BL_QuestMaxMinutes', { Text = 'Give Up On A Quest After (min, 0 = never)', Default = 10, Min = 0, Max = 60, Rounding = 0,
-    Tooltip = 'Auto Quest follows one quest at a time. A quest whose goal needs something this script cannot do (a boss, an item) would block everything behind it, so after this time it is set aside for 30 minutes and the next quest is tried.' })
+    -- Orders the list by the rewards in the game's own quest table (fragments
+    -- first). Not used for Typed list, which keeps your order. In All
+    -- discovered, quests the game blocks from auto start are left out.
+    Tooltip = 'Order quests by their reward' })
+AutoGrp:AddSlider('BL_QuestMaxMinutes', { Text = 'Give Up After', Default = 10, Min = 0, Max = 60, Rounding = 0,
+    -- Auto Quest follows one quest at a time. A quest whose goal needs something
+    -- this script cannot do (a boss, an item) would block everything behind it,
+    -- so after this time it is set aside for 30 minutes and the next quest is
+    -- tried.
+    Tooltip = 'Give up on a quest that cannot finish' })
 AutoGrp:AddSlider('BL_QuestInterval', { Text = 'Quest Check Interval (s)', Default = 8, Min = 2, Max = 120, Rounding = 0 })
-AutoGrp:AddToggle('BL_QuestBoards', { Text = 'Mission boards first', Default = true,
-    Tooltip = 'Auto Quest takes missions from the Mission Boards: goes to a board of your village, clicks it, travels to the yellow marker the server sends and fights there with Auto Farm (switched on for the mission). Boards that answer with a cooldown are skipped for that time, and the script walks to other boards it has seen. Untested in game.' })
-AutoGrp:AddToggle('BL_QuestNpc', { Text = 'Also start NPC quests (cannot do their objectives)', Default = false,
-    Tooltip = 'NPC quests such as Samurai\'s Retribution are only started and then waited on: the script has no way to find or do their objectives, so it stands still until the give-up time. Off = Auto Quest works the mission boards only.' })
+AutoGrp:AddToggle('BL_QuestBoards', { Text = 'Mission Boards First', Default = true,
+    -- Auto Quest takes missions from the Mission Boards: goes to a board of your
+    -- village, clicks it, travels to the yellow marker the server sends and
+    -- fights there with Auto Farm (switched on for the mission). Boards that
+    -- answer with a cooldown are skipped for that time, and the script walks to
+    -- other boards it has seen. Untested in game.
+    Tooltip = 'Take board missions before NPC quests' })
+AutoGrp:AddToggle('BL_QuestNpc', { Text = 'Also Start NPC Quests', Default = false,
+    -- NPC quests such as Samurai's Retribution are only started and then waited
+    -- on: the script has no way to find or do their objectives, so it stands
+    -- still until the give-up time. Off = Auto Quest works the mission boards
+    -- only.
+    Tooltip = 'Start NPC quests but do not run them' })
 AutoGrp:AddInput('BL_MissionVillage', { Default = '', Text = 'Mission village (empty = my own)', Placeholder = 'Rain, Sorythia, ...',
     Tooltip = 'Boards only give missions to members of their village. Empty: the village the server lists for you (GetPlayerList).' })
-AutoGrp:AddSlider('BL_MissionMaxMinutes', { Text = 'Give Up On A Mission After (min, 0 = never)', Default = 6, Min = 0, Max = 20, Rounding = 0 })
-AutoGrp:AddToggle('BL_AutoQuest', { Text = 'Auto Quest (accept and turn in)', Default = false,
-    Tooltip = 'Mission boards (if on), then NPC quests: GetQuestProgress for each listed quest and StartQuest when the status is Start. Statuses are logged. Untested in game.' })
+AutoGrp:AddSlider('BL_MissionMaxMinutes', { Text = 'Give Up After', Default = 6, Min = 0, Max = 20, Rounding = 0 })
+AutoGrp:AddToggle('BL_AutoQuest', { Text = 'Auto Quest', Default = false,
+    -- Mission boards (if on), then NPC quests: GetQuestProgress for each listed
+    -- quest and StartQuest when the status is Start. Statuses are logged.
+    -- Untested in game.
+    Tooltip = 'Accept quests and turn them in' })
 
-AutoGrp:AddToggle('BL_QuestAssist', { Text = 'Quest assist: grip knocked NPCs, pick up drops', Default = true,
-    Tooltip = 'While Auto Quest is on, the Auto Grip and Auto Loot loops run even when their own toggles are off. Pair it with Auto Farm for kill quests.' })
+AutoGrp:AddToggle('BL_QuestAssist', { Text = 'Grip And Loot On Quests', Default = true,
+    -- While Auto Quest is on, the Auto Grip and Auto Loot loops run even when
+    -- their own toggles are off. Pair it with Auto Farm for kill quests.
+    Tooltip = 'Grip and loot during quests anyway' })
 local function assistChanged()
     if rt.restartGrip then rt.restartGrip() end
     if rt.restartLoot then rt.restartLoot() end
@@ -7830,8 +7957,11 @@ end })
 -- ================================================================
 
 local PROGRESSION_TOGGLES = { 'BL_AutoQuest', 'BL_AutoFarm', 'BL_AutoGrip', 'BL_AutoLoot', 'BL_AutoFruits', 'BL_AutoParry', 'BL_AutoSafety' }
-AutoGrp:AddToggle('BL_AutoProgress', { Text = 'Auto Progression (grind loop)', Default = false,
-    Tooltip = 'Turns on Auto Quest, Auto Farm, Auto Grip, Auto Loot, Auto Fruits, Auto Parry and Auto Safety together; off turns them off. Player avoidance has its own switch and stays as it is.',
+AutoGrp:AddToggle('BL_AutoProgress', { Text = 'Progression', Default = false,
+    -- Turns on Auto Quest, Auto Farm, Auto Grip, Auto Loot, Auto Fruits, Auto
+    -- Parry and Auto Safety together; off turns them off. Player avoidance has
+    -- its own switch and stays as it is.
+    Tooltip = 'Turn the whole grind loop on at once',
     Callback = function(state)
         for _, idx in ipairs(PROGRESSION_TOGGLES) do
             local toggle = Toggles[idx]
@@ -7870,9 +8000,9 @@ end
 
 ServerGrp:AddLabel('Find Small Server: hops to the emptiest other public server.', true)
 ServerGrp:AddSlider('BL_HopPages', { Text = 'Server Pages To Scan', Default = 2, Min = 1, Max = 10, Rounding = 0 })
-ServerGrp:AddSlider('BL_HopMinPlayers', { Text = 'Skip Servers Below Players', Default = 1, Min = 0, Max = 20, Rounding = 0,
+ServerGrp:AddSlider('BL_HopMinPlayers', { Text = 'Skip Below Players', Default = 1, Min = 0, Max = 20, Rounding = 0,
     Tooltip = '0 also allows empty servers.' })
-ServerGrp:AddToggle('BL_HopReexec', { Text = 'Re-run script after hop', Default = true })
+ServerGrp:AddToggle('BL_HopReexec', { Text = 'Re-run After Hop', Default = true })
 ServerGrp:AddInput('BL_HopScript', { Default = "loadstring(game:HttpGet('" .. BUILD.ReexecUrl .. "'))()", Text = 'Script to re-run', Placeholder = 'queued with queue_on_teleport' })
 local serverStatus = ServerGrp:AddLabel('No search yet.', true)
 local function setServerStatus(text)

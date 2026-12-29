@@ -638,7 +638,7 @@ return function(State, Tabs, Services, Library)
     local Grp = Tab:AddRightGroupbox('Player Box ESP')
 
     Grp:AddToggle('BLE_Box', {
-        Text = 'Player box ESP',
+        Text = 'Player ESP',
         Default = false,
         Tooltip = 'Replaces the text labels on players. NPCs, items and fruits keep theirs.',
         Callback = function(on)
