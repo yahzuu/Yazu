@@ -21,7 +21,7 @@ local Toggles = getgenv().Toggles
 local Players = Services and Services.Players or game:GetService('Players')
 local LocalPlayer = Players.LocalPlayer
 
-local DRIVE_BUILD = 'd27'
+local DRIVE_BUILD = 'd28'
 -- Sampled immediately before the sit remote fires and read immediately after,
 -- because a reading taken at the end of the run has two farms in between it.
 local sitHadFieldBefore = nil
@@ -1198,7 +1198,8 @@ end
 
 local function runChecks()
     lines = {}
-    say('[yazu] feature check ' .. DRIVE_BUILD .. ', place ' .. tostring(game.PlaceId))
+    say('[yazu] feature check ' .. DRIVE_BUILD .. ', place ' .. tostring(game.PlaceId)
+        .. ', run ' .. tostring(State.BloodlinesDriveRunId or 'unclaimed'))
     say('started ' .. tostring(os.time()))
 
     -- The first run reported that the hub had published none of its calls,
@@ -1264,6 +1265,33 @@ State.BloodlinesFeatureCheck = runChecks
 -- half a minute in, taking its threads with it.
 pcall(recoverGates)
 
+-- Every run of the hub alive in the VM has one of these loops, and want= only
+-- separates them while they are DIFFERENT builds. Once they are all the same
+-- build, an older run answers the trigger again and the answer looks fresh:
+-- d27 came back twice with the trade feature's publishers missing while the
+-- self-check, read from the newest run, said 22 features loaded and 0 failed.
+-- Both were true. They were different runs.
+--
+-- So each run claims the triggers on load by writing its own id, last writer
+-- wins, and only the holder answers. The newest load is the last writer, which
+-- is the one worth hearing from.
+local RUN_ID = tostring(os.time()) .. '-' .. tostring(math.random(100000, 999999))
+local OWNER = 'Yazu/hub_owner.txt'
+pcall(function() writefile(OWNER, RUN_ID) end)
+-- Published so the report header can name the run that answered. Without it,
+-- two runs' reports are indistinguishable, which is exactly how d27 wasted two
+-- cycles.
+State.BloodlinesDriveRunId = RUN_ID
+
+--- True when this run is the one that claimed the triggers. An unreadable
+--- owner file answers true: a missing file must not silence every run.
+local function iAmTheOwner()
+    if type(readfile) ~= 'function' then return true end
+    local ok, held = pcall(readfile, OWNER)
+    if not ok or type(held) ~= 'string' or held == '' then return true end
+    return held == RUN_ID
+end
+
 task.spawn(function()
     local born = os.clock()
     while true do
@@ -1284,6 +1312,11 @@ task.spawn(function()
                 -- whoever finds it, which is the old behaviour.
                 local want = type(body) == 'string'
                     and string.match(body, 'want%s*=%s*([%w_%.%-]+)') or nil
+                if not iAmTheOwner() then
+                    -- Left alone deliberately, the same as a want= mismatch:
+                    -- the run that owns the triggers still has to find it.
+                    continue
+                end
                 if want and want ~= DRIVE_BUILD then
                     -- Not deleted. The build it was addressed to still has to
                     -- find it, and a stale instance eating the file is the
