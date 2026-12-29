@@ -21,7 +21,7 @@ local Toggles = getgenv().Toggles
 local Players = Services and Services.Players or game:GetService('Players')
 local LocalPlayer = Players.LocalPlayer
 
-local DRIVE_BUILD = 'd2'
+local DRIVE_BUILD = 'd3'
 local TRIGGER = 'Yazu/run_feature_check.txt'
 local REPORT = 'Yazu/feature_check.txt'
 local SETTLE = 60
@@ -77,6 +77,37 @@ end
 local function toggleOff(flag)
     local t = Toggles[flag]
     if t then t:SetValue(false) end
+end
+
+--- What, if anything, is holding movement down.
+--- rin: "it may also be caused by avoid nearby players, and then it sends
+--- me to the safe spot. Maybe that's why." He is describing the retreat,
+--- and the retreat does exactly that: while it is active, placeRoot and
+--- tryMove refuse every owner but 'safety' and 'manual', so a farm asking
+--- to move is turned down and the character stands still. A run that
+--- reports zero studs without saying this is not a report, it is a riddle.
+local function whatIsHolding()
+    local notes = {}
+    local retreat = Toggles.BL_AutoSafety
+    notes[#notes + 1] = 'Retreat toggle: '
+        .. (retreat and tostring(retreat.Value) or 'no such toggle')
+    local safety = State.BloodlinesSafety
+    if type(safety) == 'table' then
+        local active = type(safety.isActive) == 'function' and safety.isActive()
+        local danger = type(safety.inDanger) == 'function' and safety.inDanger()
+        local returning = type(safety.isReturning) == 'function' and safety.isReturning()
+        notes[#notes + 1] = 'retreat active: ' .. tostring(active)
+        notes[#notes + 1] = 'in danger: ' .. tostring(danger)
+        notes[#notes + 1] = 'coming back: ' .. tostring(returning)
+        if active then
+            notes[#notes + 1] = 'THIS IS THE HOLD: while the retreat is active'
+            notes[#notes + 1] = 'every mover but the retreat itself is refused,'
+            notes[#notes + 1] = 'so the farm cannot move the character at all.'
+        end
+    else
+        notes[#notes + 1] = 'retreat state: not published'
+    end
+    return notes
 end
 
 local function itemsPicked()
@@ -174,6 +205,8 @@ local function checkFarm(label, flag, seconds, extras)
         say('  ' .. extra .. ': ' .. (got and 'on' or 'would not turn on'))
     end
 
+    for _, note in ipairs(whatIsHolding()) do say('  ' .. note) end
+
     local moved, waited = 0, 0
     local last = before
     while waited < seconds do
@@ -183,6 +216,12 @@ local function checkFarm(label, flag, seconds, extras)
         local step = movedBetween(last, now)
         if step then moved = moved + step end
         last = now or last
+        -- A heartbeat, because the last run stopped writing in the middle
+        -- of this loop and there was no way to tell where it died.
+        if waited % 20 == 0 then
+            say('  ' .. waited .. 's: ' .. string.format('%.1f', moved)
+                .. ' studs so far, character ' .. (now and 'alive' or 'gone'))
+        end
     end
 
     local itemsAfter, bossesAfter = itemsPicked()
@@ -199,8 +238,8 @@ local function checkFarm(label, flag, seconds, extras)
         say('  bosses killed: ' .. tostring(bossesAfter - bossesBefore))
     end
     if moved < 1 then
-        say('  the character never moved. The farm either found nothing to')
-        say('  go to, or it is not driving movement at all.')
+        say('  the character never moved.')
+        for _, note in ipairs(whatIsHolding()) do say('  ' .. note) end
     end
 end
 
@@ -231,6 +270,42 @@ end
 --  THE RUN
 -- ================================================================
 
+--- Clear the two gates that refuse a check before it starts, and say so.
+--- Neither is a safety boundary: the risky-features gate stops a stray
+--- click teleporting the character, and the retreat stops a farm moving
+--- while it is parked. Both are exactly what a check has to get past to
+--- find out whether the thing underneath them works.
+local function openGates()
+    local restore = {}
+    local risky = Toggles.BL_UnlockRisky
+    if risky then
+        restore.risky = risky.Value
+        risky:SetValue(true)
+        say('Unlock risky features was ' .. tostring(restore.risky)
+            .. ', set to true for this run (teleports refuse without it)')
+    end
+    local retreat = Toggles.BL_AutoSafety
+    if retreat then
+        restore.retreat = retreat.Value
+        retreat:SetValue(false)
+        say('Retreat was ' .. tostring(restore.retreat)
+            .. ', set to false for this run (it refuses every other mover'
+            .. ' while active, which is what parks the character)')
+    end
+    return restore
+end
+
+local function closeGates(restore)
+    if restore.risky ~= nil and Toggles.BL_UnlockRisky then
+        Toggles.BL_UnlockRisky:SetValue(restore.risky)
+    end
+    if restore.retreat ~= nil and Toggles.BL_AutoSafety then
+        Toggles.BL_AutoSafety:SetValue(restore.retreat)
+    end
+    say('')
+    say('gates put back where they were')
+end
+
 local function runChecks()
     lines = {}
     say('[yazu] feature check ' .. DRIVE_BUILD .. ', place ' .. tostring(game.PlaceId))
@@ -252,11 +327,13 @@ local function runChecks()
     say('Bloodlines keys on it: ' .. #keys)
     say('  ' .. (#keys > 0 and table.concat(keys, ', ') or 'none'))
 
+    local restore = openGates()
     checkChakraSit('Durana Village')
     checkItemTeleport()
     checkFarm('Boss Farm', 'BL_AutoFarm', 120, { 'BL_AutoAttack' })
     checkFarm('Item Farm', 'BL_AutoHarvest', 120, { 'BL_AutoLoot', 'BL_AutoFruits' })
     checkWebhook()
+    closeGates(restore)
 
     say('')
     say('finished ' .. tostring(os.time()))
