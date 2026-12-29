@@ -2144,6 +2144,17 @@ end
 
 function rt.tryMove(owner)
     if rt.safety.active and owner ~= 'safety' and owner ~= 'manual' then return false end
+    -- rin, going to sleep: "I just want to be safe in the open." The idle
+    -- shelter in bloodlines_guard.lua raises this while he is parked under a
+    -- force field, and the game's own damage handler skips a character that
+    -- carries one. Nothing here is UNKNOWN about what REMOVES the field, which
+    -- is exactly why this refuses to move him: if movement is what loses it,
+    -- then no mover of this hub's is what loses it. 'manual' and 'shelter'
+    -- still pass, so a button he presses himself always works.
+    if State.BL_ShelterHold and owner ~= 'manual' and owner ~= 'shelter'
+        and owner ~= 'safety' then
+        return false
+    end
     local now = os.clock()
     if rt.mover == nil or rt.mover == owner or now - rt.moverAt > MOVER_TIMEOUT then
         rt.mover, rt.moverAt = owner, now
