@@ -888,8 +888,19 @@ do
     check('an empty body becomes nil', N.trimBody('   ', 178) == nil)
     check('nil stays nil', N.trimBody(nil, 178) == nil)
     check('a number is accepted', N.trimBody(42, 178) == '42')
-    check('the cut never exceeds the room', #N.trimBody(string.rep('x', 400), 120) < 40,
+    -- Four lines of room now, not one: rin asked for long bodies to wrap
+    -- rather than lose their ends. The cap is still a cap, which is what
+    -- keeps a toast from becoming a second window.
+    check('the cut never exceeds four lines of room',
+        #N.trimBody(string.rep('x', 400), 120) < 4 * 40,
         #N.trimBody(string.rep('x', 400), 120))
+    check('a long body is no longer cut to one line',
+        #N.trimBody(string.rep('x', 400), 190) > 60,
+        #N.trimBody(string.rep('x', 400), 190))
+    check('the cap still bites on a runaway body',
+        #N.trimBody(string.rep('x', 4000), 190) < 400,
+        #N.trimBody(string.rep('x', 4000), 190))
+    check('the metrics publish the line cap', N.metrics.maxLines == 4)
 
     local tiny, small, mid, big = N.textFor(130), N.textFor(178), N.textFor(230), N.textFor(290)
     check('a narrow toast gets the smallest type', tiny.title == 12 and tiny.body == 11)

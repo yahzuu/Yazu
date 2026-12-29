@@ -37,6 +37,13 @@ return function(Theme, Util, Primitives, Glyph)
     -- How far the text starts clear of the accent stripe, on top of the
     -- ordinary left padding. The stripe occupies x 3 to 5.
     local STRIPE_CLEAR = 8
+
+    -- How many wrapped lines a body may take before it is cut. rin:
+    -- "the text is too long so it gets clipped out ... can you scale
+    -- notifications based on however long the text is." So it wraps and
+    -- the card grows, up to here. The cap is what keeps a toast a toast:
+    -- a runaway body still cannot become a second window.
+    local MAX_LINES = 4
     local MIN_LIVE, MAX_STACK = 1, 6
 
     -- Exposed so tests/ui_checks.luau can pin them. These are the defaults a
@@ -45,6 +52,7 @@ return function(Theme, Util, Primitives, Glyph)
         width = WIDTH, gap = GAP, margin = MARGIN, maxLive = MAX_LIVE,
         minWidth = MIN_WIDTH, maxWidth = MAX_WIDTH,
         minLive = MIN_LIVE, maxStack = MAX_STACK,
+        maxLines = MAX_LINES, stripeClear = STRIPE_CLEAR,
     }
 
     --- Clamp a requested toast width to something that can hold text.
@@ -72,13 +80,17 @@ return function(Theme, Util, Primitives, Glyph)
     -- this is deliberately conservative so a cap never produces two lines.
     local CHARS_PER_PX = 1 / 6.2
 
-    --- Cut a toast body down to one line. Pure.
+    --- Cut a toast body down to MAX_LINES worth of text. Pure.
     -- rin sent a screenshot of a toast reading "Saved config has movement
     -- toggles ON: BL_AutoSafety (Bloodlines > Safety > Turn Off Movement
     -- Toggles)" wrapped over three lines. The width was not the problem --
-    -- eighteen words of flag ids and a breadcrumb was. A toast is a glance,
-    -- so the body is now one line and anything longer is cut here rather
-    -- than left to wrap.
+    -- eighteen words of flag ids and a breadcrumb was.
+    --
+    -- That became one line, truncated, and rin then found the other edge
+    -- of it: a message long enough to say something useful lost its end to
+    -- an ellipsis. The card's height has been one-directional since the
+    -- stripe left the layout flow, so wrapping is safe again. The body may
+    -- take MAX_LINES lines and only what exceeds that is cut.
     -- @param text string|nil
     -- @param width number
     -- @return string|nil
@@ -87,7 +99,8 @@ return function(Theme, Util, Primitives, Glyph)
             return nil
         end
         local body = tostring(text)
-        -- A newline in a toast body is always a mistake; it is a glance.
+        -- Newlines still go: the wrap decides where lines break, and a
+        -- body that brings its own breaks fights it.
         body = string.gsub(body, '%s+', ' ')
         body = string.gsub(body, '^%s*(.-)%s*$', '%1')
         if body == '' then
@@ -99,8 +112,9 @@ return function(Theme, Util, Primitives, Glyph)
         -- so the line that fits is that much shorter. Leaving it out here
         -- would let a body through that wraps, which is the whole thing
         -- this function exists to stop.
-        local room = math.max(8, math.floor(
+        local perLine = math.max(8, math.floor(
             (w - type_.padX * 2 - STRIPE_CLEAR) * CHARS_PER_PX * (11 / type_.body)))
+        local room = perLine * MAX_LINES
         if #body <= room then
             return body
         end
@@ -323,11 +337,14 @@ return function(Theme, Util, Primitives, Glyph)
                 Text = body,
                 TextSize = type_.body,
                 TextColor3 = Theme.color.textDim,
-                -- One line, truncated. Wrapping is what made a toast three
-                -- lines tall and the width slider could not fix it.
-                TextWrapped = false,
-                TextTruncate = Enum.TextTruncate.AtEnd,
-                Size = UDim2.new(1, 0, 0, type_.body + 3),
+                -- Wrapped, and the label measures its own text. Nothing
+                -- here reads the card's height, so the growth only ever
+                -- travels one way: text sets the label, the label sets the
+                -- rows, the rows set the card. trimBody holds the ceiling.
+                TextWrapped = true,
+                TextTruncate = Enum.TextTruncate.None,
+                AutomaticSize = Enum.AutomaticSize.Y,
+                Size = UDim2.new(1, 0, 0, 0),
                 TextYAlignment = Enum.TextYAlignment.Top,
                 LayoutOrder = 2,
                 ZIndex = 402,
