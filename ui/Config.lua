@@ -169,7 +169,12 @@ return function(Theme, Util)
     end
 
     --- @return ok, messageOrPath
-    function Config:save(name)
+    --- @param silent boolean|nil  true writes without a toast
+    -- rin: "it auto-saves my config every time I apply a new change. Can
+    -- you just do that silently? I don't need no notification to tell me
+    -- that it's saved." An autosave the user did not ask for should not
+    -- announce itself; a Save button they pressed still should.
+    function Config:save(name, silent)
         name = cleanName(name)
         if name == '' then
             return false, 'name is empty'
@@ -194,7 +199,9 @@ return function(Theme, Util)
         if not wrote then
             return false, 'write failed: ' .. tostring(err)
         end
-        self:_status('Saved ' .. name, 'good')
+        if not silent then
+            self:_status('Saved ' .. name, 'good')
+        end
         return true, path
     end
 

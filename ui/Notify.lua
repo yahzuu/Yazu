@@ -19,7 +19,13 @@ return function(Theme, Util, Primitives, Glyph)
     -- 150, not 178. rin called the toast huge twice; this is the narrowest
     -- step of the type ladder below, and the slider in UI Settings still
     -- reaches 120 on one side and 300 on the other.
-    local WIDTH = 150
+    --
+    -- 190, not 150. What actually made the toast cover the screen was the
+    -- Y-axis loop in the card, fixed structurally further down, and 150 was
+    -- a guess made while that was still happening. With the loop gone rin
+    -- says it now reads too small, so this is a step up the ladder below
+    -- rather than back to a number that was never the problem.
+    local WIDTH = 190
     local GAP = 5
     local MARGIN = 12
     local MAX_LIVE = 2
@@ -27,6 +33,10 @@ return function(Theme, Util, Primitives, Glyph)
     -- Hard bounds. A toast below MIN_WIDTH cannot hold a two-word title at any
     -- text size, and above MAX_WIDTH it is a second window again.
     local MIN_WIDTH, MAX_WIDTH = 120, 300
+
+    -- How far the text starts clear of the accent stripe, on top of the
+    -- ordinary left padding. The stripe occupies x 3 to 5.
+    local STRIPE_CLEAR = 8
     local MIN_LIVE, MAX_STACK = 1, 6
 
     -- Exposed so tests/ui_checks.luau can pin them. These are the defaults a
@@ -85,7 +95,12 @@ return function(Theme, Util, Primitives, Glyph)
         end
         local w = Notify.clampWidth(width)
         local type_ = Notify.textFor(w)
-        local room = math.max(8, math.floor((w - type_.padX * 2) * CHARS_PER_PX * (11 / type_.body)))
+        -- The leading edge also gives up STRIPE_CLEAR to the accent stripe,
+        -- so the line that fits is that much shorter. Leaving it out here
+        -- would let a body through that wraps, which is the whole thing
+        -- this function exists to stop.
+        local room = math.max(8, math.floor(
+            (w - type_.padX * 2 - STRIPE_CLEAR) * CHARS_PER_PX * (11 / type_.body)))
         if #body <= room then
             return body
         end
@@ -98,14 +113,17 @@ return function(Theme, Util, Primitives, Glyph)
     -- @return table { title, body, padY, padX, radius }
     function Notify.textFor(width)
         local w = Notify.clampWidth(width)
+        -- Every step is a point larger than it was. The ladder was set while
+        -- the card could still run away down the screen, so it was pitched
+        -- to make that failure smaller rather than to be read.
         if w <= 160 then
-            return { title = 11, body = 10, padY = 6, padX = 8,  radius = 7 }
+            return { title = 12, body = 11, padY = 7, padX = 9,  radius = 7 }
         elseif w <= 200 then
-            return { title = 12, body = 11, padY = 7, padX = 9,  radius = 8 }
+            return { title = 13, body = 12, padY = 8, padX = 10, radius = 8 }
         elseif w <= 240 then
-            return { title = 12, body = 11, padY = 8, padX = 10, radius = 9 }
+            return { title = 14, body = 13, padY = 9, padX = 11, radius = 9 }
         end
-        return { title = 13, body = 12, padY = 9, padX = 11, radius = 10 }
+        return { title = 15, body = 14, padY = 10, padX = 12, radius = 10 }
     end
 
     local KINDS = {
@@ -252,7 +270,13 @@ return function(Theme, Util, Primitives, Glyph)
             Name = 'Rows',
             Parent = card.frame,
         })
-        Util.padding(content, type_.padY, type_.padY, type_.padX, type_.padX)
+        -- The stripe sits at x=3 and is 2 wide, so it ends at x=5. With a
+        -- flat padX of 8 the text began three pixels off it. rin: "the
+        -- purple line on the notification isn't too close to the main
+        -- text." STRIPE_CLEAR is the gap it is owed, on the leading edge
+        -- only, so the trailing edge keeps its ordinary padding.
+        Util.padding(content, type_.padY, type_.padX, type_.padY,
+            type_.padX + STRIPE_CLEAR)
         Util.list(3, content)
 
         -- Accent stripe down the leading edge, tinted by kind. Outside the
