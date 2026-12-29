@@ -9223,6 +9223,168 @@ State.BloodlinesChakraRest = chakraRest
 State.BloodlinesChakraSit = chakraSit
 end
 
+-- ================================================================
+--  RESTING THE FARM
+--
+--  rin: "the sitting mechanic ... make sure you don't forget it." It was
+--  not forgotten, but until now nothing but a button called it, so a farm
+--  ran itself dry and kept swinging. This is the loop that uses it.
+--
+--  The chakra numbers come from the player's own Backpack, as `chakra` and
+--  `maxChakra`. That is the same pair the ESP reads off other players and
+--  saw filled on a live probe, so the shape is confirmed; that the local
+--  player's Backpack carries them too is DERIVED, not seen. When either is
+--  missing the loop stays asleep rather than guessing a percentage, and
+--  says so once.
+--
+--  Travel goes through State.BloodlinesTravel, which takes the mover lock
+--  and is not behind the risky-features gate. teleportTo is, and an
+--  automatic rest must not need rin to have unlocked anything.
+-- ================================================================
+do
+local REST_TOGGLES = { 'BL_AutoFarm', 'BL_AutoTarget', 'BL_AutoAttack',
+                       'BL_AutoHarvest', 'BL_AutoLoot', 'BL_AutoFruits' }
+
+-- Its own card: the Boss Farm card was already at the limit, and resting is
+-- a thing the farm does rather than a setting of the farm.
+local RestGrp = (Tabs.blBossFarm or Tab):AddRightGroupbox('Chakra Rest')
+
+RestGrp:AddToggle('BL_AutoChakraRest', { Text = 'Rest At Chakra Point', Default = true,
+    Tooltip = 'Parks the farm and sits at the nearest chakra point when chakra runs low' })
+RestGrp:AddSlider('BL_ChakraRestAt', { Text = 'Rest Below %', Default = 25,
+    Min = 5, Max = 80, Rounding = 0,
+    Tooltip = 'Chakra percent that sends the farm to rest' })
+RestGrp:AddSlider('BL_ChakraRestTo', { Text = 'Rest Until %', Default = 90,
+    Min = 20, Max = 100, Rounding = 0,
+    Tooltip = 'Chakra percent that sends the farm back to work' })
+
+--- Read the local player's chakra. Returns current, maximum. Either is nil
+--- when the value is not there, which is not the same as zero.
+local function ownChakra()
+    local pack = LocalPlayer:FindFirstChild('Backpack')
+    if not pack then return nil, nil end
+    local function number(name)
+        local value = pack:FindFirstChild(name)
+        local raw = value and value.Value
+        if type(raw) ~= 'number' or raw ~= raw then return nil end
+        return raw
+    end
+    return number('chakra'), number('maxChakra')
+end
+
+local function chakraPercent()
+    local now, most = ownChakra()
+    if not (now and most and most > 0) then return nil end
+    return (now / most) * 100
+end
+
+--- The nearest chakra point that is actually in the world right now.
+local function nearestPoint()
+    local _, _, root = getCharacter()
+    local map = State.BL_ChakraMap
+    if not (root and type(map) == 'table') then return nil, nil end
+    local best, bestKey, bestDist
+    for key, point in pairs(map) do
+        if point and point.Parent then
+            local cf = pivotOf(point)
+            if cf then
+                local dist = (cf.Position - root.Position).Magnitude
+                if not bestDist or dist < bestDist then
+                    best, bestKey, bestDist = point, key, dist
+                end
+            end
+        end
+    end
+    return best, bestKey
+end
+
+local resting = false
+
+--- Park whatever is farming, rest, then put back exactly what was on.
+--- Returns true when it rested, plus a line saying what happened.
+local function restNow()
+    if resting then return false, 'already resting' end
+    local point, key = nearestPoint()
+    if not point then return false, 'no chakra point is in the world right now' end
+
+    resting = true
+    local was = {}
+    for _, name in ipairs(REST_TOGGLES) do
+        local toggle = Toggles[name]
+        if toggle and toggle.Value then
+            was[name] = true
+            toggle:SetValue(false)
+        end
+    end
+
+    local cf = pivotOf(point)
+    local travelled = cf ~= nil and State.BloodlinesTravel('chakra-rest', cf + Vector3.new(0, 3, 0))
+    local sat, why = false, 'did not reach it'
+    if travelled then
+        task.wait(1)
+        sat, why = chakraSit(point)
+    end
+
+    local filled = false
+    if sat then
+        local goal = Options.BL_ChakraRestTo.Value
+        local waited = 0
+        while waited < 120 do
+            task.wait(2)
+            waited = waited + 2
+            local pct = chakraPercent()
+            if pct == nil or pct >= goal then filled = true break end
+        end
+    end
+
+    for name in pairs(was) do
+        local toggle = Toggles[name]
+        if toggle then toggle:SetValue(true) end
+    end
+    resting = false
+
+    local note = string.format('%s at %s: sat %s, %s', sat and 'rested' or 'could not rest',
+        tostring(key), tostring(sat), filled and 'chakra back up' or tostring(why))
+    ledgerRecord('chakra rest', tostring(key), sat, note)
+    return sat, note
+end
+
+State.BloodlinesChakraRestNow = restNow
+
+RestGrp:AddButton({ Text = 'Rest Now', Func = function()
+    task.spawn(function()
+        local ok, note = restNow()
+        Library:Notify((ok and 'Rest: ' or 'Rest failed: ') .. tostring(note), 6)
+    end)
+end })
+
+-- The watcher. Slow on purpose: a chakra bar does not need a heartbeat, and
+-- a rest that fires twice is worse than one that fires a second late.
+local saidNoValue = false
+task.spawn(function()
+    while true do
+        task.wait(4)
+        local on = false
+        for _, name in ipairs(REST_TOGGLES) do
+            local toggle = Toggles[name]
+            if toggle and toggle.Value then on = true break end
+        end
+        if on and Toggles.BL_AutoChakraRest and Toggles.BL_AutoChakraRest.Value and not resting then
+            local pct = chakraPercent()
+            if pct == nil then
+                if not saidNoValue then
+                    saidNoValue = true
+                    Library:Notify('Chakra rest is off: this character\'s Backpack has no'
+                        .. ' chakra / maxChakra value to read', 8)
+                end
+            elseif pct < Options.BL_ChakraRestAt.Value then
+                task.spawn(restNow)
+            end
+        end
+    end
+end)
+end
+
 TpGrp:AddDropdown('BL_Npc', { Text = 'Dialog NPC', Values = {}, AllowNull = true })
 TpGrp:AddButton({ Text = 'Teleport To NPC', Func = function()
     local entry = State.BL_NpcMap and State.BL_NpcMap[Options.BL_Npc.Value]
