@@ -519,10 +519,19 @@ end
 -- ================================================================
 --  UI — AIMBOT TAB
 -- ================================================================
+-- Three cards carried 24, 22 and 17 controls. The eye gives up somewhere
+-- around fourteen, and these were already divided by `── x ──` labels into
+-- the groups below, so the split follows the lines that were already there.
+-- The left column holds what picks a target, the right what shapes the aim.
 local AimbotGrp  = Tabs.Aimbot:AddLeftGroupbox('Aimbot')
-local AimCfgGrp  = Tabs.Aimbot:AddRightGroupbox('Config')
+local AimCfgGrp  = Tabs.Aimbot:AddRightGroupbox('Aim Config')
+local CameraGrp  = Tabs.Aimbot:AddRightGroupbox('Camera')
+local WhiteGrp   = Tabs.Aimbot:AddRightGroupbox('Whitelist')
 local ChecksGrp  = Tabs.Aimbot:AddLeftGroupbox('Checks')
+local AdvGrp     = Tabs.Aimbot:AddLeftGroupbox('Advanced Checks')
 local PlayersGrp = Tabs.Aimbot:AddLeftGroupbox('Player Lists')
+local OffsetGrp  = Tabs.Aimbot:AddRightGroupbox('Aim Offset')
+local CircleGrp  = Tabs.Aimbot:AddRightGroupbox('FOV Circle')
 local TriggerGrp = Tabs.Aimbot:AddRightGroupbox('TriggerBot')
 
 -- Core
@@ -560,23 +569,21 @@ AimbotGrp:AddToggle('OffAimbotAfterKill', { Text = 'Off After Kill',         Def
 AimbotGrp:AddToggle('StickyAimbot',       { Text = 'Sticky Target',          Default = false })
 
 -- Camera
-AimbotGrp:AddLabel('── Camera ──')
-AimbotGrp:AddToggle('ThirdPerson',    { Text = 'Third Person',      Default = false, Callback = applyThirdPerson })
-AimbotGrp:AddSlider('ThirdPersonDist',{ Text = 'Camera Distance',   Default = 8,   Min = 3,  Max = 30,  Rounding = 0 })
-AimbotGrp:AddToggle('LockFirstPerson',{
+CameraGrp:AddToggle('ThirdPerson',    { Text = 'Third Person',      Default = false, Callback = applyThirdPerson })
+CameraGrp:AddSlider('ThirdPersonDist',{ Text = 'Camera Distance',   Default = 8,   Min = 3,  Max = 30,  Rounding = 0 })
+CameraGrp:AddToggle('LockFirstPerson',{
     Text = 'Force First Person', Default = false,
     Callback = function(v)
         LocalPlayer.CameraMaxZoomDistance = v and 0.5 or 128
         LocalPlayer.CameraMinZoomDistance = 0.5
     end,
 })
-AimbotGrp:AddSlider('CameraFOV',{
+CameraGrp:AddSlider('CameraFOV',{
     Text = 'Camera FOV', Default = 70, Min = 30, Max = 120, Rounding = 0,
     Callback = function(v) workspace.CurrentCamera.FieldOfView = v end,
 })
 
 -- Whitelist
-AimbotGrp:AddLabel('── Whitelist ──')
 local function refreshWhitelistDropdown()
     if not Options.AimbotWhitelistPlayers then return end
     local names = {}
@@ -585,9 +592,9 @@ local function refreshWhitelistDropdown()
     end
     Options.AimbotWhitelistPlayers:SetValues(#names > 0 and names or { '(none)' })
 end
-AimbotGrp:AddDropdown('AimbotWhitelistPlayers', { Text = 'Player', Default = 1, Values = { '(none)' } })
-AimbotGrp:AddButton({ Text = 'Refresh',      Func = refreshWhitelistDropdown })
-AimbotGrp:AddButton({ Text = 'Add Selected', Func = function()
+WhiteGrp:AddDropdown('AimbotWhitelistPlayers', { Text = 'Player', Default = 1, Values = { '(none)' } })
+WhiteGrp:AddButton({ Text = 'Refresh',      Func = refreshWhitelistDropdown })
+WhiteGrp:AddButton({ Text = 'Add Selected', Func = function()
     local name = Options.AimbotWhitelistPlayers.Value
     if not name or name == '(none)' then return end
     local p = Players:FindFirstChild(name)
@@ -595,13 +602,13 @@ AimbotGrp:AddButton({ Text = 'Add Selected', Func = function()
         table.insert(State.whitelistedIds, p.UserId); Library:Notify('Whitelisted: ' .. name)
     end
 end })
-AimbotGrp:AddInput('AimbotWhitelistBox', { Default = '', Numeric = true, Text = 'Add by UserId', Placeholder = 'UserId...' })
-AimbotGrp:AddButton({ Text = 'Add UserId', Func = function()
+WhiteGrp:AddInput('AimbotWhitelistBox', { Default = '', Numeric = true, Text = 'Add by UserId', Placeholder = 'UserId...' })
+WhiteGrp:AddButton({ Text = 'Add UserId', Func = function()
     local id = tonumber(Options.AimbotWhitelistBox and Options.AimbotWhitelistBox.Value)
     if not id then Library:Notify('Invalid UserId'); return end
     if not table.find(State.whitelistedIds, id) then table.insert(State.whitelistedIds, id); Library:Notify('Whitelisted: ' .. id) end
 end })
-AimbotGrp:AddButton({ Text = 'Clear Whitelist', Func = function() table.clear(State.whitelistedIds); Library:Notify('Whitelist cleared') end })
+WhiteGrp:AddButton({ Text = 'Clear Whitelist', Func = function() table.clear(State.whitelistedIds); Library:Notify('Whitelist cleared') end })
 
 Players.PlayerAdded:Connect(refreshWhitelistDropdown)
 Players.PlayerRemoving:Connect(refreshWhitelistDropdown)
@@ -618,16 +625,15 @@ ChecksGrp:AddLabel('── Wall / Visibility ──')
 ChecksGrp:AddToggle('WallCheck',      { Text = 'Wall Check (Raycast)',       Default = false })
 ChecksGrp:AddToggle('WaterCheck',     { Text = 'Ignore Water in Wall Check', Default = false })
 ChecksGrp:AddToggle('AimbotVisCheck', { Text = 'Legacy Visibility Check',    Default = false })
-ChecksGrp:AddLabel('── Advanced ──')
-ChecksGrp:AddToggle('MagnitudeCheck',     { Text = 'Magnitude Check',       Default = false })
-ChecksGrp:AddSlider('TriggerMagnitude',   { Text = 'Max Magnitude (studs)', Default = 500, Min = 10, Max = 1000, Rounding = 1 })
-ChecksGrp:AddToggle('TransparencyCheck',  { Text = 'Transparency Check',    Default = false })
-ChecksGrp:AddSlider('IgnoredTransparency',{ Text = 'Max Transparency',      Default = 0.5,  Min = 0.1, Max = 1, Rounding = 1 })
-ChecksGrp:AddLabel('── Group Checks ──')
-ChecksGrp:AddToggle('WhitelistGroupCheck', { Text = 'Skip players in Group',     Default = false })
-ChecksGrp:AddInput('WhitelistGroupId',     { Default = '0', Numeric = true, Text = 'Whitelist Group ID', Placeholder = 'Group ID...' })
-ChecksGrp:AddToggle('BlacklistGroupCheck', { Text = 'Only target outside Group', Default = false })
-ChecksGrp:AddInput('BlacklistGroupId',     { Default = '0', Numeric = true, Text = 'Blacklist Group ID', Placeholder = 'Group ID...' })
+AdvGrp:AddToggle('MagnitudeCheck',     { Text = 'Magnitude Check',       Default = false })
+AdvGrp:AddSlider('TriggerMagnitude',   { Text = 'Max Magnitude (studs)', Default = 500, Min = 10, Max = 1000, Rounding = 1 })
+AdvGrp:AddToggle('TransparencyCheck',  { Text = 'Transparency Check',    Default = false })
+AdvGrp:AddSlider('IgnoredTransparency',{ Text = 'Max Transparency',      Default = 0.5,  Min = 0.1, Max = 1, Rounding = 1 })
+AdvGrp:AddLabel('── Group Checks ──')
+AdvGrp:AddToggle('WhitelistGroupCheck', { Text = 'Skip players in Group',     Default = false })
+AdvGrp:AddInput('WhitelistGroupId',     { Default = '0', Numeric = true, Text = 'Whitelist Group ID', Placeholder = 'Group ID...' })
+AdvGrp:AddToggle('BlacklistGroupCheck', { Text = 'Only target outside Group', Default = false })
+AdvGrp:AddInput('BlacklistGroupId',     { Default = '0', Numeric = true, Text = 'Blacklist Group ID', Placeholder = 'Group ID...' })
 
 -- Player Lists
 PlayersGrp:AddToggle('IgnoredPlayersCheck', { Text = 'Ignored Players Check', Default = false })
@@ -679,25 +685,23 @@ AimCfgGrp:AddToggle('UseSensitivity', { Text = 'Use Sensitivity',      Default =
 AimCfgGrp:AddSlider('Sensitivity',    { Text = 'Sensitivity',           Default = 50, Min = 1, Max = 100, Rounding = 1 })
 AimCfgGrp:AddToggle('UseNoise',       { Text = 'Camera Shake (Noise)', Default = false })
 AimCfgGrp:AddSlider('NoiseFrequency', { Text = 'Noise Frequency',      Default = 50, Min = 1, Max = 100, Rounding = 1 })
-AimCfgGrp:AddLabel('── Aim Offset ──')
-AimCfgGrp:AddToggle('UseOffset',         { Text = 'Use Aim Offset', Default = false })
-AimCfgGrp:AddDropdown('OffsetType',      { Text = 'Offset Type', Default = 1, Values = { 'Static', 'Dynamic', 'Static & Dynamic' } })
-AimCfgGrp:AddSlider('StaticOffsetIncr',  { Text = 'Static Increment',  Default = 10, Min = 1, Max = 50, Rounding = 1 })
-AimCfgGrp:AddSlider('DynamicOffsetIncr', { Text = 'Dynamic Increment', Default = 10, Min = 1, Max = 50, Rounding = 1 })
-AimCfgGrp:AddToggle('AutoOffset',        { Text = 'Auto Offset',       Default = false })
-AimCfgGrp:AddSlider('MaxAutoOffset',     { Text = 'Max Auto Offset',   Default = 50, Min = 1, Max = 200, Rounding = 1 })
-AimCfgGrp:AddLabel('── FOV Circle ──')
-AimCfgGrp:AddToggle('ShowCircle',   { Text = 'Show FOV Circle',       Default = true,  Callback = showCircle })
-AimCfgGrp:AddToggle('CircleCenter', { Text = 'Lock to Screen Center', Default = false })
-AimCfgGrp:AddLabel('Circle Color'):AddColorPicker('CircleColor', {
+OffsetGrp:AddToggle('UseOffset',         { Text = 'Use Aim Offset', Default = false })
+OffsetGrp:AddDropdown('OffsetType',      { Text = 'Offset Type', Default = 1, Values = { 'Static', 'Dynamic', 'Static & Dynamic' } })
+OffsetGrp:AddSlider('StaticOffsetIncr',  { Text = 'Static Increment',  Default = 10, Min = 1, Max = 50, Rounding = 1 })
+OffsetGrp:AddSlider('DynamicOffsetIncr', { Text = 'Dynamic Increment', Default = 10, Min = 1, Max = 50, Rounding = 1 })
+OffsetGrp:AddToggle('AutoOffset',        { Text = 'Auto Offset',       Default = false })
+OffsetGrp:AddSlider('MaxAutoOffset',     { Text = 'Max Auto Offset',   Default = 50, Min = 1, Max = 200, Rounding = 1 })
+CircleGrp:AddToggle('ShowCircle',   { Text = 'Show FOV Circle',       Default = true,  Callback = showCircle })
+CircleGrp:AddToggle('CircleCenter', { Text = 'Lock to Screen Center', Default = false })
+CircleGrp:AddLabel('Circle Color'):AddColorPicker('CircleColor', {
     Default = Color3.fromRGB(255,255,255), Title = 'Circle Color',
     Callback = function(v) if not (Toggles.RainbowCircle and Toggles.RainbowCircle.Value) then AimCircle.Color = v end end,
 })
-AimCfgGrp:AddToggle('RainbowCircle',   { Text = 'Rainbow Circle', Default = false, Callback = setRainbowCircle })
-AimCfgGrp:AddToggle('FillCircle',      { Text = 'Fill Circle',    Default = false, Callback = function(v) AimCircle.Filled = v end })
-AimCfgGrp:AddSlider('CircleThickness', { Text = 'Thickness', Default = 1,   Min = 1,  Max = 20,  Rounding = 0, Callback = function(v) AimCircle.Thickness  = v end })
-AimCfgGrp:AddSlider('CircleOpacity',   { Text = 'Opacity',   Default = 100, Min = 0,  Max = 100, Rounding = 0, Callback = function(v) AimCircle.Transparency = v/100 end })
-AimCfgGrp:AddSlider('CircleNumSides',  { Text = 'Smoothness',Default = 64,  Min = 4,  Max = 256, Rounding = 0, Callback = function(v) AimCircle.NumSides = v end })
+CircleGrp:AddToggle('RainbowCircle',   { Text = 'Rainbow Circle', Default = false, Callback = setRainbowCircle })
+CircleGrp:AddToggle('FillCircle',      { Text = 'Fill Circle',    Default = false, Callback = function(v) AimCircle.Filled = v end })
+CircleGrp:AddSlider('CircleThickness', { Text = 'Thickness', Default = 1,   Min = 1,  Max = 20,  Rounding = 0, Callback = function(v) AimCircle.Thickness  = v end })
+CircleGrp:AddSlider('CircleOpacity',   { Text = 'Opacity',   Default = 100, Min = 0,  Max = 100, Rounding = 0, Callback = function(v) AimCircle.Transparency = v/100 end })
+CircleGrp:AddSlider('CircleNumSides',  { Text = 'Smoothness',Default = 64,  Min = 4,  Max = 256, Rounding = 0, Callback = function(v) AimCircle.NumSides = v end })
 
 -- TriggerBot
 TriggerGrp:AddToggle('TriggerBotEnabled', { Text = 'Enable TriggerBot', Default = false })
