@@ -315,7 +315,9 @@ Library:SetToggleKeybind(Options.MenuKeybind)
 UIGrp:AddToggle('YazuWatermark', { Text = 'Watermark', Default = true,
     Tooltip = 'The small bar top-left showing FPS, ping and the hide key. Click it to bring the menu back.',
     Callback = function(on) pcall(function() Library:SetWatermarkVisibility(on) end) end })
-UIGrp:AddToggle('YazuKeybindList', { Text = 'Keybind list on screen', Default = true,
+-- Off by default. It named every bound key in a panel under the watermark,
+-- which is a list of things rin already knows while the menu is open.
+UIGrp:AddToggle('YazuKeybindList', { Text = 'Keybind list on screen', Default = false,
     Tooltip = 'A small panel under the watermark naming every bound key and lighting up while one is held. It stays on screen with the menu hidden.',
     Callback = function(on) pcall(function() Library:SetKeybindListVisibility(on) end) end })
 UIGrp:AddLabel('Minimise'):AddKeyPicker('MinimiseKeybind', { Default = 'RightAlt', NoUI = false,

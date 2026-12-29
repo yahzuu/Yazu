@@ -501,12 +501,9 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify, Icons)
             }
 
             local function redraw()
-                local parts = { state.title }
-                if state.fps > 0 then parts[#parts + 1] = state.fps .. ' fps' end
-                local ping = self:_ping()
-                if ping then parts[#parts + 1] = ping .. ' ms' end
-                parts[#parts + 1] = state.key .. ' to ' .. (self._visible and 'hide' or 'show')
-                label.Text = table.concat(parts, '   ')
+                label.Text = table.concat(
+                    Window.markSegments(state.title, state.fps, self:_ping(), state.key, self._visible),
+                    '   ')
                 dot.BackgroundColor3 = Theme.color.accent
             end
 
@@ -1046,6 +1043,34 @@ return function(Theme, Util, Primitives, Glyph, Page, Notify, Icons)
         -- the watermark says "End to hide" or "End to show" depending
         if self._watermark then self._watermark.redraw() end
         self:refreshKeybindList()
+    end
+
+    --- What the watermark says, as segments. Pure.
+    --
+    -- The hide key used to be on here always. rin's point: with the menu
+    -- open in front of you, being told which key closes it is noise -- you
+    -- just pressed it to get here. It is only worth saying when the menu is
+    -- gone and the watermark is the one thing left on screen, which is the
+    -- reason the watermark exists at all.
+    --
+    -- @param title string
+    -- @param fps number   0 means not measured yet
+    -- @param ping number|nil
+    -- @param key string
+    -- @param visible boolean  is the menu on screen
+    -- @return table array of strings
+    function Window.markSegments(title, fps, ping, key, visible)
+        local parts = { tostring(title or 'Yazu') }
+        if type(fps) == 'number' and fps > 0 then
+            parts[#parts + 1] = fps .. ' fps'
+        end
+        if ping then
+            parts[#parts + 1] = ping .. ' ms'
+        end
+        if not visible then
+            parts[#parts + 1] = tostring(key or 'LeftAlt') .. ' to show'
+        end
+        return parts
     end
 
     function Window:setWatermark(text)
