@@ -4300,7 +4300,15 @@ local function inventorySnapshot()
         for _, child in ipairs(loadout:GetChildren()) do
             slots[#slots + 1] = child
         end
+        -- The bag's slots are two frames further down and named InvSlot<N>.
+        -- The client walks them at bl_source.txt:444268 and builds the path at
+        -- 440935-440936:
+        --   Loadout.Inventory.InventoryScroll.Frame.InvSlot<N>
+        -- d31 added Loadout.Inventory alone and the count did not move,
+        -- because the slots are not its children.
         local bag = loadout:FindFirstChild('Inventory')
+        bag = bag and bag:FindFirstChild('InventoryScroll')
+        bag = bag and bag:FindFirstChild('Frame')
         if bag then
             for _, child in ipairs(bag:GetChildren()) do
                 slots[#slots + 1] = child
