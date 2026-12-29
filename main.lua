@@ -228,6 +228,15 @@ State.YazuLoads = {}
 local genv = (type(getgenv) == 'function' and getgenv()) or _G
 genv.YAZU_RUNS = (tonumber(genv.YAZU_RUNS) or 0) + 1
 local MY_RUN = genv.YAZU_RUNS
+-- rin asked why it runs twice when the autoexec file only loads it once.
+-- Worth answering with evidence rather than a theory, so each run writes
+-- down the place it started in. Two runs both in the game place would mean
+-- something really is injecting twice; a lobby run followed by a game run
+-- means getgenv survived the teleport between them, which is a count of
+-- places visited and not of hubs fighting each other.
+genv.YAZU_RUN_PLACES = genv.YAZU_RUN_PLACES or {}
+genv.YAZU_RUN_PLACES[#genv.YAZU_RUN_PLACES + 1] = tostring(game.PlaceId)
+State.YazuRunPlaces = genv.YAZU_RUN_PLACES
 local MY_TOGGLES = genv.Toggles
 local MY_OPTIONS = genv.Options
 State.YazuRun = MY_RUN
@@ -670,6 +679,8 @@ local function selfCheck()
     -- live together, and taken says how many features had to be handed this
     -- run's tables back before they could load.
     lines[#lines + 1] = 'hub runs in this VM: ' .. tostring(State.YazuRun)
+    lines[#lines + 1] = 'places those runs started in: '
+        .. table.concat(State.YazuRunPlaces or {}, ', ')
     lines[#lines + 1] = 'features that found the tables replaced: '
         .. tostring(State.YazuTablesTaken)
     local takenPaths = {}
@@ -736,6 +747,62 @@ local function selfCheck()
 end
 
 State.YazuSelfCheck = selfCheck
+
+-- ── Reload in place ───────────────────────────────────────────
+-- rin: "if you want to update the script to see if it's updated, why don't
+-- you just unload the script and then execute once again?"
+--
+-- He is right, and it is better than what the bench was doing. Wave runs
+-- elevated, so its window cannot be clicked and its console cannot be read
+-- from outside; the only way in has been the autoexec file, which means a
+-- whole Roblox relaunch for every change. The hub can fetch and run itself,
+-- though, so Yazu/run_reload.txt unloads this run and starts a fresh one in
+-- the same Roblox session. No relaunch, and no second injection either.
+--
+-- The fetch comes first on purpose. Unloading and then failing to download
+-- would leave the session with no hub at all and no way to ask for one.
+local RELOAD_FILE = 'Yazu/run_reload.txt'
+
+local function reloadInPlace()
+    if type(readfile) ~= 'function' then return false, 'no filesystem' end
+    local okSource, source = pcall(game.HttpGet, game,
+        cacheBust(repo .. 'main.lua'), true)
+    if not okSource or type(source) ~= 'string' or source == '' then
+        warn('[Yazu] reload: could not fetch main.lua: ' .. tostring(source))
+        return false, 'fetch failed'
+    end
+    local chunk, compileError = loadstring(source, 'yazu-main')
+    if not chunk then
+        warn('[Yazu] reload: main.lua would not compile: ' .. tostring(compileError))
+        return false, 'compile failed'
+    end
+    print('[Yazu] reload: unloading this run and starting a fresh one')
+    pcall(function()
+        local g = getgenv and getgenv() or _G
+        if type(g.GPO_UNLOAD) == 'function' then g.GPO_UNLOAD() end
+    end)
+    pcall(function() Library:Unload() end)
+    task.wait(1)
+    task.spawn(chunk)
+    return true
+end
+
+State.YazuReload = reloadInPlace
+
+task.spawn(function()
+    while true do
+        task.wait(5)
+        if Library.Unloaded then return end
+        if type(readfile) == 'function' then
+            local there = pcall(readfile, RELOAD_FILE)
+            if there then
+                pcall(delfile, RELOAD_FILE)
+                reloadInPlace()
+                return
+            end
+        end
+    end
+end)
 
 task.spawn(function()
     task.wait(25)
