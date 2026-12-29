@@ -493,7 +493,11 @@ end
 -- ================================================================
 --  UI
 -- ================================================================
-local AutoGrp  = Tab:AddLeftGroupbox('Auto')
+-- Twenty controls in one card, doing three jobs: hitting the ball,
+-- diving for it, and everything that decides when not to touch it.
+local AutoGrp  = Tab:AddLeftGroupbox('Auto Hit')
+local DiveGrp  = Tab:AddLeftGroupbox('Dive / Jump')
+local HoldGrp  = Tab:AddLeftGroupbox('Hold Fire')
 local ServeGrp = Tab:AddLeftGroupbox('Serve')
 local MoveGrp  = Tab:AddLeftGroupbox('Movement')
 local AimGrp   = Tab:AddRightGroupbox('Aim / Tilt')
@@ -508,10 +512,10 @@ AutoGrp:AddSlider('VB_Humanize', { Text = 'Reaction jitter (ms)', Default = 60, 
     Tooltip = 'Takes a random slice off the lead each contact, so hits are not frame-perfect and not identical. Costs nothing but the odd late touch.' })
 AutoGrp:AddSlider('VB_HitReach', { Text = 'Contact reach (studs)', Default = 12, Min = 4, Max = 20, Rounding = 0,
     Tooltip = 'The server drops any Interact over 20 studs from your character (Physics.canInteract), so 20 is the ceiling.' })
-AutoGrp:AddToggle('VB_NeverBump', { Text = 'Never bump (set or dive instead)', Default = true,
+HoldGrp:AddToggle('VB_NeverBump', { Text = 'Never bump (set or dive instead)', Default = true,
     Tooltip = 'Bump is the move that controls least. With this on the standing receive is a Set, or a Dive when the ball is wide or hit hard.' })
-AutoGrp:AddToggle('VB_AutoDive', { Text = 'Allow dive for far balls', Default = true })
-AutoGrp:AddToggle('VB_DiveOnSpikes', { Text = 'Dive on hard-hit balls', Default = true,
+DiveGrp:AddToggle('VB_AutoDive', { Text = 'Allow dive for far balls', Default = true })
+DiveGrp:AddToggle('VB_DiveOnSpikes', { Text = 'Dive on hard-hit balls', Default = true,
     Tooltip = 'At or above Game.Ball.HardHitVelocity (49 studs/s) the dive threshold is halved, because the dive hitbox is the bigger one and it survives longer.' })
 AutoGrp:AddToggle('VB_FireEarly', { Text = 'Fire early, let the hitbox wait', Default = true,
     Tooltip = 'The client hitbox polls the ball every frame until it expires, so starting the move early is how you receive a spike. Lead comes from the move\'s own Duration: 1.2 s for Dive, 0.5 s for JumpSet, 0.3 s for the rest.' })
@@ -520,22 +524,22 @@ AutoGrp:AddToggle('VB_HoldHitbox', { Text = 'Hold the hitbox for its full life',
 AutoGrp:AddToggle('VB_Charged', { Text = 'Charge moves for power', Default = false,
     Tooltip = 'Drives Registry.DoMove.onMoveRequest with a press and a release instead of calling the controller directly, which is the only path that charges. Only Bump, Set and JumpSet carry CanBeAdvanced.' })
 AutoGrp:AddSlider('VB_ChargeHold', { Text = 'Charge hold (ms)', Default = 350, Min = 50, Max = 1200, Rounding = 0 })
-AutoGrp:AddSlider('VB_DiveFrom', { Text = 'Only dive past (studs)', Default = 16, Min = 8, Max = 28, Rounding = 0,
+DiveGrp:AddSlider('VB_DiveFrom', { Text = 'Only dive past (studs)', Default = 16, Min = 8, Max = 28, Rounding = 0,
     Tooltip = 'Below this the script plays it standing. The server allows a dive out to 30 studs, so anything under that is a choice, not a limit.' })
-AutoGrp:AddSlider('VB_SpikeMargin', { Text = 'Spike only this far above the net (studs)', Default = 0, Min = -4, Max = 8, Rounding = 1,
+HoldGrp:AddSlider('VB_SpikeMargin', { Text = 'Spike only this far above the net (studs)', Default = 0, Min = -4, Max = 8, Rounding = 1,
     Tooltip = 'Contact under the net top is what the game calls TOO LOW. The exact server threshold is UNCONFIRMED, so the net top is the stand-in: raise this if you still see TOO LOW, lower it if it refuses spikes you would have made.' })
 AutoGrp:AddToggle('VB_AutoBlock', { Text = 'Block balls coming over the net', Default = false })
-AutoGrp:AddToggle('VB_SkipDead', { Text = 'Skip hits the game would ignore', Default = true,
+HoldGrp:AddToggle('VB_SkipDead', { Text = 'Skip hits the game would ignore', Default = true,
     Tooltip = 'Asks DoMove.Game.isHitboxSkipped first, so the script does not burn a move while you are still the last hitter.' })
-AutoGrp:AddToggle('VB_AntiOut', { Text = 'Let out balls land', Default = false,
+HoldGrp:AddToggle('VB_AntiOut', { Text = 'Let out balls land', Default = false,
     Tooltip = 'Uses the game\'s own Physics.isPositionInCourt on the predicted landing point and holds the hit when the ball is going out on your side. Off by default: on a map with no Courtlines part that call answers false for everything, which would hold every hit.' })
-AutoGrp:AddToggle('VB_IgnoreGates', { Text = 'Ignore round-state checks', Default = false,
+HoldGrp:AddToggle('VB_IgnoreGates', { Text = 'Ignore round-state checks', Default = false,
     Tooltip = 'Drops the IsPlaying / IsServing / power-ball checks and keeps only IsBusy and the debounce. Turn this on if the status panel shows a state stuck in a value that is holding auto hit back.' })
-AutoGrp:AddToggle('VB_AutoJump', { Text = 'Auto jump to meet a high ball', Default = false,
+DiveGrp:AddToggle('VB_AutoJump', { Text = 'Auto jump to meet a high ball', Default = false,
     Tooltip = 'Spike, Block and JumpSet are aerial moves: the client refuses them unless you are already airborne.' })
-AutoGrp:AddToggle('VB_LearnJump', { Text = 'Learn my jump timing', Default = true,
+DiveGrp:AddToggle('VB_LearnJump', { Text = 'Learn my jump timing', Default = true,
     Tooltip = 'Times your own jumps to apex and uses the measured value as the jump lead. Falls back to the slider until it has a sample.' })
-AutoGrp:AddSlider('VB_JumpLead', { Text = 'Jump this early (ms)', Default = 420, Min = 100, Max = 900, Rounding = 0 })
+DiveGrp:AddSlider('VB_JumpLead', { Text = 'Jump this early (ms)', Default = 420, Min = 100, Max = 900, Rounding = 0 })
 
 ServeGrp:AddToggle('VB_AutoServe', { Text = 'Auto serve', Default = false,
     Tooltip = 'Runs the game\'s two-press toss: the first press raises the power ball, the second sends GameService:Serve.' })

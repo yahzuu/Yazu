@@ -207,7 +207,10 @@ end
 -- ================================================================
 --  UI — ESP TAB
 -- ================================================================
+-- Fifteen controls in one card, where eight of them were the marks the
+-- ESP draws and seven were how it draws them. The split is that line.
 local EspGrp      = Tabs.ESP:AddLeftGroupbox('ESP')
+local EspMarkGrp  = Tabs.ESP:AddLeftGroupbox('ESP Marks')
 local EspColorGrp = Tabs.ESP:AddRightGroupbox('Colors')
 
 EspGrp:AddToggle('ToggleEsp',   { Text = 'Enable ESP', Default = false, Callback = startEsp })
@@ -230,14 +233,14 @@ EspGrp:AddSlider('EspTextSize', {
 })
 EspGrp:AddSlider('EspThickness',   { Text = 'Thickness',      Default = 1, Min = 1, Max = 10, Rounding = 0 })
 EspGrp:AddSlider('EspOpacity',     { Text = 'Opacity (0-1)',   Default = 1, Min = 0, Max = 1,  Rounding = 1 })
-EspGrp:AddToggle('EspBoxes',       { Text = 'Boxes',           Default = false })
-EspGrp:AddToggle('EspBoxFilled',   { Text = 'Filled Boxes',    Default = false })
-EspGrp:AddToggle('EspNames',       { Text = 'Names',           Default = true  })
-EspGrp:AddToggle('EspHealth',      { Text = 'Health',          Default = true  })
-EspGrp:AddToggle('EspDist',        { Text = 'Distance',        Default = false })
-EspGrp:AddToggle('EspTracers',     { Text = 'Tracers',         Default = false })
-EspGrp:AddToggle('EspTracerMouse', { Text = 'Tracers from Mouse', Default = false })
-EspGrp:AddToggle('EspUseTeamColor',{ Text = 'Use Team Color',  Default = false })
+EspMarkGrp:AddToggle('EspBoxes',       { Text = 'Boxes',           Default = false })
+EspMarkGrp:AddToggle('EspBoxFilled',   { Text = 'Filled Boxes',    Default = false })
+EspMarkGrp:AddToggle('EspNames',       { Text = 'Names',           Default = true  })
+EspMarkGrp:AddToggle('EspHealth',      { Text = 'Health',          Default = true  })
+EspMarkGrp:AddToggle('EspDist',        { Text = 'Distance',        Default = false })
+EspMarkGrp:AddToggle('EspTracers',     { Text = 'Tracers',         Default = false })
+EspMarkGrp:AddToggle('EspTracerMouse', { Text = 'Tracers from Mouse', Default = false })
+EspMarkGrp:AddToggle('EspUseTeamColor',{ Text = 'Use Team Color',  Default = false })
 
 EspColorGrp:AddLabel('Enemy Color'):AddColorPicker('EnemyColor', { Default = Color3.fromRGB(255,0,0), Title = 'Enemy Color' })
 EspColorGrp:AddToggle('RainbowEnemy', {

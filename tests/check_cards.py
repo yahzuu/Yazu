@@ -21,15 +21,8 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 # Everything left is in a universal page or another game's file.  Every
 # Bloodlines card is at or under the limit now.
-BASELINE = {
-    ('aimbot.lua', 'Config'): 24,
-    ('aimbot.lua', 'Aimbot'): 22,
-    ('volleyball_legends.lua', 'Auto'): 20,
-    ('aot.lua', 'Gear, speeds, grabs (client state)'): 18,
-    ('aimbot.lua', 'Checks'): 17,
-    ('misc.lua', 'Misc'): 15,
-    ('esp.lua', 'ESP'): 15,
-}
+# Every card in every file is at or under the limit. Nothing is held.
+BASELINE = {}
 
 # `local Name = ...:AddLeftGroupbox('Title')`, and the table-field form
 # `name = ...:AddLeftGroupbox('Title')` a file uses when it has run out of
