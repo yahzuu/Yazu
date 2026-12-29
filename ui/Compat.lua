@@ -635,9 +635,11 @@ return function(Library)
 
         Compat.shim = shim
 
+        -- Silent on purpose. This fires on every control the user touches,
+        -- so a toast here is one per click.
         function shim:AttemptSave()
             if self.SaveManager and type(self.SaveManager.Save) == 'function' then
-                pcall(self.SaveManager.Save, self.SaveManager)
+                pcall(self.SaveManager.Save, self.SaveManager, nil, true)
             end
         end
 
@@ -750,11 +752,11 @@ return function(Library)
             return Library:BuildConfigCard(tab._page, 'right')
         end
 
-        function manager:Save(name)
+        function manager:Save(name, silent)
             if not Library.config then
                 return false, 'no config'
             end
-            return Library.config:save(name)
+            return Library.config:save(name, silent)
         end
 
         function manager:Load(name)

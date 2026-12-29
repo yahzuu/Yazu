@@ -849,7 +849,7 @@ do
     check('the Notify module is reachable', type(Library.NotifyModule) == 'table')
     check('and Library:Notify is still the method', type(Library.Notify) == 'function')
     local metrics = Library.NotifyModule.metrics
-    check('a toast opens 150 wide', metrics.width == 150, metrics.width)
+    check('a toast opens 190 wide', metrics.width == 190, metrics.width)
     check('5px between stacked toasts', metrics.gap == 5, metrics.gap)
     check('12px from the screen edge', metrics.margin == 12, metrics.margin)
     check('at most two live at once', metrics.maxLive == 2, metrics.maxLive)
@@ -865,9 +865,9 @@ do
     check('clampWidth caps above the maximum', N.clampWidth(9000) == 300, N.clampWidth(9000))
     check('clampWidth rounds a fraction', N.clampWidth(199.6) == 200, N.clampWidth(199.6))
     check('clampWidth reads a numeric string', N.clampWidth('164') == 164, N.clampWidth('164'))
-    check('clampWidth falls back on nonsense', N.clampWidth('wide') == 150, N.clampWidth('wide'))
-    check('clampWidth falls back on nil', N.clampWidth(nil) == 150, N.clampWidth(nil))
-    check('clampWidth falls back on nan', N.clampWidth(0 / 0) == 150, N.clampWidth(0 / 0))
+    check('clampWidth falls back on nonsense', N.clampWidth('wide') == 190, N.clampWidth('wide'))
+    check('clampWidth falls back on nil', N.clampWidth(nil) == 190, N.clampWidth(nil))
+    check('clampWidth falls back on nan', N.clampWidth(0 / 0) == 190, N.clampWidth(0 / 0))
     check('clampMax holds a sane value', N.clampMax(4) == 4, N.clampMax(4))
     check('clampMax floors at one', N.clampMax(0) == 1, N.clampMax(0))
     check('clampMax floors a negative at one', N.clampMax(-5) == 1, N.clampMax(-5))
@@ -892,13 +892,13 @@ do
         #N.trimBody(string.rep('x', 400), 120))
 
     local tiny, small, mid, big = N.textFor(130), N.textFor(178), N.textFor(230), N.textFor(290)
-    check('a narrow toast gets the smallest type', tiny.title == 11 and tiny.body == 10)
-    check('the default toast gets 12 over 11', small.title == 12 and small.body == 11)
-    check('a wide toast keeps 12 over 11', mid.title == 12 and mid.body == 11)
-    check('the widest toast gets 13 over 12', big.title == 13 and big.body == 12)
+    check('a narrow toast gets the smallest type', tiny.title == 12 and tiny.body == 11)
+    check('the default toast gets 13 over 12', small.title == 13 and small.body == 12)
+    check('a wide toast keeps 14 over 13', mid.title == 14 and mid.body == 13)
+    check('the widest toast gets 15 over 14', big.title == 15 and big.body == 14)
     check('padding grows with the box',
         tiny.padX < small.padX and small.padX < mid.padX and mid.padX < big.padX)
-    check('type never outgrows its box', big.title <= 13 and tiny.padY >= 6)
+    check('type never outgrows its box', big.title <= 15 and tiny.padY >= 7)
     check('textFor clamps its own input', N.textFor(9000).title == N.textFor(300).title)
 
     local W = Library:CreateWindow({ Title = 'Yazu', Subtitle = '0.1', AutoShow = true })
@@ -906,7 +906,7 @@ do
 
     local first = win.notifications:post({ title = 'One', body = 'A line of body text.' })
     check('the toast holder takes the default width',
-        first ~= nil and win.notifications._holder.Size.X.Offset == 150,
+        first ~= nil and win.notifications._holder.Size.X.Offset == 190,
         win.notifications._holder.Size.X.Offset)
 
     -- The stretch. A UIListLayout on the card itself put the accent stripe in
@@ -930,7 +930,7 @@ do
                 rows and tostring(rows.Size) or 'no rows frame')
             -- and the card itself is still a fixed width that grows in Y
             check('the card is a fixed width', card.Size.X.Scale == 0
-                and card.Size.X.Offset == 150, tostring(card.Size))
+                and card.Size.X.Offset == 190, tostring(card.Size))
         end
     end
 
