@@ -8046,18 +8046,39 @@ do
         end
         local payload = Pure.sessionEmbed(sessionStats(), itemInfo, dropContext())
         if not payload then return false, 'nothing to report' end
-        local ok, err = pcall(function()
+        -- The response was being thrown away, so "sent" only ever meant
+        -- the call did not throw. Discord answers 204 on a webhook it
+        -- accepted and 4xx on one it did not, and that is the only part
+        -- of delivery this machine can actually see.
+        local ok, response = pcall(function()
             return request({ Url = dropWebhookUrl(), Method = 'POST',
                 Headers = { ['Content-Type'] = 'application/json' },
                 Body = httpEncode(payload) })
         end)
         dropSession.lastReport = os.clock()
-        ledgerRecord('report', 'post', ok and true or false,
-            ok and ('sent (' .. tostring(why) .. ')') or tostring(err))
-        return ok, err
+        local status, body
+        if ok and type(response) == 'table' then
+            status = tonumber(response.StatusCode) or tonumber(response.Status)
+            body = response.Body
+        end
+        local accepted = ok and status ~= nil and status >= 200 and status < 300
+        local note
+        if not ok then
+            note = 'threw: ' .. tostring(response)
+        elseif status == nil then
+            note = 'sent, but this executor returned no status code'
+        else
+            note = 'HTTP ' .. tostring(status)
+                .. (accepted and '' or (': ' .. tostring(body)))
+        end
+        ledgerRecord('report', 'post', accepted, note .. ' (' .. tostring(why) .. ')')
+        return ok, note, status
     end
 
     State.BloodlinesSessionReport = postReport
+    -- Published so a check run can read the same counters the webhook
+    -- reports, instead of a second count that could disagree with it.
+    State.BloodlinesSessionStats = sessionStats
 
     -- Deaths are worth counting because a run that earned a lot and died six
     -- times is not the same run as one that earned a lot and never did.
