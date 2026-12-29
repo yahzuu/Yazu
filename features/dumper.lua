@@ -23,6 +23,93 @@ local LocalPlayer    = PlayersService.LocalPlayer
 --  time with no pcall, killing the whole feature before any UI built.
 -- ================================================================
 
+local Options = getgenv().Options
+local Toggles = getgenv().Toggles
+
+-- ================================================================
+--  SAVE WORLD
+--
+--  rin asked for a world save rather than another script dump,
+--  because the script dump only ever carries what was streamed in
+--  around him. He pointed at UniversalSynSaveInstance.
+--
+--  The loader below is the project's own documented loadstring,
+--  copied as published. Its own README requires this credit line and
+--  forbids claiming authorship:
+--
+--      UniversalSynSaveInstance https://discord.gg/wx4ThpAsmw
+--      https://github.com/luau/UniversalSynSaveInstance
+--
+--  Options is left EMPTY on purpose. The project's upstream repo was
+--  404 from this bench when this was written and its mirror carries
+--  only the loader stub, so the option names could not be read. An
+--  invented option name would either be ignored or throw. Defaults it
+--  is, and where the file lands gets read off the disk afterwards
+--  rather than guessed at here.
+-- ================================================================
+
+local USSI_SOURCES = {
+    'https://raw.githubusercontent.com/luau/UniversalSynSaveInstance/main/',
+    'https://codeberg.org/phoriah/UniversalSynSaveInstance/raw/branch/main/',
+    'https://raw.githubusercontent.com/rbxlx/UniversalSynSaveInstance/main/',
+}
+local USSI_CACHE = 'ussi_cache/saveinstance.luau'
+
+local function loadSaveInstance()
+    for _, base in ipairs(USSI_SOURCES) do
+        local ok, source = pcall(game.HttpGet, game, base .. 'saveinstance.luau', true)
+        if ok and type(source) == 'string' and source ~= '' then
+            local chunk = loadstring(source, 'saveinstance')
+            if chunk then
+                task.spawn(function()
+                    pcall(makefolder, 'ussi_cache')
+                    pcall(writefile, USSI_CACHE, source)
+                end)
+                return chunk
+            end
+        end
+    end
+    -- Nothing reachable: the copy from last time, if there is one.
+    local ok, cached = pcall(readfile, USSI_CACHE)
+    if ok and type(cached) == 'string' and cached ~= '' then
+        return loadstring(cached, 'saveinstance')
+    end
+    return nil
+end
+
+local saving = false
+
+local function saveWorld()
+    if saving then return false, 'already running' end
+    if type(loadstring) ~= 'function' then
+        return false, 'this executor has no loadstring'
+    end
+    saving = true
+    local chunk = loadSaveInstance()
+    if not chunk then
+        saving = false
+        return false, 'could not fetch saveinstance from any source'
+    end
+    local okRun, saveinstance = pcall(chunk)
+    if not okRun or type(saveinstance) ~= 'function' then
+        saving = false
+        return false, 'saveinstance did not return a function'
+    end
+    task.spawn(function()
+        print('[yazu] Save World: UniversalSynSaveInstance https://discord.gg/wx4ThpAsmw')
+        local ok, err = pcall(saveinstance, {})
+        if ok then
+            print('[yazu] Save World finished.')
+        else
+            warn('[yazu] Save World failed: ' .. tostring(err))
+        end
+        saving = false
+    end)
+    return true
+end
+
+State.YazuSaveWorld = saveWorld
+
 local FOLDER_ROOT    = "YazuDumper"
 local FOLDER_SESSION = FOLDER_ROOT .. "/" .. tostring(os.time())
 local filesystemReady = false
@@ -835,59 +922,121 @@ end
 
 local DumperGroupbox = Tabs.Dumper:AddLeftGroupbox('Dumper')
 
+-- rin: "low-key fix up the dumpers, it looks a little messy." It was
+-- eighteen buttons down three stacked cards, one per service, with
+-- ReplicatedStorage listed twice. It is one card now: pick what you want
+-- in a list and press the one button.
+local DUMP_TARGETS = {
+    'Scripts', 'Instance Tree', 'Network', 'Globals',
+    'Workspace', 'ReplicatedStorage', 'ReplicatedFirst',
+    'StarterGui', 'StarterPack', 'Players',
+    'Backpack', 'PlayerGui', 'Character',
+}
+
+local SERVICE_TARGETS = {
+    Workspace = 'Workspace',
+    ReplicatedStorage = 'ReplicatedStorage',
+    ReplicatedFirst = 'ReplicatedFirst',
+    StarterGui = 'StarterGui',
+    StarterPack = 'StarterPack',
+    Players = 'Players',
+}
+
+local PLAYER_TARGETS = {
+    Backpack = function() return LocalPlayer.Backpack end,
+    PlayerGui = function() return LocalPlayer.PlayerGui end,
+    Character = function() return LocalPlayer.Character end,
+}
+
+--- Whatever shape the dropdown hands back, as a list of names.
+local function pickedTargets()
+    local value = Options.DumpPick and Options.DumpPick.Value
+    local out = {}
+    if type(value) == 'string' then
+        if value ~= '' then out[#out + 1] = value end
+    elseif type(value) == 'table' then
+        for key, entry in pairs(value) do
+            if type(key) == 'number' then
+                if type(entry) == 'string' and entry ~= '' then out[#out + 1] = entry end
+            elseif entry == true and type(key) == 'string' then
+                out[#out + 1] = key
+            end
+        end
+    end
+    table.sort(out)
+    return out
+end
+
+--- Run one target. Returns a line for the notification.
+local function runTarget(name)
+    if name == 'Scripts' then
+        return 'scripts: ' .. dumpAllScripts()
+    elseif name == 'Instance Tree' then
+        dumpInstanceTree()
+        return 'instance tree'
+    elseif name == 'Network' then
+        dumpNetworkMetadata()
+        return 'network'
+    elseif name == 'Globals' then
+        dumpEnvGlobals()
+        return 'globals'
+    end
+    local service = SERVICE_TARGETS[name]
+    if service then
+        return service .. ': ' .. dumpSingleService(service)
+    end
+    local container = PLAYER_TARGETS[name]
+    if container then
+        return name .. ': ' .. dumpLocalPlayerContainer(name, container)
+    end
+    return name .. ': not a target this build knows'
+end
+
 DumperGroupbox:AddButton({
-    Text = 'Full Dump (All Services)',
+    Text = 'Save World',
+    Tooltip = 'Writes the whole place out as an .rbxlx you can open',
+    Func = function()
+        guarded(function()
+            local ok, err = saveWorld()
+            Library:Notify(ok and 'Save World started. Watch the console.'
+                or ('Save World: ' .. tostring(err)), 8)
+        end)
+    end,
+})
+
+DumperGroupbox:AddButton({
+    Text = 'Full Dump',
+    Tooltip = 'Scripts, instance tree, network and globals, in one go',
     Func = function()
         guarded(function()
             local count = dumpAllScripts()
             dumpInstanceTree()
             dumpNetworkMetadata()
             dumpEnvGlobals()
-            Library:Notify(
-                string.format('Full dump done — %d scripts saved', count)
-            )
+            Library:Notify(string.format('Full dump done, %d scripts saved', count))
         end)
     end,
 })
 
-DumperGroupbox:AddButton({
-    Text = 'Dump All Scripts Only',
-    Func = function()
-        guarded(function()
-            local count = dumpAllScripts()
-            Library:Notify(
-                string.format('Script dump done — %d scripts saved', count)
-            )
-        end)
-    end,
+DumperGroupbox:AddDropdown('DumpPick', {
+    Text = 'Dump',
+    Values = DUMP_TARGETS,
+    Multi = true,
+    AllowNull = true,
+    Tooltip = 'What to write out. None = scripts',
 })
 
 DumperGroupbox:AddButton({
-    Text = 'Dump Instance Tree',
+    Text = 'Dump Picked',
     Func = function()
         guarded(function()
-            dumpInstanceTree()
-            Library:Notify('Instance tree saved to Instance_Tree.json')
-        end)
-    end,
-})
-
-DumperGroupbox:AddButton({
-    Text = 'Dump Network Metadata',
-    Func = function()
-        guarded(function()
-            dumpNetworkMetadata()
-            Library:Notify('Network metadata saved to Network_Meta.txt')
-        end)
-    end,
-})
-
-DumperGroupbox:AddButton({
-    Text = 'Dump Env Globals',
-    Func = function()
-        guarded(function()
-            dumpEnvGlobals()
-            Library:Notify('Env globals saved to Env_Globals.txt')
+            local picked = pickedTargets()
+            if #picked == 0 then picked = { 'Scripts' } end
+            local done = {}
+            for _, name in ipairs(picked) do
+                done[#done + 1] = runTarget(name)
+            end
+            Library:Notify(table.concat(done, ', '), 8)
         end)
     end,
 })
@@ -896,124 +1045,6 @@ DumperGroupbox:AddButton({
     Text = 'Show Output Folder',
     Func = function()
         Library:Notify('Output: ' .. FOLDER_SESSION)
-    end,
-})
-
--- ================================================================
---  UI — LEFT GROUPBOX 2: Per-Service Script Dumps
--- ================================================================
-
-local ServiceGroupbox = Tabs.Dumper:AddLeftGroupbox('Dump by Service')
-
-ServiceGroupbox:AddButton({
-    Text = 'Force ReplicatedStorage Dump',
-    Func = function()
-        guarded(function()
-            local count = dumpSingleService('ReplicatedStorage')
-            Library:Notify('ReplicatedStorage — ' .. count .. ' scripts saved')
-        end)
-    end,
-})
-
-ServiceGroupbox:AddButton({
-    Text = 'Workspace',
-    Func = function()
-        guarded(function()
-            local count = dumpSingleService('Workspace')
-            Library:Notify('Workspace — ' .. count .. ' scripts saved')
-        end)
-    end,
-})
-
-ServiceGroupbox:AddButton({
-    Text = 'ReplicatedStorage',
-    Func = function()
-        guarded(function()
-            local count = dumpSingleService('ReplicatedStorage')
-            Library:Notify('ReplicatedStorage — ' .. count .. ' scripts saved')
-        end)
-    end,
-})
-
-ServiceGroupbox:AddButton({
-    Text = 'ReplicatedFirst',
-    Func = function()
-        guarded(function()
-            local count = dumpSingleService('ReplicatedFirst')
-            Library:Notify('ReplicatedFirst — ' .. count .. ' scripts saved')
-        end)
-    end,
-})
-
-ServiceGroupbox:AddButton({
-    Text = 'StarterGui',
-    Func = function()
-        guarded(function()
-            local count = dumpSingleService('StarterGui')
-            Library:Notify('StarterGui — ' .. count .. ' scripts saved')
-        end)
-    end,
-})
-
-ServiceGroupbox:AddButton({
-    Text = 'StarterPack',
-    Func = function()
-        guarded(function()
-            local count = dumpSingleService('StarterPack')
-            Library:Notify('StarterPack — ' .. count .. ' scripts saved')
-        end)
-    end,
-})
-
-ServiceGroupbox:AddButton({
-    Text = 'Players',
-    Func = function()
-        guarded(function()
-            local count = dumpSingleService('Players')
-            Library:Notify('Players — ' .. count .. ' scripts saved')
-        end)
-    end,
-})
-
--- ================================================================
---  UI — LEFT GROUPBOX 3: LocalPlayer Container Dumps
--- ================================================================
-
-local LocalPlayerGroupbox = Tabs.Dumper:AddLeftGroupbox('LocalPlayer Dumps')
-
-LocalPlayerGroupbox:AddButton({
-    Text = 'LP / Backpack',
-    Func = function()
-        guarded(function()
-            local count = dumpLocalPlayerContainer('Backpack', function()
-                return LocalPlayer.Backpack
-            end)
-            Library:Notify('LP/Backpack — ' .. count .. ' scripts saved')
-        end)
-    end,
-})
-
-LocalPlayerGroupbox:AddButton({
-    Text = 'LP / PlayerGui',
-    Func = function()
-        guarded(function()
-            local count = dumpLocalPlayerContainer('PlayerGui', function()
-                return LocalPlayer.PlayerGui
-            end)
-            Library:Notify('LP/PlayerGui — ' .. count .. ' scripts saved')
-        end)
-    end,
-})
-
-LocalPlayerGroupbox:AddButton({
-    Text = 'LP / Character',
-    Func = function()
-        guarded(function()
-            local count = dumpLocalPlayerContainer('Character', function()
-                return LocalPlayer.Character
-            end)
-            Library:Notify('LP/Character — ' .. count .. ' scripts saved')
-        end)
     end,
 })
 
