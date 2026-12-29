@@ -410,3 +410,35 @@ do
         'saved boss spots are not exported')
     print('  Save This Spot has somewhere to write')
 end
+
+-- ── the Continue screen ───────────────────────────────────────
+-- rin: "when I load in I have to press something and then press continue,
+-- and then that's when I actually spawn in." The labels are confirmed from
+-- a screenshot of his client; the GUI path is not known, so the button is
+-- found by its own text.
+do
+    assert(type(State.BloodlinesPressContinue) == 'function',
+        'the Continue press is not exported')
+    assert(type(State.BloodlinesShowingButtons) == 'function',
+        'the button scan is not exported')
+
+    -- Nothing on screen in the stub, so it reports that rather than
+    -- pressing something it guessed at.
+    local ok, why = State.BloodlinesPressContinue()
+    assert(ok == false, 'with no button on screen nothing may be pressed')
+    assert(type(why) == 'string' and why ~= '', 'and it has to say why, got ' .. tostring(why))
+    print('  no Continue on screen: ' .. why)
+
+    local found = State.BloodlinesShowingButtons()
+    assert(type(found) == 'table', 'the scan returns a list')
+    for _, entry in ipairs(found) do
+        assert(type(entry.text) == 'string', 'every entry carries its text')
+        assert(entry.text == string.lower(entry.text), 'text is lowered for matching')
+        assert(entry.instance ~= nil, 'and the button itself')
+    end
+    print('  the button scan returned ' .. #found .. ' showing buttons')
+
+    assert(Toggles.BL_AutoContinue ~= nil, 'Auto Continue has no toggle')
+    assert(Toggles.BL_AutoContinue.Value == true, 'Auto Continue starts on')
+    assert(Options.BL_ContinueDelay ~= nil, 'the settle delay has no slider')
+end

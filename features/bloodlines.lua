@@ -2473,6 +2473,187 @@ local TargetGrp  = (Tabs.blBossFarm or Tab):AddRightGroupbox('Target')
 local FarmAdv    = (Tabs.blBossFarm or Tab):AddRightGroupbox('Advanced')
 local UtilGrp    = (Tabs.blItemFarm or Tab):AddLeftGroupbox('Harvest')
 local QuestGrp   = (Tabs.blProgress or Tab):AddLeftGroupbox('Quests')
+-- ================================================================
+--  LOAD IN
+--
+--  rin: "when I load in I have to press something and then press
+--  continue, and then that's when I actually spawn in."
+--
+--  CONFIRMED from a screenshot of his client, 2026-12-29 05:40. On
+--  arriving in the main game a column of buttons sits bottom left:
+--
+--      New Game | Continue | Customize | Server List | Codes
+--      Controls | Main Menu
+--
+--  The labels are what the screenshot shows. The GUI path is NOT known:
+--  the 1695 dump covers modules and ReplicatedStorage, not PlayerGui,
+--  and the recorder's tree only names the top-level ScreenGuis, of
+--  which LoadingGui is the enabled candidate. So this finds the button
+--  by its own text rather than by a path invented here, and it prints
+--  the full path the first time it fires, which is how the path gets
+--  recorded for good.
+--
+--  "Continue" and nothing else. New Game would start a fresh character
+--  over the top of a real one, so the match is exact rather than a
+--  substring, and every other label is ignored.
+-- ================================================================
+
+-- Wrapped in a do block: bloodlines.lua sits at Luau's 200 local
+-- register ceiling at file scope, and a block frees its names on exit.
+do
+    local CONTINUE_TEXT = 'continue'
+    local continueState = { fired = false, path = nil, looked = 0 }
+
+    --- Trim and lower a button's visible text. Pure.
+    local function buttonText(instance)
+        local ok, text = pcall(function() return instance.Text end)
+        if not ok or type(text) ~= 'string' then return nil end
+        text = string.gsub(text, '<[^>]->', '')          -- rich text tags
+        text = string.gsub(text, '%s+', ' ')
+        text = string.gsub(text, '^%s*(.-)%s*$', '%1')
+        if text == '' then return nil end
+        return string.lower(text)
+    end
+
+    --- Is this button on screen and able to be pressed? A button inside a
+    --- hidden frame is not, so every ancestor is checked too.
+    local function buttonShowing(instance)
+        local ok, visible = pcall(function() return instance.Visible end)
+        if not ok or visible == false then return false end
+        local node = instance.Parent
+        while node and node ~= game do
+            local okVis, vis = pcall(function() return node.Visible end)
+            if okVis and vis == false then return false end
+            local okEn, enabled = pcall(function() return node.Enabled end)
+            if okEn and enabled == false then return false end
+            node = node.Parent
+        end
+        return true
+    end
+
+    --- Every showing button in the PlayerGui, as { instance, text, path }.
+    local function showingButtons()
+        local out = {}
+        local gui = LocalPlayer:FindFirstChildOfClass('PlayerGui')
+        if not gui then return out end
+        local ok, kids = pcall(function() return gui:GetDescendants() end)
+        if not ok or type(kids) ~= 'table' then return out end
+        for _, node in ipairs(kids) do
+            local isButton = false
+            pcall(function() isButton = node:IsA('TextButton') or node:IsA('ImageButton') end)
+            if isButton and buttonShowing(node) then
+                local text = buttonText(node)
+                if text then
+                    local path
+                    pcall(function() path = node:GetFullName() end)
+                    out[#out + 1] = { instance = node, text = text, path = path or node.Name }
+                end
+            end
+        end
+        return out
+    end
+
+    --- Press a button the way the game's own click would. Returns ok, how.
+    local function pressButton(instance)
+        local connections = rawget(getfenv(), 'getconnections') or getconnections
+        if type(connections) == 'function' then
+            for _, signalName in ipairs({ 'MouseButton1Click', 'MouseButton1Down', 'Activated' }) do
+                local ok, list = pcall(function() return connections(instance[signalName]) end)
+                if ok and type(list) == 'table' and #list > 0 then
+                    local fired = false
+                    for _, connection in ipairs(list) do
+                        if pcall(function() connection:Fire() end) then fired = true end
+                    end
+                    if fired then return true, signalName end
+                end
+            end
+            return false, 'no connections on that button'
+        end
+        return false, 'this executor has no getconnections'
+    end
+
+    --- Find the Continue button and press it. Returns ok, howOrWhy.
+    local function pressContinue()
+        continueState.looked = continueState.looked + 1
+        for _, entry in ipairs(showingButtons()) do
+            if entry.text == CONTINUE_TEXT then
+                local ok, how = pressButton(entry.instance)
+                if ok then
+                    continueState.fired = true
+                    continueState.path = entry.path
+                    print('[yazu] Continue pressed via ' .. tostring(how) .. ' at ' .. tostring(entry.path))
+                end
+                return ok, how
+            end
+        end
+        return false, 'no Continue button on screen'
+    end
+
+    State.BloodlinesPressContinue = pressContinue
+    State.BloodlinesShowingButtons = showingButtons
+
+    local LoadGrp = (Tabs.blHome or Tab):AddLeftGroupbox('Load In')
+
+    LoadGrp:AddToggle('BL_AutoContinue', { Text = 'Auto Continue', Default = true,
+        -- Only the button whose text is exactly "Continue". New Game sits
+        -- right above it and would start a fresh character over a real one.
+        Tooltip = 'Press Continue for you when the game asks' })
+    LoadGrp:AddSlider('BL_ContinueDelay', { Text = 'Wait First', Default = 2, Min = 0, Max = 15, Rounding = 0,
+        Tooltip = 'Seconds to let the screen settle before pressing' })
+    LoadGrp:AddButton({ Text = 'Press Continue Now', Func = function()
+        local ok, why = pressContinue()
+        Library:Notify(ok and 'Pressed Continue' or tostring(why), 4)
+    end })
+    LoadGrp:AddButton({ Text = 'Show Me The Buttons', Func = function()
+        -- The path is unknown, so this is how it gets written down. Every
+        -- showing button, with its full path, in the console.
+        local found = showingButtons()
+        if #found == 0 then
+            Library:Notify('No buttons showing', 4)
+            print('[yazu] no showing buttons in PlayerGui')
+            return
+        end
+        print('[yazu] ' .. #found .. ' showing buttons:')
+        for _, entry in ipairs(found) do
+            print(string.format('  %-28s %s', '"' .. entry.text .. '"', entry.path))
+        end
+        Library:Notify(#found .. ' buttons listed in the console', 5)
+    end })
+    local ContinueStatus = LoadGrp:AddLabel('Idle.', true)
+
+    task.spawn(function()
+        local startedAt = os.clock()
+        while not Library.Unloaded do
+            task.wait(0.5)
+            local on = Toggles.BL_AutoContinue and Toggles.BL_AutoContinue.Value
+            if on and not continueState.fired then
+                local wait_ = Options.BL_ContinueDelay and Options.BL_ContinueDelay.Value or 2
+                if os.clock() - startedAt >= wait_ then
+                    local ok = pressContinue()
+                    if ok then
+                        pcall(function() ContinueStatus:SetText('Pressed Continue.') end)
+                    end
+                end
+            end
+        end
+    end)
+
+    task.spawn(function()
+        while not Library.Unloaded do
+            task.wait(2)
+            local text
+            if continueState.fired then
+                text = 'Pressed Continue at ' .. tostring(continueState.path)
+            elseif continueState.looked == 0 then
+                text = 'Idle.'
+            else
+                text = 'Looking. ' .. continueState.looked .. ' passes, no Continue on screen yet.'
+            end
+            pcall(function() ContinueStatus:SetText(text) end)
+        end
+    end)
+end
+
 local CharGrp    = (Tabs.blHome or Tab):AddLeftGroupbox('Character')
 local EspGrp     = (Tabs.blItemsMobs or Tab):AddLeftGroupbox('Item ESP')
 local VisualGrp  = (Tabs.blOverlays or Tab):AddLeftGroupbox('Visual')
