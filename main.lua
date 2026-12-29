@@ -206,10 +206,18 @@ local function recordLoad(path, ok, err, attempts)
 end
 
 local function safeLoad(path)
-    local ok, err = pcall(function()
+    -- xpcall rather than pcall: a traceback says which call reached the
+    -- failing line, which a bare message does not. The self-check writes
+    -- it to disk, and that is the only way it can be read on a machine
+    -- where the executor runs elevated.
+    local trace
+    local ok, err = xpcall(function()
         load(path)(State, Tabs, Services, Library)
+    end, function(message)
+        trace = debug and debug.traceback and debug.traceback(tostring(message), 2) or nil
+        return message
     end)
-    recordLoad(path, ok, err, 1)
+    recordLoad(path, ok, trace or err, 1)
     if not ok then
         warn('[Yazu] Failed to load ' .. path .. ': ' .. tostring(err))
     end
@@ -217,20 +225,36 @@ end
 
 -- Like safeLoad, but a feature that must be there (the Bloodlines recorder) is tried up to three times: a failed download or a
 -- half-ready game is the usual reason it is missing on one run and present on the next.
+-- The retry covers the download, not the feature.
+--
+-- It used to re-run the whole thing: fetch, compile and call, up to three
+-- times. A feature that built half its UI and then threw got called again
+-- and built that half a second time, which is why the self-check found the
+-- Recorder page carrying two cards both named "What To Record". Fetching
+-- and calling are separate now, so the body runs exactly once however many
+-- times the download has to be retried.
 local function safeLoadRetry(path, tries)
-    local last
+    local fn, last
     for attempt = 1, tries do
-        local ok, err = pcall(function() load(path)(State, Tabs, Services, Library) end)
-        if ok then
-            recordLoad(path, true, nil, attempt)
-            return true
+        local ok, got = pcall(load, path)
+        if ok and type(got) == 'function' then
+            fn = got
+            break
         end
-        last = err
-        warn('[Yazu] ' .. path .. ' attempt ' .. attempt .. '/' .. tries .. ' failed: ' .. tostring(err))
+        last = ok and ('returned a ' .. type(got) .. ', not a function') or got
+        warn('[Yazu] ' .. path .. ' fetch ' .. attempt .. '/' .. tries .. ' failed: ' .. tostring(last))
         task.wait(1.5)
     end
-    recordLoad(path, false, last, tries)
-    return false
+    if not fn then
+        recordLoad(path, false, last, tries)
+        return false
+    end
+    local ok, err = pcall(fn, State, Tabs, Services, Library)
+    recordLoad(path, ok, err, 1)
+    if not ok then
+        warn('[Yazu] ' .. path .. ' failed: ' .. tostring(err))
+    end
+    return ok
 end
 
 safeLoad('features/aimbot.lua')

@@ -108,7 +108,87 @@ local function saveWorld()
     return true
 end
 
-State.YazuSaveWorld = saveWorld
+--- Every file the executor's workspace holds, as a set. listfiles only
+--- walks one level, so this walks the folders it names as well.
+local function workspaceFiles()
+    local seen = {}
+    if type(listfiles) ~= 'function' then return seen end
+    local function walk(folder, depth)
+        if depth > 2 then return end
+        local ok, entries = pcall(listfiles, folder)
+        if not ok or type(entries) ~= 'table' then return end
+        for _, entry in ipairs(entries) do
+            seen[entry] = true
+            if type(isfolder) == 'function' and isfolder(entry) then
+                walk(entry, depth + 1)
+            end
+        end
+    end
+    walk('', 0)
+    return seen
+end
+
+--- Run the save and write down where the file actually landed. The
+--- project's options were left at their defaults because they could not
+--- be read, so the output path is found rather than assumed: the folder
+--- is listed before and after, and whatever is new is the answer.
+local function saveWorldAndReport()
+    local before = workspaceFiles()
+    local ok, err = saveWorld()
+    if not ok then
+        if type(writefile) == 'function' then
+            pcall(writefile, 'Yazu/saveworld_report.txt',
+                '[yazu] Save World did not start: ' .. tostring(err))
+        end
+        return false, err
+    end
+    task.spawn(function()
+        local lines = { '[yazu] Save World, started at ' .. tostring(os.time()) }
+        lines[#lines + 1] = 'files before: ' .. tostring(next(before) and 'listed' or 'listfiles unavailable')
+        local waited = 0
+        while saving and waited < 900 do
+            task.wait(5)
+            waited = waited + 5
+        end
+        lines[#lines + 1] = 'finished after about ' .. waited .. 's'
+        local after = workspaceFiles()
+        local fresh = {}
+        for name in pairs(after) do
+            if not before[name] then fresh[#fresh + 1] = name end
+        end
+        table.sort(fresh)
+        lines[#lines + 1] = 'new files: ' .. #fresh
+        for _, name in ipairs(fresh) do
+            local size = 'unknown'
+            if type(getfilesize) == 'function' then
+                local okSize, bytes = pcall(getfilesize, name)
+                if okSize then size = tostring(bytes) .. ' bytes' end
+            end
+            lines[#lines + 1] = '  ' .. name .. '  ' .. size
+        end
+        if type(writefile) == 'function' then
+            pcall(writefile, 'Yazu/saveworld_report.txt', table.concat(lines, '\n'))
+        end
+        print(table.concat(lines, '\n'))
+    end)
+    return true
+end
+
+State.YazuSaveWorld = saveWorldAndReport
+
+-- A file is the only way to tell a run on an elevated executor to do
+-- something, because nothing outside the machine can press a button on a
+-- Roblox canvas. If Yazu/run_save_world.txt is there, the save runs once
+-- and the file is deleted, so it never fires twice by itself.
+task.spawn(function()
+    task.wait(30)
+    if type(readfile) ~= 'function' then return end
+    local ok = pcall(readfile, 'Yazu/run_save_world.txt')
+    if not ok then return end
+    pcall(delfile, 'Yazu/run_save_world.txt')
+    print('[yazu] run_save_world.txt was here, saving the world')
+    saveWorldAndReport()
+end)
 
 local FOLDER_ROOT    = "YazuDumper"
 local FOLDER_SESSION = FOLDER_ROOT .. "/" .. tostring(os.time())
@@ -997,7 +1077,7 @@ DumperGroupbox:AddButton({
     Tooltip = 'Writes the whole place out as an .rbxlx you can open',
     Func = function()
         guarded(function()
-            local ok, err = saveWorld()
+            local ok, err = saveWorldAndReport()
             Library:Notify(ok and 'Save World started. Watch the console.'
                 or ('Save World: ' .. tostring(err)), 8)
         end)
