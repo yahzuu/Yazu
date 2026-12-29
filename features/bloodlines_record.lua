@@ -293,7 +293,14 @@ return function(State, Tabs, Services, Library)
         return tostring(v)
     end
     local LIM = { maxDepth = 4, maxKeys = 24, maxStr = 200 }
+    -- Remote payloads get a wider limit than snapshots do. UpdateData is the
+    -- player's entire save and UpdateItems is the whole inventory; the 2026-12-28
+    -- 19:24 capture cut 120 of the first and 115 of the second off at 24 keys,
+    -- which loses exactly the schema those rows are worth recording for. A
+    -- snapshot, by contrast, is written every few seconds and has to stay small.
+    local LIM_WIDE = { maxDepth = 6, maxKeys = 250, maxStr = 400 }
     local function clean(v) return Pure.sanitize(v, convert, LIM) end
+    local function cleanWide(v) return Pure.sanitize(v, convert, LIM_WIDE) end
 
     -- ============================================================
     --  recorder core
@@ -478,7 +485,7 @@ return function(State, Tabs, Services, Library)
                     local take = math.min(args.n, 6)
                     for i = 1, take do list[i] = args[i] end
                     list.__argc = take
-                    pcall(spyRow, { kind = 'fn', fn = name, args = clean(list), argc = args.n })
+                    pcall(spyRow, { kind = 'fn', fn = name, args = cleanWide(list), argc = args.n })
                     return original(...)
                 end
             end
@@ -509,8 +516,8 @@ return function(State, Tabs, Services, Library)
                 for i = 1, rtake do r[i] = returned[i] end
                 r.__argc = rtake
             end
-            spyRow({ kind = 'remote', remote = path(self), class = self.ClassName, method = call.method, args = clean(call.list), argc = call.argc,
-                src = call.src, trace = call.trace, ret = r and clean(r) or nil, retc = returned and returned.n or nil })
+            spyRow({ kind = 'remote', remote = path(self), class = self.ClassName, method = call.method, args = cleanWide(call.list), argc = call.argc,
+                src = call.src, trace = call.trace, ret = r and cleanWide(r) or nil, retc = returned and returned.n or nil })
             return
         end
         if call.ours and not Toggles.BLROurs.Value then return end
@@ -530,11 +537,11 @@ return function(State, Tabs, Services, Library)
             return
         end
         throttled('out', sig, function()
-            local d = { remote = path(self), class = self.ClassName, method = call.method, args = clean(call.list), argc = call.argc, src = call.src }
+            local d = { remote = path(self), class = self.ClassName, method = call.method, args = cleanWide(call.list), argc = call.argc, src = call.src }
             if returned then
                 local r = {}
                 for i = 1, math.min(returned.n, 8) do r[i] = returned[i] end
-                d.ret = clean(r)
+                d.ret = cleanWide(r)
                 d.retc = returned.n
             end
             return d
@@ -590,7 +597,7 @@ return function(State, Tabs, Services, Library)
             local sig = Pure.signature(name, list)
             if CFG.QUIET[name] then counts['in:' .. sig] = (counts['in:' .. sig] or 0) + 1 return end
             throttled('in', sig, function()
-                return { remote = path(r), args = clean(list), argc = args.n }
+                return { remote = path(r), args = cleanWide(list), argc = args.n }
             end)
         end))
     end
