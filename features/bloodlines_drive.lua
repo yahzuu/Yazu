@@ -21,7 +21,7 @@ local Toggles = getgenv().Toggles
 local Players = Services and Services.Players or game:GetService('Players')
 local LocalPlayer = Players.LocalPlayer
 
-local DRIVE_BUILD = 'd20'
+local DRIVE_BUILD = 'd21'
 -- Sampled immediately before the sit remote fires and read immediately after,
 -- because a reading taken at the end of the run has two farms in between it.
 local sitHadFieldBefore = nil
@@ -816,6 +816,11 @@ local function checkFarm(label, flag, seconds, extras)
         say(string.format('  Grip fired %s time(s), the game confirmed %s of them',
             tostring(grip.fired), tostring(grip.confirmed)))
         say('  my own Settings.Gripping last read as: ' .. tostring(grip.lastGripping))
+        say(string.format('  targets that left the world: %s, counted as kills: %s',
+            tostring(grip.endedGone), tostring(grip.counted)))
+        if grip.lastEndedAt then
+            say('  the last target to end: ' .. tostring(grip.lastEndedAt))
+        end
         if (tonumber(grip.fired) or 0) > 0 and (tonumber(grip.confirmed) or 0) == 0 then
             say('  the remote is being sent and the game is not acknowledging it.')
         elseif (tonumber(grip.finishCalled) or 0) == 0 then
