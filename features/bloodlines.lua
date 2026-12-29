@@ -4261,6 +4261,12 @@ end
 
 -- the character and server context lines for the embed, each field only when
 -- its value is actually readable
+-- How little health a target must have had, as a fraction of its maximum, for
+-- its disappearance from the world to be read as a kill rather than as the
+-- engine streaming it out. UNCALIBRATED: a judgement, not a value from the
+-- game. d20 saw targets vanish at 4/180 and 2/180, which is 0.02.
+local KILL_HEALTH_FRACTION = 0.25
+
 local dropSession = {
     started = os.time(),
     items = 0,
@@ -5055,13 +5061,30 @@ do
             -- wider. A knocked boss is not counted as killed, because it is
             -- not dead; the finisher counters cover that case separately.
             if kind == 'npc' and ended.name then
-                -- Health at or below zero only. A boss that simply left the
-                -- world could have been streamed out by distance rather than
-                -- killed, and a tally that counts those is worse than one
-                -- that reads zero: the grip counters below say what really
-                -- happened to a knocked one.
-                if ended.hum.Health <= 0 then
+                -- d20 fought five Bandits down -- 143 HP to 4, then a new
+                -- target -- and the tally still read zero, because "health at
+                -- or below zero" never happens on this build. The client's
+                -- cached Health stops at whatever it last replicated and the
+                -- model is simply removed from the world. So a kill here is:
+                -- the model has gone, it was not merely knocked, and the last
+                -- health this client saw was a small fraction of its maximum.
+                -- The fraction is what keeps a boss streamed out by distance
+                -- from being counted as a kill, since that one leaves at full
+                -- health. KILL_HEALTH_FRACTION is uncalibrated: it is a
+                -- judgement about what "nearly dead" means, not a value read
+                -- out of the game.
+                local hum = ended.hum
+                local maxHealth = hum.MaxHealth
+                local fraction = (maxHealth > 0) and (hum.Health / maxHealth) or 1
+                local gone = not ended.model.Parent
+                rt.gripLog.endedGone = rt.gripLog.endedGone + (gone and 1 or 0)
+                rt.gripLog.lastEndedAt = string.format('%s at %.0f/%.0f HP, %s',
+                    tostring(ended.name), hum.Health, maxHealth,
+                    gone and 'gone from the world' or 'still in the world')
+                if hum.Health <= 0
+                    or (gone and not isKnocked(ended) and fraction <= KILL_HEALTH_FRACTION) then
                     dropSession.bosses[ended.name] = (dropSession.bosses[ended.name] or 0) + 1
+                    rt.gripLog.counted = rt.gripLog.counted + 1
                 end
             end
             state.target = nil
@@ -5472,6 +5495,7 @@ do
         finishCalled = 0, notKnocked = 0, deduped = 0,
         tried = 0, noCharacter = 0, alreadyGripping = 0, couldNotReach = 0,
         fired = 0, confirmed = 0, lastGripping = nil,
+        endedGone = 0, counted = 0, lastEndedAt = nil,
     }
 
     -- The caller holds the move slot as `owner`. Returns true when a Grip was sent.
