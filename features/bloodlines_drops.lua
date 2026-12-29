@@ -607,9 +607,67 @@ return function(State, Tabs, Services, Library)
         return true, line
     end
 
+    -- ── WHAT THIS SESSION HAS PICKED UP ──────────────────────
+    --  rin asked for the game's own pictures where he can see and use them.
+    --  The session tally was a number in a webhook; this is the same figures
+    --  with a row and an icon each, in the tab where the farming happens.
+    local HaulGrp = Tab:AddLeftGroupbox('This Session')
+    local haulLabel = HaulGrp:AddLabel('Nothing picked up yet.', true)
+    local haulList = HaulGrp:AddIconList({
+        emptyText = 'Nothing picked up yet.',
+        rowHeight = 26,
+    })
+
+    local function drawHaul()
+        local reader = State.BloodlinesInventoryRead
+        if type(reader) ~= 'function' then
+            haulLabel:SetText('The inventory reader is not published on this build.')
+            haulList:SetRows({})
+            return
+        end
+        local okRead, inv = pcall(reader)
+        if not okRead or type(inv) ~= 'table' then
+            haulLabel:SetText('The inventory reader threw: ' .. tostring(inv))
+            haulList:SetRows({})
+            return
+        end
+        local rows = {}
+        for _, line in ipairs(inv.sessionBy or {}) do
+            -- sessionBy entries read "Name xN", so the name is everything
+            -- before the last space.
+            local name, count = string.match(tostring(line), '^(.*)%s+x(%d+)$')
+            name = name or tostring(line)
+            rows[#rows + 1] = {
+                icon = iconFor(name),
+                text = name,
+                detail = count and ('x' .. count) or '',
+            }
+        end
+        haulList:SetRows(rows)
+        haulLabel:SetText(string.format(
+            '%s item(s) gained this session. Carrying %s name(s), %s unit(s), read through %s.',
+            tostring(inv.sessionItems), tostring(inv.distinct),
+            tostring(inv.units), tostring(inv.source)))
+    end
+
+    HaulGrp:AddButton({ Text = 'Refresh The Haul', Func = drawHaul })
+    HaulGrp:AddToggle('BL_HaulLive', { Text = 'Keep It Live', Default = true,
+        Tooltip = 'Redraws every five seconds off the reader already running' })
+    State.BloodlinesHaulRedraw = drawHaul
+
     State.BloodlinesDropPass = pass
 
     local connections = {}
+    do
+        local lastHaul = 0
+        connections[#connections + 1] = RunService.Heartbeat:Connect(function()
+            if not (Toggles.BL_HaulLive and Toggles.BL_HaulLive.Value) then return end
+            local now = os.clock()
+            if now - lastHaul < 5 then return end
+            lastHaul = now
+            pcall(drawHaul)
+        end)
+    end
     local lastPass = 0
     connections[#connections + 1] = RunService.Heartbeat:Connect(function()
         if not (Toggles.BL_DropScan and Toggles.BL_DropScan.Value) then return end
@@ -623,5 +681,7 @@ return function(State, Tabs, Services, Library)
         for _, conn in ipairs(connections) do pcall(function() conn:Disconnect() end) end
         connections = {}
         State.BL_DropNote = nil
+        State.BloodlinesHaulRedraw = nil
+        State.BloodlinesIconShow = nil
     end
 end

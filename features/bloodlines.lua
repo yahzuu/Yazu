@@ -2941,8 +2941,12 @@ do
                 for _, node in ipairs(kids) do
                     local enabled = 'n/a'
                     pcall(function() enabled = tostring(node.Enabled) end)
-                    lines[#lines + 1] = 'root  ' .. node.Name .. '  ' .. node.ClassName
-                        .. '  enabled=' .. enabled
+                    -- tostring on every part of it: a diagnostic report that
+                    -- throws while describing the screen is worse than one
+                    -- that prints 'nil' for a field an object does not carry.
+                    lines[#lines + 1] = 'root  ' .. tostring(node.Name)
+                        .. '  ' .. tostring(node.ClassName)
+                        .. '  enabled=' .. tostring(enabled)
                 end
             end
         end

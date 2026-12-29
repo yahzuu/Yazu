@@ -269,6 +269,9 @@ return function(State, Tabs, Services, Library)
         end })
 
         local warnedAt = nil
+        -- One shelter at a time: the sit travels, so a second attempt while
+        -- the first is still walking would fight it for the character.
+        local sheltering = false
         connect(RunService.Heartbeat, function()
             local now = os.clock()
             if now - (watchAt.life or 0) < 5 then return end
@@ -300,6 +303,44 @@ return function(State, Tabs, Services, Library)
 
             if value <= floor then
                 State.BL_LifeHold = string.format('life force %d is at the floor of %d; stopped', value, floor)
+
+                -- The hold used to stop the farm swinging and nothing else,
+                -- which left him standing in front of a boss with his low
+                -- health retreat possibly off. On 2026-12-29 that cost rin
+                -- his slot: deaths kept spending the life force this block
+                -- exists to protect, while the hold sat there reporting
+                -- itself every sixty seconds.
+                --
+                -- At the floor, three things now happen before anything
+                -- else, every one of them reversible by him:
+                --   the farm toggles go down, so nothing restarts a fight
+                --   Retreat goes back up, whoever put it down
+                --   he is sheltered where he stands
+                for _, key in ipairs({ 'BL_AutoFarm', 'BL_AutoAttack',
+                    'BL_AutoHarvest', 'BL_AutoLoot', 'BL_AutoFruits' }) do
+                    local toggle = Toggles[key]
+                    if toggle and toggle.Value then
+                        pcall(function() toggle:SetValue(false) end)
+                    end
+                end
+                if Toggles.BL_AutoSafety and Toggles.BL_AutoSafety.Value ~= true then
+                    pcall(function() Toggles.BL_AutoSafety:SetValue(true) end)
+                end
+                -- Sitting at a chakra point is what grants the force field
+                -- on this build, measured on d17: he went from no field to
+                -- having one on a sit the server accepted. The shelter block
+                -- further down publishes it. It is spawned because it
+                -- travels, and a travel inside a Heartbeat would hold the
+                -- whole loop.
+                if type(State.BloodlinesShelterSit) == 'function' and not sheltering then
+                    sheltering = true
+                    task.spawn(function()
+                        local okSit, note = pcall(State.BloodlinesShelterSit)
+                        Library:Notify('Life force at the floor. Sheltering: '
+                            .. tostring(note), 12)
+                        sheltering = false
+                    end)
+                end
 
                 -- He asked for the fruit to be eaten rather than for the run
                 -- to simply stop, so it is tried first and the hold stays up
@@ -1238,10 +1279,39 @@ return function(State, Tabs, Services, Library)
                             .. (downFor and (' ' .. downFor) or (lastSeen and (' seen ' .. lastSeen .. ' ago') or ''))
                     end
 
+                    -- Click a row to stand in that boss's region. The spot
+                    -- comes from rin's own Zero Hub dump and is a place to
+                    -- stand, not the boss's position: the three floors this
+                    -- hub has measured sit 48 to 215 studs from theirs. So
+                    -- the row says "go to its room", never "go to it".
+                    local goTo = nil
+                    local data = State.BloodlinesData
+                    local x, y, z, key
+                    if data and type(data.bossRewardSpot) == 'function' then
+                        local okSpot, gx, gy, gz, gkey = pcall(data.bossRewardSpot, row.name)
+                        if okSpot and gx then x, y, z, key = gx, gy, gz, gkey end
+                    end
+                    if x then
+                        goTo = function()
+                            local travel = State.BloodlinesTravel
+                            if type(travel) ~= 'function' then
+                                Library:Notify('Travel is not published on this build', 4)
+                                return
+                            end
+                            Library:Notify('Going to the ' .. tostring(key) .. ' room', 4)
+                            task.spawn(function()
+                                local okGo = pcall(travel, 'bosscensus',
+                                    CFrame.new(Vector3.new(x, y, z)))
+                                Library:Notify(okGo and ('Arrived at the ' .. tostring(key) .. ' room')
+                                    or 'Could not travel there', 5)
+                            end)
+                        end
+                    end
                     rows[#rows + 1] = {
                         icon = iconFor2(row.name),
                         text = row.name .. '  ' .. when,
-                        detail = health,
+                        detail = health .. (x and '  · click: its room' or ''),
+                        onClick = goTo,
                     }
                 end
             end

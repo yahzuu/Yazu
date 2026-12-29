@@ -152,8 +152,24 @@ return function(State, Tabs, Services, Library)
     local function slotLabels()
         local loadout = loadoutGui()
         if not loadout then return nil end
-        local out = {}
+        -- The hotbar's ten slots AND the bag's twelve. The bag is a child of
+        -- the hotbar two frames down, which the client builds at
+        -- bl_source.txt:440935-440936, and reading only the hotbar is what
+        -- made the item tally blind for five builds.
+        local slots = {}
         for _, child in ipairs(loadout:GetChildren()) do
+            slots[#slots + 1] = child
+        end
+        local bag = loadout:FindFirstChild('Inventory')
+        bag = bag and bag:FindFirstChild('InventoryScroll')
+        bag = bag and bag:FindFirstChild('Frame')
+        if bag then
+            for _, child in ipairs(bag:GetChildren()) do
+                slots[#slots + 1] = child
+            end
+        end
+        local out = {}
+        for _, child in ipairs(slots) do
             if string.find(child.Name, 'Slot', 1, true) then
                 local label = child:FindFirstChild('SlotText')
                 if label and label.Text ~= '' then
@@ -170,6 +186,60 @@ return function(State, Tabs, Services, Library)
     -- ================================================================
     local BankGrp = Tab:AddLeftGroupbox('Bank')
     local bankLabel = BankGrp:AddLabel('Bank: nothing done yet.', true)
+
+    -- What he is carrying, with the game's own picture for each, and a click
+    -- that puts the name in the slot box so the deposit and withdraw buttons
+    -- have something to work on without typing.
+    local bagList = BankGrp:AddIconList({
+        emptyText = 'Nothing read yet.',
+        rowHeight = 26,
+    })
+
+    local bagIconCache = {}
+    local function bagIcon(name)
+        if type(name) ~= 'string' or name == '' then return nil end
+        if bagIconCache[name] ~= nil then
+            return bagIconCache[name] ~= false and bagIconCache[name] or nil
+        end
+        local data = State.BloodlinesData
+        local url = nil
+        if data and type(data.itemIcon) == 'function' then
+            local okIcon, got = pcall(data.itemIcon, name, gm())
+            if okIcon and type(got) == 'string' then url = got end
+        end
+        bagIconCache[name] = url or false
+        return url
+    end
+
+    local function drawBag()
+        local slots = slotLabels()
+        if slots == nil then
+            bagList:SetRows({})
+            bankLabel:SetText('Bank: the Loadout GUI is not up, so nothing can be read.')
+            return 0
+        end
+        local rows = {}
+        for _, entry in ipairs(slots) do
+            rows[#rows + 1] = {
+                icon = bagIcon(entry.slot),
+                text = entry.slot,
+                detail = tostring(entry.holder),
+                onClick = function()
+                    pcall(function() Options.BL_BankSlot:SetValue(entry.slot) end)
+                    Library:Notify('Picked ' .. entry.slot, 4)
+                end,
+            }
+        end
+        bagList:SetRows(rows)
+        return #rows
+    end
+
+    BankGrp:AddButton({ Text = 'Read What I Am Carrying', Func = function()
+        local count = drawBag()
+        local line = count .. ' slot(s) read, hotbar and bag. Click one to pick it.'
+        bankLabel:SetText(line)
+        Library:Notify(line, 8)
+    end })
 
     local function openBank()
         local ok, err = fire('openBank')
@@ -611,23 +681,61 @@ return function(State, Tabs, Services, Library)
 
     State.BloodlinesShopStock = listShop
 
+    -- The stock used to be four names crammed into a label. rin asked for the
+    -- game's own pictures where he can see and use them, so the shop draws
+    -- its stock the way the drop list does: a row each, its icon, its price
+    -- and currency, and a click that picks it for the buy button.
+    local shopList = ShopGrp:AddIconList({
+        emptyText = 'No stock listed yet.',
+        rowHeight = 26,
+    })
+
+    local shopIconCache = {}
+    local function shopIcon(name)
+        if type(name) ~= 'string' or name == '' then return nil end
+        if shopIconCache[name] ~= nil then
+            return shopIconCache[name] ~= false and shopIconCache[name] or nil
+        end
+        local data = State.BloodlinesData
+        local url = nil
+        if data and type(data.itemIcon) == 'function' then
+            local okIcon, got = pcall(data.itemIcon, name, gm())
+            if okIcon and type(got) == 'string' then url = got end
+        end
+        shopIconCache[name] = url or false
+        return url
+    end
+
     ShopGrp:AddButton({ Text = 'List The Stock', Func = function()
         local names, err, stock = listShop()
         if names == nil then
             shopLabel:SetText('Shops: ' .. tostring(err))
+            shopList:SetRows({})
             Library:Notify(tostring(err), 8)
             return
         end
         pcall(function() Options.BL_ShopItem:SetValues(names) end)
-        local shown = {}
-        for index = 1, math.min(#names, 4) do
-            local entry = stock[names[index]]
-            shown[#shown + 1] = names[index]
-                .. (type(entry) == 'table' and entry.Price and (' ' .. tostring(entry.Price)) or '')
+        local rows, priced = {}, 0
+        for _, name in ipairs(names) do
+            local entry = stock[name]
+            local cost = type(entry) == 'table' and entry.Price or nil
+            local kind = type(entry) == 'table' and entry.PriceType or nil
+            if cost then priced = priced + 1 end
+            rows[#rows + 1] = {
+                icon = shopIcon(name),
+                text = name,
+                detail = cost and (tostring(cost) .. (kind and (' ' .. tostring(kind)) or ''))
+                    or 'no price',
+                onClick = function()
+                    pcall(function() Options.BL_ShopItem:SetValue(name) end)
+                    Library:Notify('Picked ' .. name, 4)
+                end,
+            }
         end
-        local line = #names .. ' item(s): ' .. table.concat(shown, ', ')
+        shopList:SetRows(rows)
+        local line = #names .. ' item(s), ' .. priced .. ' priced. Click one to pick it.'
         shopLabel:SetText(line)
-        Library:Notify(line, 12)
+        Library:Notify(line, 8)
     end })
 
     ShopGrp:AddButton({ Text = 'Open The Shop', Func = function()

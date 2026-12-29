@@ -505,8 +505,30 @@ checkcaller = function() return false end
 fireclickdetector = function(d) CLICKED[#CLICKED + 1] = d end
 fireproximityprompt = function(p) PROMPTED[#PROMPTED + 1] = p end
 CLICKED, PROMPTED = {}, {}
+-- The HUD the life force guard reads, built to the path the client itself
+-- uses at bl_source.txt:440946:
+--   PlayerGui.ClientGui.Mainframe.Loadout.HUD.LifeForce.Value
+-- Without it the guard answers 'no HUD', which it treats as a stop, so every
+-- assertion about the guard biting would pass for the wrong reason.
+local playerGui = newInstance('PlayerGui', 'PlayerGui')
+playerGui.Parent = LocalPlayer
+local clientGui = newInstance('ScreenGui', 'ClientGui')
+clientGui.Parent = playerGui
+local mainframe = newInstance('Frame', 'Mainframe')
+mainframe.Parent = clientGui
+local stubLoadout = newInstance('Frame', 'Loadout')
+stubLoadout.Parent = mainframe
+local stubHud = newInstance('Frame', 'HUD')
+stubHud.Parent = stubLoadout
+local lifeForceHolder = newInstance('Frame', 'LifeForce')
+lifeForceHolder.Parent = stubHud
+local lifeForceValue = newInstance('NumberValue', 'Value')
+lifeForceValue.Value = 100
+lifeForceValue.Parent = lifeForceHolder
+
 STUB = { newInstance = newInstance, services = services, conns = conns, camera = camera,
-         Players = Players, LocalPlayer = LocalPlayer, ReplicatedStorage = ReplicatedStorage }
+         Players = Players, LocalPlayer = LocalPlayer, ReplicatedStorage = ReplicatedStorage,
+         lifeForceValue = lifeForceValue, playerGui = playerGui, loadout = stubLoadout }
 
 
 -- a filesystem in memory, so the save and load paths are exercised
