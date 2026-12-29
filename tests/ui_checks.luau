@@ -512,7 +512,7 @@ do
     for index = 1, 6 do
         win.notifications:post({ title = 'Toast ' .. index, duration = 0 })
     end
-    check('the toast stack is capped at three', #win.notifications._live == 3,
+    check('the toast stack is capped at two', #win.notifications._live == 2,
         #win.notifications._live)
 end
 
@@ -796,29 +796,93 @@ do
     check('the Notify module is reachable', type(Library.NotifyModule) == 'table')
     check('and Library:Notify is still the method', type(Library.Notify) == 'function')
     local metrics = Library.NotifyModule.metrics
-    check('a toast is 232 wide', metrics.width == 232, metrics.width)
-    check('6px between stacked toasts', metrics.gap == 6, metrics.gap)
-    check('14px from the screen edge', metrics.margin == 14, metrics.margin)
-    check('at most three live at once', metrics.maxLive == 3, metrics.maxLive)
-    check('a toast is narrower than a third of a 1080p screen', metrics.width < 1920 / 3)
+    check('a toast opens 178 wide', metrics.width == 178, metrics.width)
+    check('5px between stacked toasts', metrics.gap == 5, metrics.gap)
+    check('12px from the screen edge', metrics.margin == 12, metrics.margin)
+    check('at most two live at once', metrics.maxLive == 2, metrics.maxLive)
+    check('a toast is narrower than a tenth of a 1080p screen', metrics.width < 1920 / 10)
+    check('the default is inside its own bounds',
+        metrics.width >= metrics.minWidth and metrics.width <= metrics.maxWidth)
+    check('the stack default is inside its own bounds',
+        metrics.maxLive >= metrics.minLive and metrics.maxLive <= metrics.maxStack)
+
+    local N = Library.NotifyModule
+    check('clampWidth holds a sane value', N.clampWidth(210) == 210, N.clampWidth(210))
+    check('clampWidth floors below the minimum', N.clampWidth(40) == 120, N.clampWidth(40))
+    check('clampWidth caps above the maximum', N.clampWidth(9000) == 300, N.clampWidth(9000))
+    check('clampWidth rounds a fraction', N.clampWidth(199.6) == 200, N.clampWidth(199.6))
+    check('clampWidth reads a numeric string', N.clampWidth('164') == 164, N.clampWidth('164'))
+    check('clampWidth falls back on nonsense', N.clampWidth('wide') == 178, N.clampWidth('wide'))
+    check('clampWidth falls back on nil', N.clampWidth(nil) == 178, N.clampWidth(nil))
+    check('clampWidth falls back on nan', N.clampWidth(0 / 0) == 178, N.clampWidth(0 / 0))
+    check('clampMax holds a sane value', N.clampMax(4) == 4, N.clampMax(4))
+    check('clampMax floors at one', N.clampMax(0) == 1, N.clampMax(0))
+    check('clampMax floors a negative at one', N.clampMax(-5) == 1, N.clampMax(-5))
+    check('clampMax caps at six', N.clampMax(99) == 6, N.clampMax(99))
+    check('clampMax falls back on nonsense', N.clampMax({}) == 2, N.clampMax({}))
+
+    local tiny, small, mid, big = N.textFor(130), N.textFor(178), N.textFor(230), N.textFor(290)
+    check('a narrow toast gets the smallest type', tiny.title == 11 and tiny.body == 10)
+    check('the default toast gets 12 over 11', small.title == 12 and small.body == 11)
+    check('a wide toast keeps 12 over 11', mid.title == 12 and mid.body == 11)
+    check('the widest toast gets 13 over 12', big.title == 13 and big.body == 12)
+    check('padding grows with the box',
+        tiny.padX < small.padX and small.padX < mid.padX and mid.padX < big.padX)
+    check('type never outgrows its box', big.title <= 13 and tiny.padY >= 6)
+    check('textFor clamps its own input', N.textFor(9000).title == N.textFor(300).title)
 
     local W = Library:CreateWindow({ Title = 'Yazu', Subtitle = '0.1', AutoShow = true })
     local win = W._window or W
 
     local first = win.notifications:post({ title = 'One', body = 'A line of body text.' })
-    check('the toast frame takes the pinned width',
-        first ~= nil and win.notifications._holder.Size.X.Offset == 232,
+    check('the toast holder takes the default width',
+        first ~= nil and win.notifications._holder.Size.X.Offset == 178,
         win.notifications._holder.Size.X.Offset)
 
-    -- six in a row, three survive, and the three that survive are the newest
+    -- six in a row, two survive, and the two that survive are the newest
     for index = 2, 7 do
         win.notifications:post({ title = 'Toast ' .. index, duration = 0 })
     end
-    check('a burst cannot walk up the screen', #win.notifications._live == 3,
+    check('a burst cannot walk up the screen', #win.notifications._live == 2,
         #win.notifications._live)
+
+    -- the control rin asked for: drag it and the stack follows
+    check('setWidth returns what it applied', win.notifications:setWidth(140) == 140)
+    check('and the holder followed', win.notifications._holder.Size.X.Offset == 140,
+        win.notifications._holder.Size.X.Offset)
+    check('setWidth clamps a silly value', win.notifications:setWidth(5000) == 300)
+    win.notifications:setWidth(150)
+    local narrow = win.notifications:post({ title = 'Narrow', body = 'Body.', duration = 0 })
+    check('a toast built after the drag is the new width',
+        narrow ~= nil and win.notifications._holder.Size.X.Offset == 150)
+
+    for index = 1, 5 do
+        win.notifications:post({ title = 'More ' .. index, duration = 0 })
+    end
+    check('lowering the cap drops the oldest at once',
+        win.notifications:setMaxLive(1) == 1 and #win.notifications._live == 1,
+        #win.notifications._live)
+    check('raising the cap does not resurrect anything',
+        win.notifications:setMaxLive(4) == 4 and #win.notifications._live == 1)
 
     win.notifications:clear()
     check('clear empties the stack', #win.notifications._live == 0)
+end
+
+print('tab marks: the hub runs with none of them')
+do
+    -- This harness has no executor, which is the worst case and the one the
+    -- fallback exists for. Every call has to answer rather than raise.
+    check('the Icons module is reachable', type(Library.Icons) == 'table')
+    check('and it ships with nothing loaded', select(1, Library.Icons.ready()) == 0)
+    check('a mark that has not loaded builds nothing', Library:Mark('dodge', 16) == nil)
+    check('LoadIcons without an http function refuses',
+        select(1, Library:LoadIcons(nil)) == false)
+    local ok, why = Library:LoadIcons(function() return '' end)
+    check('LoadIcons on an executor with no getcustomasset refuses', ok == false)
+    check('and names what is missing', why == 'getcustomasset', why)
+    check('a window still opens with no marks at all',
+        Library:CreateWindow({ Title = 'Yazu', Subtitle = '0.1', AutoShow = true }) ~= nil)
 end
 
 print('hostile pass: feeding every widget the wrong thing')
