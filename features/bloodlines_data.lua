@@ -1658,6 +1658,47 @@ function D.bossRewardSpot(name)
     return spot[1], spot[2], spot[3], bestKey
 end
 
+-- ── ONE ICON RESOLVER ───────────────────────────────────────────
+--  Four files had their own copy of this: the drop scanner, the boss census,
+--  the shop list and the bank list, each with its own cache and its own
+--  GameManager require. Four copies of the same lookup is four places for
+--  the next asset change to be half-fixed, and rin asked for the icons to be
+--  part of the UI rather than bolted to whichever card needed them.
+--
+--  This is that lookup, once. It requires GameManager on first use and keeps
+--  it, caches each name's answer including the misses, and answers nil for a
+--  name the game has no picture for. nil is the right answer: the list
+--  widget draws the name's first letter instead, and inventing a picture
+--  would be worse than a letter.
+local iconCache, gmCache, gmTried = {}, nil, false
+
+local function gameManager()
+    if gmTried then return gmCache end
+    gmTried = true
+    local storage = game:GetService('ReplicatedStorage')
+    local holder = storage and storage:FindFirstChild('GameManager')
+    local ok, got = pcall(function() return holder and require(holder) or nil end)
+    if ok and type(got) == 'table' then gmCache = got end
+    return gmCache
+end
+
+--- The game's own picture for an item, as an rbxassetid:// string, or nil.
+function D.icon(name)
+    if type(name) ~= 'string' or name == '' then return nil end
+    local held = iconCache[name]
+    if held ~= nil then return held ~= false and held or nil end
+    local url = nil
+    local ok, got = pcall(D.itemIcon, name, gameManager())
+    if ok and type(got) == 'string' then url = got end
+    iconCache[name] = url or false
+    return url
+end
+
+--- Forget what has been looked up, so a game update does not need a rejoin.
+function D.forgetIcons()
+    iconCache, gmCache, gmTried = {}, nil, false
+end
+
 State.BloodlinesData = D
 
 return D

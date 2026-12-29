@@ -264,30 +264,15 @@ return function(State, Tabs, Services, Library)
     --  like what item it is". D.itemIcon reads GameManager.Items[name].ID off
     --  the live build first and falls back to the 385 baked ids, so a drop
     --  whose icon changed in an update still draws the current one.
-    local gmCache, gmTried = nil, false
-    local function gmData()
-        if gmTried then return gmCache end
-        gmTried = true
-        local gm = ReplicatedStorage:FindFirstChild('GameManager')
-        local ok, data = pcall(function() return gm and require(gm) or nil end)
-        if ok and type(data) == 'table' then gmCache = data end
-        return gmCache
-    end
-
-    local iconCache = {}
+    -- One resolver for the whole hub, in bloodlines_data.lua. This file had
+    -- its own copy with its own cache; so did the boss census, the shop list
+    -- and the bank list. Four copies is four places for the next asset
+    -- change to be half-fixed.
     local function iconFor(name)
-        if type(name) ~= 'string' or name == '' then return nil end
-        if iconCache[name] ~= nil then
-            return iconCache[name] ~= false and iconCache[name] or nil
-        end
         local data = State.BloodlinesData
-        local url = nil
-        if data and type(data.itemIcon) == 'function' then
-            local ok, got = pcall(data.itemIcon, name, gmData())
-            if ok and type(got) == 'string' then url = got end
-        end
-        iconCache[name] = url or false
-        return url
+        if type(data) ~= 'table' or type(data.icon) ~= 'function' then return nil end
+        local ok, url = pcall(data.icon, name)
+        return ok and url or nil
     end
 
     -- ── the running figures ───────────────────────────────────

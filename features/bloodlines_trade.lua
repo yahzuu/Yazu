@@ -195,20 +195,12 @@ return function(State, Tabs, Services, Library)
         rowHeight = 26,
     })
 
-    local bagIconCache = {}
+    -- One resolver for the whole hub, in bloodlines_data.lua.
     local function bagIcon(name)
-        if type(name) ~= 'string' or name == '' then return nil end
-        if bagIconCache[name] ~= nil then
-            return bagIconCache[name] ~= false and bagIconCache[name] or nil
-        end
         local data = State.BloodlinesData
-        local url = nil
-        if data and type(data.itemIcon) == 'function' then
-            local okIcon, got = pcall(data.itemIcon, name, gm())
-            if okIcon and type(got) == 'string' then url = got end
-        end
-        bagIconCache[name] = url or false
-        return url
+        if type(data) ~= 'table' or type(data.icon) ~= 'function' then return nil end
+        local ok, url = pcall(data.icon, name)
+        return ok and url or nil
     end
 
     local function drawBag()
@@ -690,20 +682,12 @@ return function(State, Tabs, Services, Library)
         rowHeight = 26,
     })
 
-    local shopIconCache = {}
+    -- One resolver for the whole hub, in bloodlines_data.lua.
     local function shopIcon(name)
-        if type(name) ~= 'string' or name == '' then return nil end
-        if shopIconCache[name] ~= nil then
-            return shopIconCache[name] ~= false and shopIconCache[name] or nil
-        end
         local data = State.BloodlinesData
-        local url = nil
-        if data and type(data.itemIcon) == 'function' then
-            local okIcon, got = pcall(data.itemIcon, name, gm())
-            if okIcon and type(got) == 'string' then url = got end
-        end
-        shopIconCache[name] = url or false
-        return url
+        if type(data) ~= 'table' or type(data.icon) ~= 'function' then return nil end
+        local ok, url = pcall(data.icon, name)
+        return ok and url or nil
     end
 
     ShopGrp:AddButton({ Text = 'List The Stock', Func = function()

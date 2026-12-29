@@ -1183,36 +1183,19 @@ return function(State, Tabs, Services, Library)
     do
         local CensusGrp = (Tabs.blBossFarm or Tabs.blFarm or Grp):AddRightGroupbox('Boss Census')
 
-        local gmCache2, gmTried2 = nil, false
-        local function gmData2()
-            if gmTried2 then return gmCache2 end
-            gmTried2 = true
-            local gm = (Services.ReplicatedStorage or game:GetService('ReplicatedStorage'))
-                :FindFirstChild('GameManager')
-            local ok, data = pcall(function() return gm and require(gm) or nil end)
-            if ok and type(data) == 'table' then gmCache2 = data end
-            return gmCache2
-        end
-
-        local iconFor2
-        do
-            local cache = {}
-            iconFor2 = function(name)
-                if type(name) ~= 'string' or name == '' then return nil end
-                if cache[name] ~= nil then return cache[name] ~= false and cache[name] or nil end
-                local data = State.BloodlinesData
-                local url = nil
-                -- A boss has no entry in the item table, so this usually
-                -- comes back nil and the row draws its first letter instead.
-                -- That is the designed outcome, not a failure: inventing a
-                -- picture for a boss would be worse than a letter.
-                if data and type(data.itemIcon) == 'function' then
-                    local ok, got = pcall(data.itemIcon, name, gmData2())
-                    if ok and type(got) == 'string' then url = got end
-                end
-                cache[name] = url or false
-                return url
-            end
+        -- One resolver for the whole hub, in bloodlines_data.lua. This block
+        -- had its own copy with its own cache and its own GameManager
+        -- require; so did the drop scanner, the shop list and the bank list.
+        --
+        -- A boss has no entry in the item table, so this usually comes back
+        -- nil and the row draws its first letter instead. That is the
+        -- designed outcome, not a failure: inventing a picture for a boss
+        -- would be worse than a letter.
+        local function iconFor2(name)
+            local data = State.BloodlinesData
+            if type(data) ~= 'table' or type(data.icon) ~= 'function' then return nil end
+            local ok, url = pcall(data.icon, name)
+            return ok and url or nil
         end
 
         local function clock(seconds)
