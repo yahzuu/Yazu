@@ -21,7 +21,7 @@ local Toggles = getgenv().Toggles
 local Players = Services and Services.Players or game:GetService('Players')
 local LocalPlayer = Players.LocalPlayer
 
-local DRIVE_BUILD = 'd16'
+local DRIVE_BUILD = 'd17'
 local TRIGGER = 'Yazu/run_feature_check.txt'
 local REPORT = 'Yazu/feature_check.txt'
 local SETTLE = 60
@@ -576,6 +576,36 @@ local function checkChakraSit(pointName)
         say('  could not run: "' .. pointName .. '" is not in the world now')
         say('  loaded points: ' .. table.concat(have, ', '))
         return
+    end
+    -- The d16 run answered "unlock nil, sit false" where an earlier run
+    -- answered "unlock nil, sit true", and nothing in the report said why. The
+    -- game gates its other rest-like actions on InDanger -- the bank only
+    -- opens when Value.InDanger is false -- so the state that would explain a
+    -- refusal is printed BEFORE the call rather than guessed at afterwards.
+    -- Next run answers this instead of me.
+    do
+        local char = character()
+        local settings = char and char:FindFirstChild('Settings')
+        if settings == nil then
+            local shared = game:GetService('ReplicatedStorage'):FindFirstChild('Settings')
+            settings = shared and char and shared:FindFirstChild(char.Name) or nil
+        end
+        local function read(name)
+            local value = settings and settings:FindFirstChild(name)
+            if value == nil then return 'not there' end
+            return tostring(value.Value)
+        end
+        say('  before the call: InDanger ' .. read('InDanger')
+            .. ', Knocked ' .. read('Knocked')
+            .. ', Stunned ' .. read('Stunned')
+            .. ', OutOfCombat ' .. read('OutOfCombat')
+            .. ', MeleeCooldown ' .. read('MeleeCooldown'))
+        local root = char and char:FindFirstChild('HumanoidRootPart')
+        local pivot = point and point.Parent and point:GetPivot() or nil
+        if root and pivot then
+            say(string.format('  distance to the point: %.1f studs, anchored %s',
+                (root.Position - pivot.Position).Magnitude, tostring(root.Anchored)))
+        end
     end
     local before = here()
     local ok, why = rest(point)
