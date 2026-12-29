@@ -18,6 +18,25 @@ Three tiers run through the whole document and are never promoted by wish:
 Nothing in this hub has been compiled by Roblox or run in-game by anyone but
 rin. Where this document says something works, it names the run that showed it.
 
+### What this document does not cover
+
+Said plainly so nobody goes looking:
+
+- **The other games.** `bloxburg.lua`, `blair.lua`, `basketball.lua`, `mm2.lua`,
+  the two football files, `aot.lua`, `volleyball_legends.lua` and the ~547 KB
+  `gpo.lua` are in the repo and load by PlaceId, but only their place in the
+  loader is documented here. The only GPO work described is faults 21 and 22.
+  Nothing about them is known to be broken; nothing about them has been checked
+  either.
+- **The UI library internals.** `ui/` is 13 files and ~250 KB. What is here is
+  the Linoria surface it exposes, the tab-name trap and the icon pipeline. How
+  Aurora draws is not documented; read `ui/Window.lua` if you need it.
+- **The other projects in the shared folder.** `YazuMouse` (a separate Python
+  tool), `HideNSeekMorphs` (a Roblox place) and `Yazu_VBL` have nothing to do
+  with this hub.
+- **Anything server-side.** No client can see it, and nothing in here guesses at
+  it.
+
 ---
 
 ## 0. BEFORE YOU COPY ANYTHING ANYWHERE
@@ -32,7 +51,8 @@ paste, a gist or a Discord message.
 | `data/sessions/2026-12-28_attack_tables.md` | account identifiers, Zero Hub endpoint keys |
 | `data/zerohub_workspace/**` | account ids in filenames and contents, `seen_players.json`, `webhook_session_*.json`, `whitelist.txt` |
 | `data/world/world_save_*.json`, `game_icons.*` | the player name in every instance path |
-| the recorder captures `bl_*.jsonl` | player name, jobIds, full traffic |
+| the recorder captures under `dumps/captures/` | player name, jobIds, full traffic |
+| the spy archives under `dumps/spy/` | HTTP bodies, chunks, Zero Hub keys |
 
 Tables **derived** from those dumps with names and ids stripped are fine to
 commit, and several already are: `features/bloodlines_data.lua` holds the icon
@@ -676,20 +696,61 @@ reader that could not see the bag.
 
 ### Dumps (bench only, not in git — these are the big hand-over)
 
-| file | what it is |
-|---|---|
-| `/mnt/project-files/Universal_73956553001240_1798167999.txt` | 36 MB single-file dump, placeId 73956553001240, placeVersion 4166, executor Potassium, 4,510 parts. **Not Bloodlines** |
-| `/mnt/project-files/bl_1798510758.jsonl` | 36 MB, 115,133 lines, recorder capture, placeVersion **1696**, Wave |
-| `Universal_10266164381_1798462458.txt` | the main-game decompile these line numbers are into, placeVersion 1695, 1,345 scripts, generated 2026-12-28T12:54:18Z. Rebuild with the Full Dump button if lost |
-| `Universal_10266164381_1798425942.txt` | an earlier 1695 dump, 02:45 the same day, 1,381 scripts |
-| `Universal_5571328985_1798460992.txt` | the **lobby**, placeVersion 8618, 1,293 scripts |
-| 16 recorder captures `bl_1798454105 … bl_1798462451.jsonl` | 35,140 lines, 10.5 MB, all 1695 |
-| `bl_1798505109.jsonl`, `bl_1798499576.jsonl` | the 1696 captures the attack tables and the Hyuga session were read from |
-| `world_1798534348.rbxlx` | a world save taken at Durana Village, 2,477 models, used for the NPC cross-check |
-| spy archive `bloodlines_2026-12-28_18-45.zip` | 417 entries |
+**Everything below was checked on 2026-12-29 and is present**, staged under real
+names in `/mnt/project-files/Yazu_BL/dumps/`. The one exception is noted at the
+end. Nothing here is reconstructible except by running the Full Dump or the
+recorder again against the live game.
 
-The two 36 MB files and the capture set are what need handing over alongside the
-repo. They are not reconstructible.
+#### Decompiles — `dumps/`
+
+| file | place | placeVersion | generated | size |
+|---|---|---|---|---|
+| `Universal_10266164381_pv1696_2026-12-29T0548Z.txt` | Bloodlines | **1696** | 2026-12-29 05:48Z | 23.1 MB |
+| `Universal_10266164381_pv1695_2026-12-28T1254Z.txt` | Bloodlines | 1695 | 2026-12-28 12:54Z | 22.9 MB |
+| `Universal_10266164381_pv1695_2026-12-28T0245Z.txt` | Bloodlines | 1695 | 2026-12-28 02:45Z | 23.6 MB |
+| `Universal_LOBBY_5571328985_pv8618_2026-12-28T1229Z.txt` | lobby | 8618 | 2026-12-28 12:29Z | 20.2 MB |
+| `Universal_73956553001240_pv4166_othergame.txt` | **not Bloodlines** | 4166 | — | 35.9 MB, Potassium, 4,510 parts |
+
+**Which one the line numbers in this document are into.** Every `L…` reference
+here is into the **1695** pair, and the two 1695 dumps are line-for-line
+identical where it matters: the four `BanMe` call sites sit at 15659 / 17064 /
+17282 / 19470 in both. The `bl_source.txt` the engineering note cites
+(18,207,404 bytes, 1,399 scripts) is the 12:54Z file unpacked.
+
+The **1696** decompile is newer than every line number quoted here and was taken
+after most of this work. Before trusting an offset against a current build,
+re-find it in the 1696 file — the hub's own captures have been 1696 since
+2026-12-28 evening, so 1696 is what is actually running.
+
+#### Recorder captures — `dumps/captures/` with `INDEX.md`
+
+18 captures, 230 MB total, every one from Bloodlines, all Wave. `INDEX.md` gives
+each one's placeVersion, line count, size and jobId.
+
+- Four big 1696 runs: 115,133 / 90,739 / 58,626 / 47,518 / 28,907 lines. These
+  are the ones the attack tables, the Hyuga session and the live remote
+  signatures were read from.
+- Thirteen 1695 runs, 505 to 11,369 lines. These are the set the block remote,
+  `PickUp`, and the 2E anti-cheat findings came from.
+
+#### Spy archives — `dumps/spy/`
+
+Five sessions, all 2026-12-28: `17-12`, `18-45`, `19-24`, `19-41`, `20-19`. Each
+is a `YazuSpy` folder with `events.jsonl` (split into `events_2`, `events_3`
+where it rolled over), `chunks/`, `http/`, `files/`. 410 to 1,155 entries each.
+The `17-12` and `18-45` sessions are the two the committed session notes were
+written from; neither has a `report.md`, because the Write report button was
+never pressed.
+
+#### Genuinely gone
+
+`world_1798534348.rbxlx` — the Durana Village world save, 2,477 models, which the
+NPC cross-check was read from. The **conclusions survive** in
+`data/sessions/2026-12-29_npc_crosscheck.md` (ten NPC coordinates confirmed to
+0.1 studs, and the two parked at Y = 10000), and `data/world/npc_positions.json`
+holds the measured-versus-recorded table. The file itself is not here. Retaking
+it costs one Save World run from inside the village.
+
 
 ### Committed data (`data/`, name-stripped, safe)
 
