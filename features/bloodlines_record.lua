@@ -98,6 +98,36 @@ end
 
 -- Dedupe key. Bloodlines puts the action name first on its two game remotes (DataEvent:FireServer("CheckMeleeHit", ...)),
 -- so name plus a short first string argument tells actions apart.
+-- The geometry of one moment of a fight, from plain numbers so it can be checked
+-- without a game. Positions are { x, y, z }; look is the attacker's unit look
+-- vector, flattened. Returns nil when a position is missing or not finite.
+--   flat   horizontal distance between the two, which is the one a melee reach
+--          is measured in
+--   dy     how far above the attacker I am; this is the number that says the
+--          auto farm is hovering out of reach rather than standing and tanking
+--   d      true 3D distance
+--   facing -1 to 1, the cosine between where the attacker is looking and the
+--          direction of me. 1 is turned straight at me, 0 is side on.
+function Pure.engagement(me, them, look)
+    if type(me) ~= 'table' or type(them) ~= 'table' then return nil end
+    local function fin(n) return type(n) == 'number' and n == n and n ~= math.huge and n ~= -math.huge end
+    if not (fin(me.x) and fin(me.y) and fin(me.z)) then return nil end
+    if not (fin(them.x) and fin(them.y) and fin(them.z)) then return nil end
+    local dx, dy, dz = me.x - them.x, me.y - them.y, me.z - them.z
+    local flat = math.sqrt(dx * dx + dz * dz)
+    local d = math.sqrt(dx * dx + dy * dy + dz * dz)
+    local facing
+    if type(look) == 'table' and fin(look.x) and fin(look.z) and flat > 0.001 then
+        local lm = math.sqrt(look.x * look.x + look.z * look.z)
+        if lm > 0.001 then
+            facing = (look.x / lm) * (dx / flat) + (look.z / lm) * (dz / flat)
+            facing = math.floor(math.max(-1, math.min(1, facing)) * 1000) / 1000
+        end
+    end
+    local function r1(n) return math.floor(n * 10 + 0.5) / 10 end
+    return { flat = r1(flat), dy = r1(dy), d = r1(d), facing = facing }
+end
+
 function Pure.signature(name, args)
     local first = args and args[1]
     if type(first) == 'string' and #first <= 28 then return name .. '|' .. first end
@@ -212,6 +242,15 @@ return function(State, Tabs, Services, Library)
         WATCH_VALUE_CAP = 300,     -- ValueBase.Changed connections for my own status values
         TREE_CAP = 400,
         TRACK_EVERY = 0.25,        -- seconds between motion rows
+        -- An auto farm that hovers out of reach never gets hit, so a capture of
+        -- one holds attack animations with no damage behind them and there is
+        -- nothing to measure a dodge against. These rows carry the geometry
+        -- instead: where the boss is, where I am, how far above it I am, and
+        -- whether it is turned toward me, ten times a second while a fight is
+        -- within reach. The lead time then comes from an animation and the world
+        -- position its effect lands at, with no hit needed.
+        DUEL_EVERY = 0.1,          -- seconds between engagement rows
+        DUEL_RADIUS = 150,         -- studs: a hostile this close counts as the fight
         QUIET = {},                -- remote names that carry nothing useful; filled from the log's top counts, not guessed
     }
     local SLOT_KEY = '__YazuBLRecSlot'
@@ -601,6 +640,57 @@ return function(State, Tabs, Services, Library)
     end
 
     -- ============================================================
+    --  2b. engagement: the geometry of a fight, ten times a second
+    -- ============================================================
+    -- Picked fresh every sample rather than latched, because the farm walks from
+    -- one boss to the next and a latched target would keep logging a corpse.
+    local function closestHostile()
+        local best, bestD = nil, math.huge
+        eachNpcModel(function(m)
+            local hum = m:FindFirstChildOfClass('Humanoid')
+            if not hum or hum.Health <= 0 then return end
+            local d = distanceTo(m)
+            if d and d < bestD and d <= CFG.DUEL_RADIUS then best, bestD = m, d end
+        end)
+        return best, bestD
+    end
+
+    local function duelSample()
+        local me = myRootPosition()
+        if not me then return end
+        local npc, _ = closestHostile()
+        if not npc then return end
+        local r = rootOf(npc)
+        if not r then return end
+        local hum = npc:FindFirstChildOfClass('Humanoid')
+        local look = r.CFrame and r.CFrame.LookVector or nil
+        local geo = Pure.engagement(
+            { x = me.X, y = me.Y, z = me.Z },
+            { x = r.Position.X, y = r.Position.Y, z = r.Position.Z },
+            look and { x = look.X, y = look.Y, z = look.Z } or nil)
+        if not geo then return end
+        local myHum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass('Humanoid')
+        local myRoot = rootOf(LocalPlayer.Character)
+        local mv = myRoot and myRoot.AssemblyLinearVelocity or nil
+        local nv = r.AssemblyLinearVelocity
+        local function v1(v)
+            if not v then return nil end
+            return { x = math.floor(v.X * 10) / 10, y = math.floor(v.Y * 10) / 10, z = math.floor(v.Z * 10) / 10 }
+        end
+        write('duel', {
+            npc = npc.Name,
+            flat = geo.flat, dy = geo.dy, d = geo.d, facing = geo.facing,
+            me = { x = math.floor(me.X * 10) / 10, y = math.floor(me.Y * 10) / 10, z = math.floor(me.Z * 10) / 10 },
+            them = { x = math.floor(r.Position.X * 10) / 10, y = math.floor(r.Position.Y * 10) / 10, z = math.floor(r.Position.Z * 10) / 10 },
+            mv = v1(mv), nv = v1(nv),
+            myHp = myHum and math.floor(myHum.Health) or nil,
+            npcHp = hum and math.floor(hum.Health) or nil,
+            npcMax = hum and math.floor(hum.MaxHealth) or nil,
+            myState = myHum and tostring(myHum:GetState()) or nil,
+        })
+    end
+
+    -- ============================================================
     --  4. world changes, my own values and attributes
     -- ============================================================
     local function describe(inst)
@@ -874,7 +964,7 @@ return function(State, Tabs, Services, Library)
     -- ============================================================
     --  start / stop
     -- ============================================================
-    local snapAccum, snapTick, trackAccum = 0, 0, 0
+    local snapAccum, snapTick, trackAccum, duelAccum = 0, 0, 0, 0
     local function start()
         if type(writefile) ~= 'function' or type(appendfile) ~= 'function' then
             notify('writefile / appendfile missing in this executor: cannot record.')
@@ -898,7 +988,7 @@ return function(State, Tabs, Services, Library)
         rec.started = os.clock()
         queue, counts = {}, {}
         animWatched, animCount, inConns, valueWatched, valueCount, valueRoots = {}, 0, {}, {}, 0, {}
-        snapAccum, snapTick, trackAccum = 0, 0, 0
+        snapAccum, snapTick, trackAccum, duelAccum = 0, 0, 0, 0
         lastTrack = nil
         -- Every step is isolated: one failing watcher must not leave the recording half-started, and the failure is written
         -- into the file so the next run says which part is broken.
@@ -962,6 +1052,8 @@ return function(State, Tabs, Services, Library)
     G:AddToggle('BLRGui', { Text = 'On-screen text and chat', Default = true })
     G:AddToggle('BLRKeys', { Text = 'My keys and clicks', Default = true })
     G:AddToggle('BLRTrack', { Text = 'My motion (4 per second)', Default = true })
+    G:AddToggle('BLRDuel', { Text = 'Fight geometry (10 per second)', Default = true,
+        Tooltip = 'While a living hostile is within 150 studs: where it is, where you are, how far above it you are, and whether it is turned toward you. This is what lets a dodge be measured from an auto farm that never gets hit.' })
     G:AddToggle('BLROurs', { Text = 'Also this script\'s own remote calls', Default = false,
         Tooltip = 'Off: only the game\'s own calls. On: calls made by this script are written too, marked ours = true.' })
     G:AddToggle('BLRSpy', { Text = 'Spy: log everything another script does', Default = false,
@@ -1041,6 +1133,11 @@ return function(State, Tabs, Services, Library)
                     state = hum and tostring(hum:GetState()) or nil, hp = hum and math.floor(hum.Health) or nil }
                 write('track', lastTrack)
             end
+        end
+        duelAccum = duelAccum + dt
+        if duelAccum >= CFG.DUEL_EVERY and Toggles.BLRDuel.Value then
+            duelAccum = 0
+            pcall(duelSample)
         end
         if Toggles.BLRSnap.Value and snapAccum >= Options.BLRSnapEvery.Value then
             snapAccum = 0
