@@ -2465,6 +2465,19 @@ end
 -- rail. The `or Tab` fallback keeps every one of these alive if a page was
 -- not created, which is what happens in another place or in the lobby.
 local ParryGrp   = (Tabs.blParry or Tabs.combat or Tab):AddLeftGroupbox('Auto Parry')
+-- The Parry page was one card carrying forty-seven controls, the worst in
+-- the hub by a wide margin. rin: "it looks a little messy." Four more cards
+-- take the settings that tune it, the projectile work, the learning and the
+-- fourteen buttons, leaving the switches that matter on the first card.
+--
+-- One table rather than four locals: this file sits at Luau's 200 local
+-- register ceiling at file scope and four more names will not fit.
+local ParryBox = {
+    tune  = (Tabs.blParry or Tabs.combat or Tab):AddLeftGroupbox('Timing'),
+    proj  = (Tabs.blParry or Tabs.combat or Tab):AddRightGroupbox('Projectiles'),
+    learn = (Tabs.blParry or Tabs.combat or Tab):AddRightGroupbox('Learning'),
+    tools = (Tabs.blParry or Tabs.combat or Tab):AddRightGroupbox('Parry Tools'),
+}
 local FarmGrp    = (Tabs.blBossFarm or Tab):AddLeftGroupbox('Boss Farm')
 local TargetGrp  = (Tabs.blBossFarm or Tab):AddRightGroupbox('Target')
 -- Everything that tunes the farm rather than aiming it. rin could not read
@@ -5352,23 +5365,23 @@ end
 ParryGrp:AddLabel('Trigger: enemy attack animation (see tooltip). Combat NPCs; players optional.', true)
 ParryGrp:AddToggle('BL_AutoParry', { Text = 'Auto Parry', Default = false,
     Tooltip = 'Calls Block when a nearby enemy starts an attack animation, holds, then EndBlock. Pauses your own swings while held. Untested in game.' })
-ParryGrp:AddToggle('BL_ParryOnAnim', { Text = 'Trigger: enemy attack animation', Default = true })
-ParryGrp:AddDropdown('BL_ParryMinPriority', { Text = 'Min Animation Priority', Default = 'Action', Values = { 'Idle', 'Movement', 'Action', 'Action2', 'Action3', 'Action4' },
+ParryBox.tune:AddToggle('BL_ParryOnAnim', { Text = 'Trigger: enemy attack animation', Default = true })
+ParryBox.tune:AddDropdown('BL_ParryMinPriority', { Text = 'Min Animation Priority', Default = 'Action', Values = { 'Idle', 'Movement', 'Action', 'Action2', 'Action3', 'Action4' },
     Tooltip = 'Animations below this priority, looped ones, and the engine default (Core) ones are not treated as attacks.' })
-ParryGrp:AddSlider('BL_ParryMinLen', { Text = 'Min Animation Length (s)', Default = 0.2, Min = 0.05, Max = 2, Rounding = 2 })
-ParryGrp:AddSlider('BL_ParryMaxLen', { Text = 'Max Animation Length (s)', Default = 3, Min = 0.5, Max = 10, Rounding = 1 })
+ParryBox.tune:AddSlider('BL_ParryMinLen', { Text = 'Min Animation Length (s)', Default = 0.2, Min = 0.05, Max = 2, Rounding = 2 })
+ParryBox.tune:AddSlider('BL_ParryMaxLen', { Text = 'Max Animation Length (s)', Default = 3, Min = 0.5, Max = 10, Rounding = 1 })
 ParryGrp:AddSlider('BL_ParryRange', { Text = 'Trigger Range (studs)', Default = 18, Min = 5, Max = 60, Rounding = 0 })
-ParryGrp:AddToggle('BL_ParryFacing', { Text = 'Only when the enemy faces me', Default = true })
-ParryGrp:AddSlider('BL_ParryDelay', { Text = 'Delay After Trigger (s) - uncalibrated', Default = 0, Min = 0, Max = 1, Rounding = 2 })
-ParryGrp:AddSlider('BL_ParryHold', { Text = 'Hold Block (s) - uncalibrated', Default = 0.45, Min = 0.1, Max = 3.5, Rounding = 2 })
-ParryGrp:AddToggle('BL_ParryHoldAnim', { Text = 'Hold Until It Ends', Default = true,
+ParryBox.tune:AddToggle('BL_ParryFacing', { Text = 'Only when the enemy faces me', Default = true })
+ParryBox.tune:AddSlider('BL_ParryDelay', { Text = 'Delay After Trigger (s) - uncalibrated', Default = 0, Min = 0, Max = 1, Rounding = 2 })
+ParryBox.tune:AddSlider('BL_ParryHold', { Text = 'Hold Block (s) - uncalibrated', Default = 0.45, Min = 0.1, Max = 3.5, Rounding = 2 })
+ParryBox.tune:AddToggle('BL_ParryHoldAnim', { Text = 'Hold Until It Ends', Default = true,
     -- Recording: Manda's hits land 1.2 to 2.9 s after its attack animation
     -- starts, so a 0.45 s block is over before they arrive.
     Tooltip = 'Measured: Manda hits 1.2 to 2.9 s after the animation' })
 ParryGrp:AddToggle('BL_ParryPlayers', { Text = 'Parry Players', Default = false })
-ParryGrp:AddToggle('BL_ParryLearn', { Text = 'Learn From My Hits', Default = true })
-ParryGrp:AddInput('BL_ParryInclude', { Default = '', Text = 'Always parry animation ids', Placeholder = '123456, 789012' })
-ParryGrp:AddInput('BL_ParryExclude', { Default = '', Text = 'Never parry animation ids', Placeholder = '123456, 789012' })
+ParryBox.learn:AddToggle('BL_ParryLearn', { Text = 'Learn From My Hits', Default = true })
+ParryBox.tune:AddInput('BL_ParryInclude', { Default = '', Text = 'Always parry animation ids', Placeholder = '123456, 789012' })
+ParryBox.tune:AddInput('BL_ParryExclude', { Default = '', Text = 'Never parry animation ids', Placeholder = '123456, 789012' })
 local PARRY_MODE_SMART, PARRY_MODE_PERFECT, PARRY_MODE_REGULAR = 'Smart (perfect, else regular)', 'Perfect only', 'Regular only'
 ParryGrp:AddDropdown('BL_ParryMode', { Text = 'Block Type', Default = PARRY_MODE_SMART,
     Values = { PARRY_MODE_SMART, PARRY_MODE_PERFECT, PARRY_MODE_REGULAR },
@@ -5380,13 +5393,13 @@ ParryGrp:AddDropdown('BL_ParryMode', { Text = 'Block Type', Default = PARRY_MODE
     -- animations whose timing is not learned yet. Regular only: never uses
     -- timing.
     Tooltip = 'Regular block, or the tighter perfect block' })
-ParryGrp:AddToggle('BL_ParryFace', { Text = 'Face the attacker when blocking', Default = true,
+ParryBox.tune:AddToggle('BL_ParryFace', { Text = 'Face the attacker when blocking', Default = true,
     -- The study notes say blocks only work when you face the attacker. Turns
     -- your character toward the enemy (no movement) as the block goes up.
     Tooltip = 'Turn to face the attacker when blocking' })
-ParryGrp:AddToggle('BL_ParryOnMelee', { Text = 'Trigger On MeleeCooldown', Default = false })
-ParryGrp:AddToggle('BL_ParryOnSkill', { Text = 'Trigger: enemy CurrentSkill set', Default = true })
-ParryGrp:AddToggle('BL_ParryLog', { Text = 'Log animations, hits and my blocks', Default = true })
+ParryBox.tune:AddToggle('BL_ParryOnMelee', { Text = 'Trigger On MeleeCooldown', Default = false })
+ParryBox.tune:AddToggle('BL_ParryOnSkill', { Text = 'Trigger: enemy CurrentSkill set', Default = true })
+ParryBox.tune:AddToggle('BL_ParryLog', { Text = 'Log animations, hits and my blocks', Default = true })
 ParryGrp:AddToggle('BL_ParryProjectiles', { Text = 'Parry Projectiles', Default = true,
     -- Watches moving things in Workspace.Debris (where the server puts
     -- projectiles, e.g. SmallFireball<owner>, <owner>Hirudora, WaterDragonHead).
@@ -5395,29 +5408,29 @@ ParryGrp:AddToggle('BL_ParryProjectiles', { Text = 'Parry Projectiles', Default 
     -- skill code lets the perfect block work on projectiles that carry the
     -- CanBePerfectBlocked flag. Needs Auto Parry on. Untested in game.
     Tooltip = 'Parry thrown projectiles, not just melee' })
-ParryGrp:AddSlider('BL_ProjLead', { Text = 'Projectile Lead', Default = 0.3, Min = 0.1, Max = 0.55, Rounding = 2 })
-ParryGrp:AddSlider('BL_ProjLatency', { Text = 'Projectile: network allowance (s)', Default = 0.08, Min = 0, Max = 0.4, Rounding = 2,
+ParryBox.proj:AddSlider('BL_ProjLead', { Text = 'Projectile Lead', Default = 0.3, Min = 0.1, Max = 0.55, Rounding = 2 })
+ParryBox.proj:AddSlider('BL_ProjLatency', { Text = 'Projectile: network allowance (s)', Default = 0.08, Min = 0, Max = 0.4, Rounding = 2,
     Tooltip = 'The Block call takes about this long to reach the server, so it is sent this much earlier. Uncalibrated.' })
-ParryGrp:AddSlider('BL_ProjRadius', { Text = 'Projectile Radius', Default = 6, Min = 2, Max = 20, Rounding = 0 })
-ParryGrp:AddSlider('BL_ProjMinSpeed', { Text = 'Projectile: ignore slower than (studs/s)', Default = 25, Min = 5, Max = 120, Rounding = 0 })
-ParryGrp:AddInput('BL_ProjExclude', { Default = '', Text = 'Projectile names to ignore', Placeholder = 'Rock, Debris' })
-ParryGrp:AddToggle('BL_ParryGoodOnly', { Text = 'Train only from good outcomes', Default = true,
+ParryBox.proj:AddSlider('BL_ProjRadius', { Text = 'Projectile Radius', Default = 6, Min = 2, Max = 20, Rounding = 0 })
+ParryBox.proj:AddSlider('BL_ProjMinSpeed', { Text = 'Projectile: ignore slower than (studs/s)', Default = 25, Min = 5, Max = 120, Rounding = 0 })
+ParryBox.proj:AddInput('BL_ProjExclude', { Default = '', Text = 'Projectile names to ignore', Placeholder = 'Rock, Debris' })
+ParryBox.learn:AddToggle('BL_ParryGoodOnly', { Text = 'Train only from good outcomes', Default = true,
     -- Timing samples and lead changes come only from blocks that worked (perfect
     -- or regular guard), mine and other players'. Hits taken with no block,
     -- broken guards and unblocked hits seen on others are never trained on.
     -- Trade-off: an animation whose block keeps failing stops improving.
     Tooltip = 'Only learn from blocks that worked' })
-ParryGrp:AddToggle('BL_ParryWorld', { Text = 'Learn From Everyone', Default = true,
+ParryBox.learn:AddToggle('BL_ParryWorld', { Text = 'Learn From Everyone', Default = true,
     -- Watches the animations of other players and NPCs around you and the hits
     -- that land on other players, and adds their timing to the same model as
     -- your own hits. Skips a hit when several fighters are close together.
     -- Untested in game.
     Tooltip = 'Learn timings from everyone, not just you' })
-ParryGrp:AddSlider('BL_ParryWorldRange', { Text = 'Learning Range', Default = 0, Min = 0, Max = 3000, Rounding = 0,
+ParryBox.learn:AddSlider('BL_ParryWorldRange', { Text = 'Learning Range', Default = 0, Min = 0, Max = 3000, Rounding = 0,
     Tooltip = 'The server only streams characters near you (StreamingEnabled), so "everyone" means everyone your client currently has loaded, nearest first, up to 150.' })
-ParryGrp:AddSlider('BL_ParryWorldReach', { Text = 'Attacker to victim reach (studs)', Default = 30, Min = 8, Max = 80, Rounding = 0,
+ParryBox.learn:AddSlider('BL_ParryWorldReach', { Text = 'Attacker to victim reach (studs)', Default = 30, Min = 8, Max = 80, Rounding = 0,
     Tooltip = 'How far an attacker may be from the victim when a hit is credited to its animation. Smaller = fewer wrong guesses.' })
-ParryGrp:AddToggle('BL_ParryKnowledge', { Text = 'Log Everyone', Default = true,
+ParryBox.learn:AddToggle('BL_ParryKnowledge', { Text = 'Log Everyone', Default = true,
     -- Records block starts (PBCooldown), perfect/regular/broken guards and
     -- unblocked hits for every watched character, per animation. Saved to
     -- YazuDumper/BL_ParryKnowledge_latest.txt every 2 minutes. Perfect vs
@@ -5926,7 +5939,7 @@ do
         pcall(projFrame)
     end)
     onCleanup(function() proj.tracked, proj.count = {}, 0 end)
-    ParryGrp:AddButton({ Text = 'Show Projectile Stats', Func = function()
+    ParryBox.tools:AddButton({ Text = 'Show Projectile Stats', Func = function()
         local rows = {}
         for kind, st in pairs(proj.stats) do
             rows[#rows + 1] = string.format('%s: seen %d, blocked %d (perfect %d, regular %d, lead %.2f)', kind, st.seen, st.blocks, st.perfect, st.blocked,
@@ -6031,7 +6044,7 @@ do
             end
         end)
     end
-    ParryGrp:AddButton({ Text = 'Show the game\'s own hit timings', Func = function()
+    ParryBox.tools:AddButton({ Text = 'Show the game\'s own hit timings', Func = function()
         local table_ = actionTimes()
         local lines, shown = {}, 0
         for name, entry in pairs(table_.byName) do
@@ -6048,7 +6061,7 @@ do
         logParry(string.format('ActionTime table: %d moves, window %.3f, latency %.3f',
             table_.count, window, latencySeconds()))
     end })
-    ParryGrp:AddButton({ Text = 'Show Parry Stats', Func = function()
+    ParryBox.tools:AddButton({ Text = 'Show Parry Stats', Func = function()
         local s = parry.stats
         Library:Notify(string.format('Perfect blocks %d, regular blocks %d, guard breaks %d, Block refused %d', s.perfect, s.blocked, s.broken, s.refused), 8)
     end })
@@ -6103,7 +6116,7 @@ do
     -- Drops timing samples far from each animation's main cluster, resets the
     -- leads that bad outcomes moved, and removes animations left with under 2
     -- samples. Run it once on a model trained before good-outcomes-only.
-    ParryGrp:AddButton({ Text = 'Clean Parry Model', Tooltip = 'Throw away the samples that do not agree', Func = function()
+    ParryBox.tools:AddButton({ Text = 'Clean Parry Model', Tooltip = 'Throw away the samples that do not agree', Func = function()
         local before, removed, dropped, n = 0, 0, 0, 0
         for id, profile in pairs(parry.model) do
             before = before + 1
@@ -6114,7 +6127,7 @@ do
         saveModel()
         Library:Notify(string.format('Parry model cleaned: %d animations kept, %d removed, %d outlier samples dropped', n, removed, dropped), 10)
     end })
-    ParryGrp:AddButton({ Text = 'Show Parry Model', Func = function()
+    ParryBox.tools:AddButton({ Text = 'Show Parry Model', Func = function()
         local rows = {}
         for id, profile in pairs(parry.model) do rows[#rows + 1] = { id = id, profile = profile } end
         table.sort(rows, function(a, b) return a.profile.h > b.profile.h end)
@@ -6126,10 +6139,10 @@ do
                 rows[i].id, med or -1, #p.s, p.lead, p.h, p.m, p.p, p.b, p.l), 10)
         end
     end })
-    ParryGrp:AddButton({ Text = 'Save Parry Model', Func = function()
+    ParryBox.tools:AddButton({ Text = 'Save Parry Model', Func = function()
         Library:Notify(saveModel() and ('Saved ' .. PARRY_MODEL_FILE) or 'Could not save the parry model', 6)
     end })
-    ParryGrp:AddButton({ Text = 'Clear Parry Model', Func = function()
+    ParryBox.tools:AddButton({ Text = 'Clear Parry Model', Func = function()
         parry.model, parry.pending = {}, {}
         saveModel()
         Library:Notify('Parry model cleared')
@@ -6441,7 +6454,7 @@ do
         for model in pairs(world.watched) do worldUnwatch(model) end
     end)
 
-    ParryGrp:AddButton({ Text = 'Show Server Learning', Func = function()
+    ParryBox.tools:AddButton({ Text = 'Show Server Learning', Func = function()
         local victims, ids = 0, 0
         for _ in pairs(world.victims) do victims = victims + 1 end
         for _ in pairs(world.ids) do ids = ids + 1 end
@@ -6449,13 +6462,13 @@ do
         Library:Notify(string.format('Watching %d characters. Impacts: unblocked %d, regular %d, perfect %d, break %d, unknown %d. %d hits on %d other players taught %d animations; %d skipped',
             world.n, kinds.unblocked or 0, kinds.regular or 0, kinds.perfect or 0, kinds['break'] or 0, kinds.unknown or 0, world.hits, victims, ids, world.skipped), 12)
     end })
-    ParryGrp:AddButton({ Text = 'Save Parry Knowledge', Func = function()
+    ParryBox.tools:AddButton({ Text = 'Save Parry Knowledge', Func = function()
         local path = 'YazuDumper/BL_ParryKnowledge_' .. tostring(os.time()) .. '.txt'
         local ok, err = saveKnowledge(path)
         Library:Notify(ok and ('Saved ' .. path .. ' (' .. #world.klog .. ' lines)') or ('Write error: ' .. tostring(err)))
     end })
 
-    ParryGrp:AddButton({ Text = 'Save Parry Log', Func = function()
+    ParryBox.tools:AddButton({ Text = 'Save Parry Log', Func = function()
         if type(writefile) ~= 'function' or type(makefolder) ~= 'function' then
             Library:Notify('writefile/makefolder missing on this executor')
             return
@@ -6466,14 +6479,14 @@ do
         local ok, err = pcall(writefile, path, table.concat(parry.log, '\n'))
         Library:Notify(ok and ('Saved ' .. path .. ' (' .. #parry.log .. ' lines)') or ('Write error: ' .. tostring(err)))
     end })
-    ParryGrp:AddButton({ Text = 'Force End Block', Func = function() task.spawn(endBlock) end })
-    ParryGrp:AddButton({ Text = 'Print Learned Animations', Func = function()
+    ParryBox.tools:AddButton({ Text = 'Force End Block', Func = function() task.spawn(endBlock) end })
+    ParryBox.tools:AddButton({ Text = 'Print Learned Animations', Func = function()
         local ids = {}
         for id in pairs(parry.learned) do ids[#ids + 1] = id end
         table.sort(ids)
         Library:Notify(#ids > 0 and ('Learned: ' .. table.concat(ids, ', ')) or 'Nothing learned yet', 8)
     end })
-    ParryGrp:AddButton({ Text = 'Clear Learned Animations', Func = function() parry.learned, parry.counts = {}, {} end })
+    ParryBox.tools:AddButton({ Text = 'Clear Learned Animations', Func = function() parry.learned, parry.counts = {}, {} end })
 
     onCleanup(function()
         if healthConn then healthConn:Disconnect() end
@@ -6676,7 +6689,7 @@ do
         end
     end)
     onCleanup(function() runId = runId + 1 end)
-    ParryGrp:AddButton({ Text = 'Show Fire Dash Stats', Func = function()
+    ParryBox.tools:AddButton({ Text = 'Show Fire Dash Stats', Func = function()
         Library:Notify(string.format('Fire seen %d times, %d attempts, %d put out', fireDash.seen, fireDash.tries, fireDash.cleared), 8)
     end })
 end

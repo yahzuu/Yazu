@@ -20,8 +20,8 @@ LIMIT = 14
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 BASELINE = {
-    ('bloodlines.lua', 'Auto Parry'): 46,
     ('bloodlines.lua', 'Advanced'): 28,
+    ('bloodlines_record.lua', 'Recorder'): 19,
     ('bloodlines.lua', 'Harvest'): 26,
     ('aimbot.lua', 'Config'): 24,
     ('aimbot.lua', 'Aimbot'): 22,
@@ -34,8 +34,13 @@ BASELINE = {
     ('esp.lua', 'ESP'): 15,
 }
 
-BOX = re.compile(r"local\s+(\w+)\s*=\s*.*?Add(?:Left|Right)Groupbox\(\s*'([^']*)'")
-ADD = re.compile(r"\b(\w+):Add(Toggle|Slider|Dropdown|Input|Button|Label|Divider|ColorPicker)\b")
+# `local Name = ...:AddLeftGroupbox('Title')`, and the table-field form
+# `name = ...:AddLeftGroupbox('Title')` a file uses when it has run out of
+# local registers.
+BOX = re.compile(
+    r"(?:local\s+)?(\w+)\s*=\s*[^\n]*?Add(?:Left|Right)Groupbox\(\s*'([^']*)'")
+ADD = re.compile(
+    r"\b((?:\w+\.)?\w+):Add(Toggle|Slider|Dropdown|Input|Button|Label|Divider|ColorPicker)\b")
 
 
 def counts():
@@ -46,8 +51,10 @@ def counts():
         tally = {}
         for match in ADD.finditer(text):
             name = match.group(1)
-            if name in titles and match.group(2) not in ('Label', 'Divider'):
-                tally[name] = tally.get(name, 0) + 1
+            # `ParryBox.tune:AddToggle` is the card declared as `tune = ...`
+            key = name.split('.')[-1]
+            if key in titles and match.group(2) not in ('Label', 'Divider'):
+                tally[key] = tally.get(key, 0) + 1
         for name, count in tally.items():
             found[(path.name, titles[name])] = count
     return found
