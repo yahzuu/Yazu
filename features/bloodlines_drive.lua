@@ -21,7 +21,7 @@ local Toggles = getgenv().Toggles
 local Players = Services and Services.Players or game:GetService('Players')
 local LocalPlayer = Players.LocalPlayer
 
-local DRIVE_BUILD = 'd29'
+local DRIVE_BUILD = 'd30'
 -- Sampled immediately before the sit remote fires and read immediately after,
 -- because a reading taken at the end of the run has two farms in between it.
 local sitHadFieldBefore = nil
@@ -451,7 +451,7 @@ local function checkBossFloors()
     say('== Boss floor parts ==')
     local wanted = { 'BarbaritFloor', 'SamuraiFloor', 'LavaSnakeFloor',
         'LavarossaFloor', 'MandaFloor' }
-    local found = 0
+    local found, measured = 0, {}
     for _, name in ipairs(wanted) do
         local part = workspace:FindFirstChild(name, true)
         if part == nil then
@@ -461,15 +461,41 @@ local function checkBossFloors()
             local pivot = part:IsA('Model') and part:GetPivot() or nil
             local pos = pivot and pivot.Position or (part.Position or nil)
             local gate = part:FindFirstChild('Activated')
-            say(string.format('  %s: %.1f, %.1f, %.1f%s', name,
-                pos and pos.X or 0, pos and pos.Y or 0, pos and pos.Z or 0,
-                gate and (', Activated = "' .. tostring(gate.Value) .. '"') or ''))
+            local where = string.format('%.1f, %.1f, %.1f',
+                pos and pos.X or 0, pos and pos.Y or 0, pos and pos.Z or 0)
+            measured[name] = where
+            say('  ' .. name .. ': ' .. where
+                .. (gate and (', Activated = "' .. tostring(gate.Value) .. '"') or ''))
         end
     end
     say('  ' .. found .. ' of ' .. #wanted .. ' reachable from where he stands now.')
     if found == 0 then
         say('  Roblox streams in only what is near, so this has to be run from')
         say('  inside each boss region. That is what the surveys are for.')
+    end
+    -- A run only ever sees the floors near him, so each run's readings would
+    -- be lost. Keep them in a file and print the whole set, so the five fill
+    -- in as he travels instead of having to be measured in one visit.
+    if type(readfile) == 'function' and type(writefile) == 'function' then
+        local held = {}
+        local okRead, text = pcall(readfile, FLOOR_FILE)
+        if okRead and type(text) == 'string' then
+            for line in string.gmatch(text, '[^\n]+') do
+                local key, rest = string.match(line, '^(%S+)%s+(.+)$')
+                if key then held[key] = rest end
+            end
+        end
+        for key, value in pairs(measured) do held[key] = value end
+        local lines, kept = {}, 0
+        for _, name in ipairs(wanted) do
+            if held[name] then
+                kept = kept + 1
+                lines[#lines + 1] = name .. ' ' .. held[name]
+            end
+        end
+        pcall(writefile, FLOOR_FILE, table.concat(lines, '\n'))
+        say('  known across every run so far: ' .. kept .. ' of ' .. #wanted)
+        for _, line in ipairs(lines) do say('    ' .. line) end
     end
 end
 
@@ -1044,9 +1070,12 @@ local function checkFarm(label, flag, seconds, extras)
     if invOk and type(inv) == 'table' then
         say(string.format('  the inventory snapshot holds %s distinct item(s), %s unit(s), armed %s, snapshot taken %s',
             tostring(inv.distinct), tostring(inv.units), tostring(inv.armed), tostring(inv.haveSnapshot)))
-        say('  a stack bigger than one was seen: ' .. tostring(inv.stacked)
-            .. ' (d28 counted distinct names only, so nine harvests of items he already held read as nothing gained)')
+        say('  a stack bigger than one was seen: ' .. tostring(inv.stacked))
         say('  it was read through: ' .. tostring(inv.source))
+        if #(inv.barren or {}) > 0 then
+            say('  granted nothing when harvested, now skipped: '
+                .. table.concat(inv.barren, ', '))
+        end
         if #(inv.some or {}) > 0 then
             say('    some of them: ' .. table.concat(inv.some, ', '))
         end
@@ -1308,6 +1337,9 @@ pcall(recoverGates)
 -- is the one worth hearing from.
 local RUN_ID = tostring(os.time()) .. '-' .. tostring(math.random(100000, 999999))
 local OWNER = 'Yazu/hub_owner.txt'
+--- Boss floor readings, kept between runs. Only the floors near him stream
+--- in, so one run can never see all five.
+local FLOOR_FILE = 'Yazu/boss_floors.txt'
 pcall(function() writefile(OWNER, RUN_ID) end)
 -- Published so the report header can name the run that answered. Without it,
 -- two runs' reports are indistinguishable, which is exactly how d27 wasted two
