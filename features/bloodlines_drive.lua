@@ -25,7 +25,7 @@ local LocalPlayer = Players.LocalPlayer
 local ReplicatedStorage = (Services and Services.ReplicatedStorage)
     or game:GetService('ReplicatedStorage')
 
-local DRIVE_BUILD = 'd37'
+local DRIVE_BUILD = 'd38'
 -- Sampled immediately before the sit remote fires and read immediately after,
 -- because a reading taken at the end of the run has two farms in between it.
 local sitHadFieldBefore = nil
@@ -1099,11 +1099,47 @@ local function checkFarm(label, flag, seconds, extras)
         sayBossCensus(names)
     end
 
+    -- His Retreat is off right now because openGates turned it off so the
+    -- travel checks could move him. Running a FARM with it off is what cost
+    -- him the slot on 2026-12-29: the boss farm fought with no low-health
+    -- retreat, he died repeatedly, and each death spends life force. Travel
+    -- needs the retreat down. A farm never does. So put it back before a
+    -- single swing and leave it up for the whole watch.
+    local retreatWas = nil
+    if Toggles.BL_AutoSafety then
+        retreatWas = Toggles.BL_AutoSafety.Value
+        if retreatWas ~= true then
+            Toggles.BL_AutoSafety:SetValue(true)
+            say('  Retreat was ' .. tostring(retreatWas)
+                .. ', put back to true before farming. A farm with no retreat'
+                .. ' is how his life force was spent.')
+        end
+    end
+
     local moved, waited = 0, 0
     local last = before
     while waited < seconds do
         task.wait(5)
         waited = waited + 5
+        -- The life force gate used to be read once, before the farms, and
+        -- never again. Four minutes of farming can take him from well above
+        -- the floor to under it, and nothing stopped. Read it every sample
+        -- and end the watch the moment it reaches the floor.
+        local reader = State.BloodlinesLifeForce
+        if type(reader) == 'function' then
+            local okLife, value, info = pcall(reader)
+            local floorNow = (okLife and type(info) == 'table' and tonumber(info.floor)) or 25
+            if okLife and tonumber(value) and tonumber(value) <= floorNow then
+                say('  STOPPED at ' .. tostring(value) .. 's worth of life force, floor '
+                    .. tostring(floorNow) .. '. The watch ended here, mid-run.')
+                break
+            end
+            if okLife and value == nil then
+                say('  STOPPED: life force stopped being readable mid-run, which is')
+                say('  not a pass. The watch ended here.')
+                break
+            end
+        end
         local now = here()
         local step = movedBetween(last, now)
         if step then moved = moved + step end
@@ -1295,8 +1331,10 @@ local function openGates()
         restore.retreat = retreat.Value
         retreat:SetValue(false)
         say('Retreat was ' .. tostring(restore.retreat)
-            .. ', set to false for this run (it refuses every other mover'
-            .. ' while active, which is what parks the character)')
+            .. ', set to false for the TRAVEL checks only (it refuses every'
+            .. ' other mover while active). checkFarm puts it back before any'
+            .. ' farming, because a farm with no retreat is what spent his'
+            .. ' life force on 2026-12-29.')
     end
     pendingRestore = restore
     recordGates(restore)

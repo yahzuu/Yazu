@@ -1607,6 +1607,57 @@ function D.zoneNames()
     return out
 end
 
+-- ── BOSS REWARD SPOTS ───────────────────────────────────────────
+--  Confirmed as values from the Zero Hub workspace dump rin captured
+--  (room_spots.json, 2026-12-28). They are that hub's reward-room spots,
+--  one per boss, not positions measured here.
+--
+--  Derived, and the reason they are useful: against the three boss floor
+--  parts this hub has measured on rin's own client, the matching reward spot
+--  sits 47.8 studs from MandaFloor, 58.5 from LavarossaFloor and 215.2 from
+--  BarbaritFloor, with Y inside three studs each time. So a spot is a place
+--  to stand in the boss's own region, well inside Roblox's streaming radius.
+--  It is NOT the boss's position and must never be reported as one.
+D.BossRewardSpots = {
+    ['Barbarit']     = { -1032.608, 259.857, -1413.803 },
+    ['ChakraKnight'] = { 2831.306, -126.395, -1153.260 },
+    ['Gaara']        = { 5883.000, -173.000, 761.000 },
+    ['Haku']         = { -3787.606, -239.513, -9720.798 },
+    ['Hyuga']        = { -675.393, -360.765, -728.650 },
+    ['Isobu']        = { -3574.024, -389.462, -767.108 },
+    ['LavaSnake']    = { 2396.200, -549.900, -13982.200 },
+    ['Lavarossa']    = { -500.180, -314.966, -192.990 },
+    ['Manda']        = { 1527.234, -536.895, 727.320 },
+    ['Matatabi']     = { 302.873, -148.483, -2723.952 },
+    ['Samurai']      = { 4609.623, 11.741, -10094.311 },
+    ['Shukaku']      = { 1945.698, -126.372, -1212.717 },
+    ['Tairock']      = { -121.500, -216.989, -1071.500 },
+    ['WoodenGolem']  = { -4704.297, 335.270, -2941.317 },
+}
+
+--- The reward spot for a boss, matched by name. Returns x, y, z and the key
+--- that matched, or nil.
+---
+--- The match itself is DERIVED, not confirmed: the dump keys a spot by a
+--- short name ("Samurai") and the game names the boss in full ("The Ringed
+--- Samurai"), so this compares with spaces and case removed and takes the
+--- longest key that fits. The key is returned so the caller can show it and a
+--- wrong match is visible rather than silent.
+function D.bossRewardSpot(name)
+    if type(name) ~= 'string' or name == '' then return nil end
+    local flat = string.lower((string.gsub(name, '%s+', '')))
+    local bestKey, bestLen = nil, 0
+    for key in pairs(D.BossRewardSpots) do
+        local keyFlat = string.lower((string.gsub(key, '%s+', '')))
+        if string.find(flat, keyFlat, 1, true) and #keyFlat > bestLen then
+            bestKey, bestLen = key, #keyFlat
+        end
+    end
+    if bestKey == nil then return nil end
+    local spot = D.BossRewardSpots[bestKey]
+    return spot[1], spot[2], spot[3], bestKey
+end
+
 State.BloodlinesData = D
 
 return D

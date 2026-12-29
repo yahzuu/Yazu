@@ -79,6 +79,20 @@ def lua_files():
     return out
 
 
+def _function_body(body, name):
+    """The text of `function D.<name>(` up to its matching `end` at column 0.
+
+    Column-0 `end` is how every function in bloodlines_data.lua closes, so
+    this does not need to count blocks.
+    """
+    start = re.search(r'^function D\.' + re.escape(name) + r'\(', body, re.M)
+    if start is None:
+        return ''
+    rest = body[start.start():]
+    stop = re.search(r'^end\b', rest[1:], re.M)
+    return rest[:stop.end() + 1] if stop else rest
+
+
 def check_unread_tables(sources, failures):
     """A D.<Name> = { published in bloodlines_data.lua that nothing reads.
 
@@ -102,6 +116,26 @@ def check_unread_tables(sources, failures):
                 readers += 1
             elif re.search(r'\b(?:Data|data|D)\.' + name + r'\b', text):
                 readers += 1
+        if readers == 0:
+            # A table can be reached through an accessor in its own file
+            # rather than by name. That is fine -- but only if the accessor
+            # itself has a caller in another file. StaffIds was allow-listed
+            # with exactly that excuse while D.isStaff had no callers either,
+            # and the staff watch was missing for a day. So prove the hop
+            # instead of asserting it.
+            for accessor in re.findall(
+                    r'^function D\.([A-Za-z][A-Za-z0-9_]*)\(', body, re.M):
+                if not re.search(r'\bD\.' + name + r'\b',
+                                 _function_body(body, accessor)):
+                    continue
+                for path, text in sources.items():
+                    if path == data_path:
+                        continue
+                    if re.search(r'\.' + accessor + r'\b', text):
+                        readers += 1
+                        break
+                if readers:
+                    break
         if readers == 0 and name not in ALLOWED_UNREAD_TABLES:
             failures.append(
                 'bloodlines_data.lua :: D.%s is published but no file reads it' % name)
