@@ -154,11 +154,137 @@ return function(State, Tabs, Services, Library)
     --  animationId -> { kind, boss, move, hold, studs, off }
     --  kind: 'lift' | 'leash' | 'quadrant' | 'sidestep'
 
+    -- ── THE GAME'S OWN ATTACK NUMBERS ────────────────────────
+    --
+    -- rin: "shouldn't the auto farm be smart enough to dodge the moves on
+    -- its own instead of me having to manually toggle dodge?"
+    --
+    -- It could not, because the reaction table started empty and every row
+    -- had to be pasted in by hand. These are the 62 named attacks every
+    -- Combat NPC in the game can throw, with the damage and Blockable flag
+    -- the game itself carries for each, read out of the CloseRangeAttacks
+    -- and FarRangeAttacks tables.
+    -- [world_1798534348.rbxlx | place 10266164381 | 2026-12-29]
+    --
+    -- A blockable attack is not worth leaving the ground for, and damage is
+    -- what decides how far to go. That is the whole rule, and it is the
+    -- game's numbers rather than anyone's feel.
+    local ATTACKS = {
+        ['Asakujaku'] = { damage = 4, blockable = true, far = false },
+        ['Bite'] = { damage = 50, blockable = false, far = false },
+        ['Bullet'] = { damage = 60, blockable = false, far = false },
+        ['ChakraKnightSlam'] = { damage = 18, blockable = false, far = false },
+        ['Club Spin'] = { damage = 4, blockable = true, far = false },
+        ['Club Swing'] = { damage = 16, blockable = false, far = false },
+        ['Club Swing Vertical'] = { damage = 16, blockable = false, far = false },
+        ['Desertoid Sprint'] = { damage = 8, blockable = false, far = true },
+        ['Dive'] = { damage = 60, far = false },
+        ['Dynamic Entry'] = { damage = 20, blockable = false, far = true },
+        ['Earth Roar'] = { damage = 3, blockable = true, far = false },
+        ['Explode'] = { damage = 20, blockable = false, far = false },
+        ['Flicker Teleport'] = { damage = 5, blockable = false, far = false },
+        ['Front Roll'] = { damage = 20, blockable = false, far = true },
+        ['Full Body Swish'] = { damage = 25, blockable = false, far = false },
+        ['Giant Lava Leap'] = { damage = 21, blockable = false, far = true },
+        ['Giant Leap'] = { damage = 25, blockable = false, far = false },
+        ['Ground Pound'] = { damage = 18, blockable = false, far = false },
+        ['Ground Pound1'] = { damage = 18, blockable = false, far = false },
+        ['Ground Pound2'] = { damage = 18, blockable = false, far = false },
+        ['Hirudora'] = { damage = 30, blockable = false, far = false },
+        ['Ice Dragon'] = { damage = 40, far = false },
+        ['Ice Flicker'] = { damage = 20, far = false },
+        ['Ice Floor'] = { damage = 40, far = false },
+        ['Ice Spikes'] = { damage = 40, far = false },
+        ['Jump'] = { damage = 80, blockable = false, far = false },
+        ['Kamui Club Slam'] = { damage = 17, blockable = true, far = true },
+        ['LaserAttack'] = { damage = 16, blockable = false, far = true },
+        ['Lava Ground Pound'] = { damage = 15, blockable = true, far = false },
+        ['Lava Roar'] = { damage = 1, blockable = true, far = true },
+        ['Lava Stomp'] = { damage = 20, blockable = false, far = false },
+        ['LeafWhirlwind'] = { damage = 20, blockable = true, far = false },
+        ['Left Punch'] = { damage = 50, blockable = false, far = false },
+        ['Palm Rotation'] = { damage = 8, far = false },
+        ['Palms'] = { damage = 3, far = false },
+        ['Petrifying Roar'] = { damage = 4, blockable = true, far = true },
+        ['Pillars'] = { damage = 60, blockable = false, far = false },
+        ['Primary Lotus'] = { damage = 9, blockable = true, far = false },
+        ['Right Punch'] = { damage = 50, blockable = false, far = false },
+        ['Samurai Kirin'] = { damage = 33, blockable = true, far = false },
+        ['Scream'] = { damage = 6, blockable = true, far = false },
+        ['Shockwave'] = { damage = 75, blockable = false, far = false },
+        ['Snake Spit'] = { damage = 5, blockable = true, far = false },
+        ['Snake Strike'] = { damage = 25, blockable = false, far = true },
+        ['Snowstopper Sprint'] = { damage = 10, blockable = false, far = true },
+        ['Spin'] = { damage = 7, blockable = true, far = false },
+        ['Stab'] = { damage = 15, blockable = false, far = false },
+        ['Stab1'] = { damage = 15, blockable = false, far = false },
+        ['Swing'] = { damage = 18, blockable = false, far = false },
+        ['TBB'] = { damage = 125, blockable = false, far = false },
+        ['Tail Hits'] = { damage = 30, blockable = false, far = false },
+        ['Tail Swipe'] = { damage = 50, blockable = false, far = false },
+        ['Tail Swish'] = { damage = 20, blockable = false, far = false },
+        ['Wind Bullet'] = { damage = 60, blockable = false, far = false },
+        ['Wooden Golem Dragon'] = { damage = 40, far = false },
+        ['Wooden Golem Left Punch'] = { damage = 30, blockable = false, far = false },
+        ['Wooden Golem Left Stomp'] = { damage = 40, blockable = false, far = false },
+        ['Wooden Golem Right Punch'] = { damage = 30, blockable = false, far = false },
+        ['Wooden Golem Right Stomp'] = { damage = 40, blockable = false, far = false },
+        ['Wooden Golem Roots'] = { damage = 10, blockable = false, far = false },
+        ['Wooden Golem Spire'] = { damage = 30, far = false },
+        ['ZigZagPounce'] = { damage = 70, blockable = false, far = false },
+    }
+
+    --- Which reaction an attack's own numbers ask for.
+    --- 'lift' clears it, 'leash' walks out past the boss's own tether,
+    --- 'sidestep' is enough for something small or blockable.
+    local function reactionFor(entry)
+        if type(entry) ~= 'table' then return 'sidestep' end
+        if entry.blockable == true then return 'sidestep' end
+        local damage = tonumber(entry.damage) or 0
+        if damage >= 30 then return 'lift' end
+        if damage >= 15 then return 'leash' end
+        return 'sidestep'
+    end
+
+    -- Eleven of the 62 have an animation id this client could resolve by
+    -- name out of the game's own animation table, so those eleven are
+    -- mapped without anyone playing a round. The other 51 name no
+    -- animation anywhere in the client; the learner fills them, and
+    -- ATTACKS is what lets it say which attack a new id probably is.
+    local SEEDED = {
+        ['rbxassetid://9955456879']      = 'Full Body Swish',
+        ['rbxassetid://9954909571']      = 'Snake Spit',
+        ['rbxassetid://9954915471']      = 'Snake Strike',
+        ['rbxassetid://9954860601']      = 'Tail Swish',
+        ['rbxassetid://120758909308511'] = 'Wooden Golem Dragon',
+        ['rbxassetid://111592213267733'] = 'Wooden Golem Left Punch',
+        ['rbxassetid://78308752976063']  = 'Wooden Golem Left Stomp',
+        ['rbxassetid://105997354575927'] = 'Wooden Golem Right Punch',
+        ['rbxassetid://74690728860338']  = 'Wooden Golem Right Stomp',
+        ['rbxassetid://99459589869966']  = 'Wooden Golem Roots',
+        ['rbxassetid://116907126244057'] = 'Wooden Golem Spire',
+    }
+
     local reactions = {}
     local learned = {}      -- animationId -> { boss, seen, lastAt }
     local lastFired = {}    -- animationId -> os.clock()
     local statusLabel, learnLabel
     local busy = false
+
+    --- Dodging is on when rin switched it on, or when a farm is running and
+    --- he left Dodge While Farming alone. rin: a farm fighting a boss
+    --- "should know what to do", not wait to be told each session.
+    local function dodgingNow()
+        if Toggles.BLD_Enabled and Toggles.BLD_Enabled.Value then return true end
+        if not (Toggles.BLD_FollowFarm and Toggles.BLD_FollowFarm.Value) then return false end
+        local farming = State.BloodlinesPostureFarming
+        if type(farming) == 'function' then
+            local ok, answer = pcall(farming)
+            if ok then return answer == true end
+        end
+        return (Toggles.BL_AutoFarm and Toggles.BL_AutoFarm.Value) == true
+            or (Toggles.BL_AutoTarget and Toggles.BL_AutoTarget.Value) == true
+    end
 
     local function canWrite()
         return type(writefile) == 'function' and type(readfile) == 'function'
@@ -425,7 +551,7 @@ return function(State, Tabs, Services, Library)
 
         local entry = reactions[id]
         local verdict = Pure.reactionVerdict(entry,
-            Toggles.BLD_Enabled and Toggles.BLD_Enabled.Value,
+            dodgingNow(),
             lastFired[id], os.clock(),
             (Options.BLD_Cooldown and Options.BLD_Cooldown.Value) or 1)
         if verdict ~= 'fire' then return end
@@ -465,8 +591,12 @@ return function(State, Tabs, Services, Library)
 
     Grp:AddToggle('BLD_Enabled', {
         Text = 'Dodge boss attacks',
-        Default = false,
-        Tooltip = 'Does nothing until an animation id is mapped to a move below. The engine runs, the table starts empty.',
+        Default = true,
+        Tooltip = 'Eleven attacks are mapped from the game\'s own numbers; the learner fills the rest',
+    })
+    Grp:AddToggle('BLD_FollowFarm', {
+        Text = 'Dodge While Farming', Default = true,
+        Tooltip = 'A farm that is fighting a boss dodges without this being switched on by hand',
     })
     Grp:AddToggle('BLD_Learn', {
         Text = 'Learn attack animations',
@@ -567,6 +697,29 @@ return function(State, Tabs, Services, Library)
     -- ── wiring ────────────────────────────────────────────────
 
     tableLoad()
+
+    --- Put the eleven known attacks in, without touching a row rin mapped
+    --- himself. Called once after the saved table is read, so his file is
+    --- always the winner and the seed only fills gaps.
+    local function seedReactions()
+        local added = 0
+        for id, name in pairs(SEEDED) do
+            if reactions[id] == nil then
+                local entry = ATTACKS[name]
+                reactions[id] = {
+                    kind = reactionFor(entry),
+                    move = name,
+                    boss = nil,
+                    seeded = true,
+                }
+                added = added + 1
+            end
+        end
+        if added > 0 then tableSave() end
+        return added
+    end
+
+    seedReactions()
     statusLabel:SetText(string.format('%d mapping(s), %d learned.', countMapped(), countLearned()))
     learnLabel:SetText(string.format('Learned %d animation id(s) across bosses.', countLearned()))
 
@@ -577,7 +730,7 @@ return function(State, Tabs, Services, Library)
 
     local lastScan = 0
     RunService.Heartbeat:Connect(function()
-        if not (Toggles.BLD_Enabled and Toggles.BLD_Enabled.Value)
+        if not dodgingNow()
             and not (Toggles.BLD_Learn and Toggles.BLD_Learn.Value) then
             return
         end
