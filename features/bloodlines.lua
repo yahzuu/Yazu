@@ -2112,6 +2112,9 @@ local rt = {
     safety = { active = false },
     anchor = nil,                          -- Vector3 saved by "Set Farm Anchor Here"
     fruits = {},
+    -- Item names whose harvest landed and granted nothing, measured rather
+    -- than guessed. Two strikes each; see harvestOnce.
+    barren = {}, barrenStrikes = {}, unitsNow = 0,
 }
 
 local parry = {
@@ -4276,10 +4279,9 @@ local function inventorySnapshot()
     --- The inventory off the Loadout GUI, the way the bank reads it. The hub
     --- had two readers of the same thing and only one worked: the bank got
     --- eight items off his client while _G.v.Inventory gave none, which is
-    --- why four verified harvests counted as zero. Quantity here is the
-    --- number of slots carrying that name, NOT the stack size -- that figure
-    --- lives in a label this has not been shown. Enough for a tally whose job
-    --- is to notice a gain, and marked rather than dressed up.
+    --- why four verified harvests counted as zero. Quantity is the real
+    --- stack size: the game reads its own label the same way at
+    --- bl_source.txt:455581, taking tonumber(ItemNumber.Number.Text:sub(2)).
     local function fromGui()
         local client = LocalPlayer:FindFirstChild('PlayerGui')
         client = client and client:FindFirstChild('ClientGui')
@@ -4453,6 +4455,17 @@ do
         end
     end
 
+    --- Total units held right now, stacks included. On rt because this chunk
+    --- sits on Luau's 200-register ceiling and a file-level name costs a
+    --- CompileError.
+    rt.inventoryUnits = function()
+        local total = 0
+        for _, quantity in pairs(inventorySnapshot()) do
+            total = total + (tonumber(quantity) or 0)
+        end
+        return total
+    end
+
     rt.dropFeedTick = dropTick
     State.BloodlinesDropTick = dropTick
 
@@ -4477,6 +4490,12 @@ do
             gained[#gained + 1] = name .. ' x' .. tostring(quantity)
         end
         return {
+            barren = (function()
+                local out = {}
+                for name in pairs(rt.barren) do out[#out + 1] = name end
+                table.sort(out)
+                return out
+            end)(),
             distinct = count, units = units, stacked = rt.inventoryStacked and true or false,
             some = names, source = rt.inventorySource or 'not read yet',
             armed = armed, haveSnapshot = lastSnap ~= nil,
@@ -7820,7 +7839,7 @@ local function nearestHarvestable()
         local holder = detector.Parent
         local part = holder and adorneeOf(holder)
         local label = holder and itemName(holder)
-        if part and Pure.nameMatches(label, filter) then
+        if part and Pure.nameMatches(label, filter) and not rt.barren[label] then
             local p = part.Position
             remember('items', cellKey(label, p.X, p.Z), label, p.X, p.Y, p.Z)
             if not (cooldownUntil[holder] and now < cooldownUntil[holder]) then
@@ -7838,6 +7857,10 @@ local function harvestOnce()
     -- executor does not have and writes that down.
     local pick = nearestHarvestable()
     if not pick then return false end
+    -- Read before anything is touched. Taking it from rt.unitsNow would start
+    -- the first harvest of a run at zero, and every real bag would then look
+    -- like a gain.
+    local unitsBefore = (type(rt.inventoryUnits) == 'function') and rt.inventoryUnits() or nil
     if not rt.tryMove('harvest') then return false end
     local parts = pickupParts(pick.holder)
     local ok, used, why, method = false, 0, pickupShape(parts), nil
@@ -7857,6 +7880,36 @@ local function harvestOnce()
     end
     logCollect(string.format('harvest %s: %s after %d attempt(s) via %s (%s)', itemName(pick.holder),
         ok and 'OK' or 'FAILED', used, tostring(method or 'no method'), tostring(why)))
+    -- d29 harvested Training Bells and Sealing Bells ten times, every one
+    -- verified gone from the world, with the inventory holding 147 units
+    -- before and 147 after. The stack read works now, so that is not a
+    -- measurement gap: those objects grant no inventory item. They are
+    -- training equipment that happens to carry an ItemDetector and a PickUp
+    -- script, which is how they got on the list in the first place.
+    --
+    -- Rather than hard-code a blocklist I cannot keep current, measure it. A
+    -- name whose harvest lands twice without the unit count moving goes on
+    -- the barren list and is skipped. Two strikes, because one harvest can
+    -- land in the same tick as a bag that was already full.
+    if ok then
+        local name = itemName(pick.holder)
+        local before = unitsBefore
+        if before ~= nil then task.delay(3, function()
+            local after = (type(rt.inventoryUnits) == 'function') and rt.inventoryUnits() or before
+            rt.unitsNow = after
+            if after > before then
+                rt.barrenStrikes[name] = nil
+                rt.barren[name] = nil
+                return
+            end
+            local strikes = (rt.barrenStrikes[name] or 0) + 1
+            rt.barrenStrikes[name] = strikes
+            if strikes >= 2 and not rt.barren[name] then
+                rt.barren[name] = true
+                logCollect('harvest ' .. name .. ': granted nothing twice, skipping it from now on')
+            end
+        end) end
+    end
     return true, ok
 end
 
