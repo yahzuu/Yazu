@@ -3247,7 +3247,54 @@ do
             'the Snow Village sensei anyway: the Durana one is not loaded here'
     end
 
+    --- Every model in the world whose name carries "sensei", with where
+    --- it stands. This is how the Durana one gets its real name: by
+    --- reading rin's running game rather than by guessing here.
+    local function senseiCensus()
+        local out = {}
+        local ok, kids = pcall(function() return workspace:GetChildren() end)
+        if not ok or type(kids) ~= 'table' then return out end
+        for _, node in ipairs(kids) do
+            if string.find(string.lower(node.Name), 'sensei', 1, true) then
+                local cf = modelCF(node)
+                out[#out + 1] = {
+                    name = node.Name,
+                    class = node.ClassName,
+                    position = cf and cf.Position or nil,
+                }
+            end
+        end
+        return out
+    end
+
+    State.BloodlinesSenseiCensus = senseiCensus
     State.BloodlinesSenseiSpot = senseiSpot
+
+    -- One file, once, a little after load. The executor's console is not
+    -- readable from the bench, and the Durana sensei's name is the one
+    -- thing about this feature that is still a guess.
+    task.spawn(function()
+        task.wait(20)
+        if type(writefile) ~= 'function' then return end
+        local lines = { '[yazu] senseis in this world' }
+        local census = senseiCensus()
+        lines[#lines + 1] = 'models matching "sensei": ' .. #census
+        for _, entry in ipairs(census) do
+            lines[#lines + 1] = '  ' .. entry.name .. '  ' .. entry.class
+                .. '  ' .. tostring(entry.position)
+        end
+        local snowLive = senseiCF(SNOW_SENSEI_NAME)
+        lines[#lines + 1] = 'Snow Sensei loaded: ' .. tostring(snowLive ~= nil)
+        if snowLive then
+            lines[#lines + 1] = '  live at ' .. tostring(snowLive.Position)
+            lines[#lines + 1] = '  dump had ' .. tostring(SNOW_SENSEI_CF.Position)
+        end
+        lines[#lines + 1] = 'Durana sensei loaded: ' .. tostring(duranaSenseiCF() ~= nil)
+        local cf, why = senseiSpot()
+        lines[#lines + 1] = 'retreat would go to ' .. tostring(why)
+        lines[#lines + 1] = '  standing at ' .. tostring(cf.Position)
+        pcall(writefile, 'Yazu/sensei_report.txt', table.concat(lines, '\n'))
+    end)
 
     --- Where a retreat goes. A CFrame for the sensei modes, a Vector3 for
     --- the rest, so the character can be turned to face the sensei.
