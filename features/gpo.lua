@@ -8666,8 +8666,10 @@ local function buildWebhook(C)
             if okR and type(text) == 'string' then saved = text:match('^%s*(.-)%s*$') or '' end
         end
     end
-    -- The user's own webhook, used when GPO_webhook.txt has nothing saved. It is a secret: do not share this file.
-    if saved == '' then saved = 'https://discord.com/api/webhooks/1324701716465061950/meOo2qaYrtXZJIDPRUi_7k-dzW7X7C5w0LtPKDT_McUPJvxWq5JCRf9ATco75x9X5e2Z' end
+    -- NOTHING is substituted when GPO_webhook.txt is empty. A URL used to sit
+    -- here; it was scraped out of the public repo by a bot on 2026-12-30 and
+    -- used to spam the server it pointed at. Paste yours into the box and it
+    -- is saved to the executor's own workspace, which is where it belongs.
     g:AddLabel('Discord webhook')
     g:AddInput('GPOWebhookURL', { Text = 'Webhook URL', Default = saved, Finished = true, Placeholder = 'https://discord.com/api/webhooks/...',
         Tooltip = 'Press Enter after pasting. It is saved to GPO_webhook.txt in your executor workspace and loaded next time.',
