@@ -4328,7 +4328,18 @@ local function httpEncode(t)
     return svc:JSONEncode(t)
 end
 
-local DROP_WEBHOOK_DEFAULT = 'https://discord.com/api/webhooks/1324701716465061950/meOo2qaYrtXZJIDPRUi_7k-dzW7X7C5w0LtPKDT_McUPJvxWq5JCRf9ATco75x9X5e2Z'
+-- NO WEBHOOK URL LIVES IN THIS REPO. 2026-12-30: the hard-coded one was
+-- scraped out of the public repository by a bot within two days of being
+-- pushed and used to spam the server it pointed at. A webhook URL is a
+-- password, and raw.githubusercontent serves this file to the whole internet.
+--
+-- The drop feed reads the same file the sniper writes, Yazu/webhook.txt, so
+-- one paste covers both. Empty means the feed stays off rather than posting
+-- nowhere. This local stays an unassigned constant and the read is cached on
+-- rt: a local that is written to anywhere needs a register of its own, and
+-- this chunk is on Luau's ceiling of 200. Both shapes were tried; both threw
+-- CompileError: Out of local registers.
+local DROP_WEBHOOK_DEFAULT = ''
 
 local function dropRequestFn()
     local names = { 'request', 'http_request', 'httprequest' }
@@ -4346,7 +4357,16 @@ end
 local function dropWebhookUrl()
     local fromSniper = Options.BLS_WebhookUrl and Options.BLS_WebhookUrl.Value
     if type(fromSniper) == 'string' and fromSniper:find('discord', 1, true) then return fromSniper end
-    return DROP_WEBHOOK_DEFAULT
+    -- Read once and keep it on rt, a miss included, so a missing file is not
+    -- reopened on every drop.
+    if rt.webhookUrl ~= nil then return rt.webhookUrl end
+    rt.webhookUrl = DROP_WEBHOOK_DEFAULT
+    if type(readfile) ~= 'function' or type(isfile) ~= 'function' then return rt.webhookUrl end
+    local okF, exists = pcall(isfile, 'Yazu/webhook.txt')
+    if not okF or not exists then return rt.webhookUrl end
+    local okR, text = pcall(readfile, 'Yazu/webhook.txt')
+    if okR and type(text) == 'string' then rt.webhookUrl = text:match('^%s*(.-)%s*$') or '' end
+    return rt.webhookUrl
 end
 
 -- item name -> total held, summed across Inventory and Loadout

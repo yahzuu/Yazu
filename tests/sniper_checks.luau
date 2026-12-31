@@ -1,4 +1,12 @@
 
+-- The webhook URL is no longer in the repo: the sniper reads it from the
+-- executor's own workspace at load. Seed the stub filesystem before the file
+-- runs, or there is nothing for it to read and the post checks below cannot
+-- fire. This is also the check on the new read path -- if it breaks, the
+-- default lands empty and the assert two lines under the load catches it.
+local FAKE_WEBHOOK = 'https://discord.com/api/webhooks/000000000000000000/stub-not-a-real-token'
+FILES['Yazu/webhook.txt'] = FAKE_WEBHOOK .. '\n'
+
 print('== sniper load ==')
 local sniper = (function()
 --[[SRC]]
@@ -10,6 +18,14 @@ assert(oks, 'the sniper file threw while loading')
 for _, id in ipairs({ 'BLS_Hunt', 'BLS_SweepArenas', 'BLS_Webhook', 'BLS_CopyJobId', 'BLS_BeastEsp' }) do
     assert(Toggles[id], 'missing toggle ' .. id)
 end
+-- It read the workspace file, trimmed the newline, and turned the alert on
+-- because there is somewhere to post. An empty box here means the read path
+-- is broken, which would look exactly like "the webhook silently stopped".
+print('  webhook from : ' .. tostring(Options.BLS_WebhookUrl and Options.BLS_WebhookUrl.Value))
+assert(Options.BLS_WebhookUrl and Options.BLS_WebhookUrl.Value == FAKE_WEBHOOK,
+    'the sniper did not read Yazu/webhook.txt into the webhook box')
+assert(Toggles.BLS_Webhook.Value == true,
+    'a webhook was on disk and the alert toggle still came up off')
 print('  beast names  : ' .. tostring(NOTIFIES[#NOTIFIES]))
 assert(tostring(NOTIFIES[#NOTIFIES]):find('4 beast names'), 'it did not read the four names out of GameManager')
 

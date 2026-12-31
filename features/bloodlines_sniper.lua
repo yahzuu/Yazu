@@ -633,13 +633,40 @@ JoinGrp:AddInput('BLS_JobId', { Default = '', Text = 'Job ID', Placeholder = 'pa
 local JoinStatus = JoinGrp:AddLabel('nothing pasted', true)
 
 AlertGrp:AddLabel('Tell yourself when a beast is found', true)
--- yazu's own webhook, given for this purpose. Every client that loads this
--- hub posts its finds there, which is how a spawn feed gets filled.
-local DEFAULT_WEBHOOK = 'https://discord.com/api/webhooks/1324701716465061950/meOo2qaYrtXZJIDPRUi_7k-dzW7X7C5w0LtPKDT_McUPJvxWq5JCRf9ATco75x9X5e2Z'
-AlertGrp:AddToggle('BLS_Webhook', { Text = 'Beast Alerts', Default = true,
+-- NO WEBHOOK URL LIVES IN THIS REPO. 2026-12-30: the hard-coded one was
+-- scraped out of the public repository by a bot within two days of being
+-- pushed and used to spam the server it pointed at. A webhook URL is a
+-- password that anyone holding it can post with, and raw.githubusercontent
+-- serves this file to the whole internet.
+--
+-- The URL is read from the executor's own workspace instead, so it stays on
+-- the machine that uses it. Put it in Yazu/webhook.txt, one line, nothing
+-- else, or paste it into the box below and it is saved there.
+local WEBHOOK_FILE = 'Yazu/webhook.txt'
+
+local function savedWebhook()
+    if type(readfile) ~= 'function' or type(isfile) ~= 'function' then return '' end
+    local okF, exists = pcall(isfile, WEBHOOK_FILE)
+    if not okF or not exists then return '' end
+    local okR, text = pcall(readfile, WEBHOOK_FILE)
+    if not okR or type(text) ~= 'string' then return '' end
+    return text:match('^%s*(.-)%s*$') or ''
+end
+
+local function rememberWebhook(url)
+    if type(writefile) ~= 'function' then return end
+    pcall(writefile, WEBHOOK_FILE, type(url) == 'string' and url or '')
+end
+
+local DEFAULT_WEBHOOK = savedWebhook()
+AlertGrp:AddToggle('BLS_Webhook', { Text = 'Beast Alerts', Default = DEFAULT_WEBHOOK ~= '',
     Tooltip = 'Posts the beast, the area, the player count and the Job ID to the webhook below as soon as one is found.' })
-AlertGrp:AddInput('BLS_WebhookUrl', { Default = DEFAULT_WEBHOOK, Text = 'Webhook URL',
-    Placeholder = 'https://discord.com/api/webhooks/...' })
+AlertGrp:AddInput('BLS_WebhookUrl', { Default = DEFAULT_WEBHOOK, Text = 'Webhook URL', Finished = true,
+    Placeholder = 'paste yours once, it is saved to Yazu/webhook.txt',
+    Tooltip = 'Press Enter after pasting. It is kept in your executor workspace, never in the repo.',
+    Callback = function(v)
+        rememberWebhook(type(v) == 'string' and (v:match('^%s*(.-)%s*$') or '') or '')
+    end })
 AlertGrp:AddToggle('BLS_CopyJobId', { Text = 'Copy The Job ID', Default = true })
 AlertGrp:AddToggle('BLS_BeastEsp', { Text = 'Mark The Beast', Default = true })
 local AlertStatus = AlertGrp:AddLabel('', true)
